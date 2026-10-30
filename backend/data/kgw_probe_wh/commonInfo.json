@@ -1,0 +1,2828 @@
+{
+  "permission": [
+    {
+      "pageId": 2001,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2002,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2004,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2005,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2006,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {
+        "104": [
+          "infoContactList"
+        ]
+      },
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2007,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2008,
+      "actionType": [
+        8,
+        1,
+        2,
+        3
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2009,
+      "actionType": [
+        8,
+        1,
+        2,
+        3,
+        5
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2010,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2011,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2012,
+      "actionType": [
+        8,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2014,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 2016,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 3001,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 3002,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 3003,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 3004,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 3005,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 4001,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 4002,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {
+        "25": [
+          "preAmount",
+          "enableCurrency",
+          "currencyRate",
+          "totalAmount"
+        ],
+        "73": [
+          "price",
+          "allAmount",
+          "amount",
+          "baseAmount",
+          "taxRate",
+          "baseAmountTax",
+          "baseAmountIncludeTax",
+          "baseAmountNoIncludeTax",
+          "discount",
+          "discountAmount",
+          "dealPrice"
+        ]
+      },
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 4003,
+      "actionType": [],
+      "hideColumnList": {
+        "26": [
+          "companyName",
+          "discountAmount"
+        ],
+        "74": [
+          "price",
+          "allAmount",
+          "amount",
+          "baseAmount",
+          "taxRate",
+          "baseAmountTax",
+          "baseAmountIncludeTax",
+          "baseAmountNoIncludeTax",
+          "discount",
+          "discountAmount",
+          "dealPrice"
+        ]
+      },
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 4004,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 4005,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 5001,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 5002,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 5003,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 5004,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 5005,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 6001,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 6002,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 6003,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 6004,
+      "actionType": [
+        1,
+        2
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 6005,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 6006,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 6007,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 6008,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 6010,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 7003,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 7004,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 7005,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 7006,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 7007,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 7008,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9201,
+      "actionType": [
+        1,
+        5
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9202,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9203,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9204,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9205,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9206,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9207,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9208,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9209,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9211,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9212,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9213,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9214,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9301,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9302,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9303,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9304,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9305,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9306,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9307,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9308,
+      "actionType": [
+        1
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9309,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9401,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9402,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9403,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9404,
+      "actionType": [
+        1,
+        5
+      ],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9405,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9406,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9407,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9501,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9502,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9503,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    },
+    {
+      "pageId": 9504,
+      "actionType": [],
+      "hideColumnList": {},
+      "hideExtColumnList": {}
+    }
+  ],
+  "menu": [
+    {
+      "pageId": 2001,
+      "pageType": 1,
+      "pageName": "部门资料",
+      "id": 0
+    },
+    {
+      "pageId": 2002,
+      "pageType": 1,
+      "pageName": "员工资料",
+      "id": 0
+    },
+    {
+      "pageId": 2006,
+      "pageType": 1,
+      "pageName": "客户资料",
+      "id": 0
+    },
+    {
+      "pageId": 2008,
+      "pageType": 1,
+      "pageName": "货品分类",
+      "id": 0
+    },
+    {
+      "pageId": 2009,
+      "pageType": 1,
+      "pageName": "货品资料",
+      "id": 0
+    },
+    {
+      "pageId": 2010,
+      "pageType": 1,
+      "pageName": "仓库资料",
+      "id": 0
+    },
+    {
+      "pageId": 2012,
+      "pageType": 1,
+      "pageName": "BOM",
+      "id": 0
+    },
+    {
+      "pageId": 4002,
+      "pageType": 2,
+      "pageName": "销售订单",
+      "id": 0
+    },
+    {
+      "pageId": 5004,
+      "pageType": 2,
+      "pageName": "库存盘点",
+      "id": 0
+    },
+    {
+      "pageId": 6001,
+      "pageType": 2,
+      "pageName": "生产组装单",
+      "id": 0
+    },
+    {
+      "pageId": 6004,
+      "pageType": 2,
+      "pageName": "生产领料",
+      "id": 0
+    },
+    {
+      "pageId": 6005,
+      "pageType": 2,
+      "pageName": "生产入库",
+      "id": 0
+    },
+    {
+      "pageId": 6006,
+      "pageType": 2,
+      "pageName": "生产加工单",
+      "id": 0
+    },
+    {
+      "pageId": 6008,
+      "pageType": 2,
+      "pageName": "MRP生产分析",
+      "id": 0
+    },
+    {
+      "pageId": 6010,
+      "pageType": 2,
+      "pageName": "计划生产",
+      "id": 0
+    },
+    {
+      "pageId": 9201,
+      "pageType": 3,
+      "pageName": "销售订单明细",
+      "id": 0
+    },
+    {
+      "pageId": 9205,
+      "pageType": 3,
+      "pageName": "销售出库明细",
+      "id": 0
+    },
+    {
+      "pageId": 9301,
+      "pageType": 3,
+      "pageName": "商品库",
+      "id": 0
+    },
+    {
+      "pageId": 9308,
+      "pageType": 3,
+      "pageName": "库存入库明细表",
+      "id": 0
+    },
+    {
+      "pageId": 9404,
+      "pageType": 3,
+      "pageName": "Bom清单明细报表",
+      "id": 0
+    },
+    {
+      "pageId": 12001,
+      "pageType": 5,
+      "pageName": "高库存预警",
+      "id": 0
+    },
+    {
+      "pageId": 12002,
+      "pageType": 5,
+      "pageName": "低库存预警",
+      "id": 0
+    },
+    {
+      "pageId": 12003,
+      "pageType": 5,
+      "pageName": "收款预警",
+      "id": 0
+    },
+    {
+      "pageId": 12004,
+      "pageType": 5,
+      "pageName": "付款预警",
+      "id": 0
+    },
+    {
+      "pageId": 12005,
+      "pageType": 5,
+      "pageName": "出库预警",
+      "id": 0
+    },
+    {
+      "pageId": 12006,
+      "pageType": 5,
+      "pageName": "入库预警",
+      "id": 0
+    }
+  ],
+  "setting": {
+    "ipWhiteList": null,
+    "isExtLogo": false,
+    "extLogoUrl": "",
+    "isReceiveAuditMessage": true,
+    "setting": {
+      "unifyColumnUserName": null,
+      "id": 2847031,
+      "clientId": 51636872,
+      "taxRate": 0.13,
+      "numberPrecisions": 3,
+      "pricePrecisions": 2,
+      "amountPrecisions": 4,
+      "operatorId": 51636873,
+      "modifierId": 51636873,
+      "dataCreated": "2019-10-09T16:59:45",
+      "dataModified": "2025-05-16T17:24:54",
+      "proposalDemandType": 1,
+      "bomLevel": 1,
+      "isShowAllSpec": false,
+      "weekEndType": 2,
+      "isMerge": false,
+      "isWhNumber": false,
+      "isNumberToSell": false,
+      "isNumberOnOrder": false,
+      "isNumberApply": false,
+      "isNumberSuggestApply": false,
+      "isNumberSuggestWaitProduce": false,
+      "isNumberWaitProduce": false,
+      "isNumberSuggestWaitPick": false,
+      "isNumberWaitPick": false,
+      "isNumberOutSource": false,
+      "isNumberOutSourceWaitPick": false,
+      "isNumberSuggestOutSource": false,
+      "isNumberSuggestOutSourceWaitPick": false,
+      "discountCalculate": 1,
+      "lossRateCalculate": 1,
+      "costType": 0,
+      "isWhCost": false,
+      "isBatchCost": false,
+      "isSyncGoodsPriceBom": false,
+      "qrCodeSize": 123,
+      "isSyncGoodsSerialBom": false,
+      "defTaxRateType": 3,
+      "inventoryWarnType": 0,
+      "unifyColumnUserId": 0,
+      "isIgnoreZero": false,
+      "isQRGoodsInfo": false,
+      "qrCodeFontSize": 20,
+      "isDropGoodsSpec": false,
+      "availableNumberSetting": "NumberApply,NumberOnOrder,NumberToSell,NumberWaitProduce,NumberWaitPick,NumberOutSource,NumberOutSourceWaitPick,NumberSuggestApply,NumberSuggestWaitProduce,NumberSuggestWaitPick",
+      "tableName": ""
+    },
+    "settingExt": [
+      {
+        "extType": 1,
+        "extName": "拆分显示货品规格",
+        "isOn": false,
+        "id": 5475118
+      },
+      {
+        "extType": 2,
+        "extName": "启动时显示库存预警",
+        "isOn": false,
+        "id": 5475119
+      },
+      {
+        "extType": 3,
+        "extName": "含税业务",
+        "isOn": true,
+        "id": 5475120
+      },
+      {
+        "extType": 4,
+        "extName": "外币业务",
+        "isOn": false,
+        "id": 5475121
+      },
+      {
+        "extType": 5,
+        "extName": "按区域划分客户权限",
+        "isOn": false,
+        "id": 5475122
+      },
+      {
+        "extType": 6,
+        "extName": "启用客户名称查重",
+        "isOn": false,
+        "id": 5475123
+      },
+      {
+        "extType": 7,
+        "extName": "按领料套数入库",
+        "isOn": true,
+        "id": 5475124
+      },
+      {
+        "extType": 8,
+        "extName": "委外入库单允许修改来源单信息",
+        "isOn": false,
+        "id": 5475125
+      },
+      {
+        "extType": 9,
+        "extName": "单据保存为草稿时检测库存量",
+        "isOn": false,
+        "id": 5475126
+      },
+      {
+        "extType": 10,
+        "extName": "允许负库存出库",
+        "isOn": false,
+        "id": 5475127
+      },
+      {
+        "extType": 11,
+        "extName": "允许批次货品重复入库",
+        "isOn": false,
+        "id": 5475128
+      },
+      {
+        "extType": 12,
+        "extName": "按区域划分供应商权限",
+        "isOn": false,
+        "id": 5475129
+      },
+      {
+        "extType": 13,
+        "extName": "自动生成客户编号",
+        "isOn": false,
+        "id": 5475130
+      },
+      {
+        "extType": 14,
+        "extName": "自动生成供应商编号",
+        "isOn": false,
+        "id": 5475131
+      },
+      {
+        "extType": 15,
+        "extName": "启用批次",
+        "isOn": false,
+        "id": 5475132
+      },
+      {
+        "extType": 16,
+        "extName": "启用储位",
+        "isOn": false,
+        "id": 5475133
+      },
+      {
+        "extType": 17,
+        "extName": "允许过期批次货品出库",
+        "isOn": false,
+        "id": 5475134
+      },
+      {
+        "extType": 18,
+        "extName": "是否启用IP限制",
+        "isOn": false,
+        "id": 5475135
+      },
+      {
+        "extType": 19,
+        "extName": "是否草稿单据检测库存",
+        "isOn": false,
+        "id": 5475136
+      },
+      {
+        "extType": 20,
+        "extName": "周报推送",
+        "isOn": true,
+        "id": 5475137
+      },
+      {
+        "extType": 21,
+        "extName": "打印校验",
+        "isOn": false,
+        "id": 5475138
+      },
+      {
+        "extType": 22,
+        "extName": "启用货品名称查重",
+        "isOn": false,
+        "id": 5475139
+      },
+      {
+        "extType": 23,
+        "extName": "启用浮动单位",
+        "isOn": false,
+        "id": 5475140
+      },
+      {
+        "extType": 24,
+        "extName": "启用电商货品覆盖",
+        "isOn": true,
+        "id": 5475141
+      },
+      {
+        "extType": 25,
+        "extName": "同步默认BOM到无BOM的订单",
+        "isOn": true,
+        "id": 5475142
+      },
+      {
+        "extType": 26,
+        "extName": "不允许修改单据日期",
+        "isOn": false,
+        "id": 5475143
+      },
+      {
+        "extType": 27,
+        "extName": "审批检测库存",
+        "isOn": false,
+        "id": 5475144
+      },
+      {
+        "extType": 28,
+        "extName": "销售订单检测库存",
+        "isOn": false,
+        "id": 6022380
+      },
+      {
+        "extType": 29,
+        "extName": "启用供应商名称查重",
+        "isOn": false,
+        "id": 6022381
+      },
+      {
+        "extType": 30,
+        "extName": "启用货品规格查重",
+        "isOn": false,
+        "id": 6135984
+      },
+      {
+        "extType": 31,
+        "extName": "",
+        "isOn": false,
+        "id": 6135985
+      },
+      {
+        "extType": 32,
+        "extName": "客商手机号查重",
+        "isOn": false,
+        "id": 6221305
+      }
+    ],
+    "settingPrice": [
+      {
+        "id": 36193,
+        "clientId": 51636872,
+        "sourceType": 4001,
+        "pirceType": 0,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 1,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 0,
+        "modifierId": 51636873,
+        "dataCreated": "2022-04-11T00:00:00",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": false,
+        "allowPriceZero": false,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044786,
+        "clientId": 51636872,
+        "sourceType": 4002,
+        "pirceType": 2,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 2,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 1,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044787,
+        "clientId": 51636872,
+        "sourceType": 3002,
+        "pirceType": 1,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 2,
+        "closedCheckType": 1,
+        "overBookType": 1,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": true,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 2,
+        "tableName": ""
+      },
+      {
+        "id": 4044788,
+        "clientId": 51636872,
+        "sourceType": 7006,
+        "pirceType": 0,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 1,
+        "closedCheckType": 3,
+        "overBookType": 1,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044789,
+        "clientId": 51636872,
+        "sourceType": 3001,
+        "pirceType": 1,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 2,
+        "closedCheckType": 1,
+        "overBookType": 1,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044790,
+        "clientId": 51636872,
+        "sourceType": 3003,
+        "pirceType": 1,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 2,
+        "closedCheckType": 1,
+        "overBookType": 3,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": true,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 2,
+        "tableName": ""
+      },
+      {
+        "id": 4044791,
+        "clientId": 51636872,
+        "sourceType": 3004,
+        "pirceType": 1,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 2,
+        "closedCheckType": 1,
+        "overBookType": 3,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": true,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044792,
+        "clientId": 51636872,
+        "sourceType": 4003,
+        "pirceType": 2,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 2,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 3,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 3,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044793,
+        "clientId": 51636872,
+        "sourceType": 4004,
+        "pirceType": 2,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 2,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 3,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044794,
+        "clientId": 51636872,
+        "sourceType": 7004,
+        "pirceType": 0,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 3,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044795,
+        "clientId": 51636872,
+        "sourceType": 7007,
+        "pirceType": 0,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 1,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044796,
+        "clientId": 51636872,
+        "sourceType": 7003,
+        "pirceType": 0,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 1,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044797,
+        "clientId": 51636872,
+        "sourceType": 7005,
+        "pirceType": 0,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 1,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 3,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044798,
+        "clientId": 51636872,
+        "sourceType": 7008,
+        "pirceType": 0,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 1,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": true,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044799,
+        "clientId": 51636872,
+        "sourceType": 6006,
+        "pirceType": 0,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 1,
+        "closedCheckType": 2,
+        "overBookType": 1,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044800,
+        "clientId": 51636872,
+        "sourceType": 6004,
+        "pirceType": 0,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 3,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      },
+      {
+        "id": 4044801,
+        "clientId": 51636872,
+        "sourceType": 6005,
+        "pirceType": 0,
+        "isCanAlter": 0,
+        "isCanAddInfoGoods": true,
+        "lessThanType": 1,
+        "higherThanType": 1,
+        "closedCheckType": 1,
+        "overBookType": 3,
+        "isBillingByInvoiceAmount": false,
+        "hasSourceSerialCanSave": false,
+        "isCanAlterWarningOrder": false,
+        "isCanAlterProductionOrder": false,
+        "operatorId": 51636873,
+        "modifierId": 51636873,
+        "dataCreated": "2019-10-09T16:59:45",
+        "dataModified": "2025-05-16T17:24:54",
+        "onlyTakePirceType": false,
+        "overBookTypeInput": 1,
+        "overBookTypePlaceAnOrder": 1,
+        "isInvoice": false,
+        "isCanAddMaterial": true,
+        "allowPriceZero": true,
+        "whLessThanType": 1,
+        "whHigherThanType": 1,
+        "tableName": ""
+      }
+    ]
+  },
+  "user": {
+    "userName": "18948306748",
+    "deptName": null,
+    "deptId": 0,
+    "sex": 2,
+    "sexName": null,
+    "userTel": "",
+    "userMobile": "18948306748",
+    "userEmail": "",
+    "fullName": "王会英2",
+    "name": "王会英2",
+    "statusId": 1,
+    "statusName": null,
+    "operatorId": 51636873,
+    "modifierId": 51636873,
+    "dataCreated": "2023-06-30T10:50:52",
+    "dataModified": "2026-09-11T12:02:02",
+    "operatorName": null,
+    "modifierName": null,
+    "notes": "",
+    "isCanLogin": true,
+    "isFirst": false,
+    "roleId": 3122869,
+    "roleName": "工程",
+    "sysClient": {
+      "clientId": 0,
+      "clientName": "深圳市景立科技有限公司",
+      "clientDesc": "深圳市景立科技有限公司",
+      "clientType": 0,
+      "clientProductId": 2006,
+      "clientProductName": "旗舰版",
+      "notes": "",
+      "operatorId": 0,
+      "modifierId": 0,
+      "dataCreated": "2019-10-09T16:59:43",
+      "dataModified": "2019-10-09T16:59:43",
+      "maxUserCount": 99999,
+      "productStart": "2025-10-15T00:00:00",
+      "productEnd": "2029-10-15T00:00:00",
+      "isFinance": false,
+      "isShop": false,
+      "authChannel": null,
+      "authChannelType": null,
+      "isVersSelected": false,
+      "corpId": "",
+      "versConfirmStatus": 1,
+      "id": 51636872
+    },
+    "avatar": null,
+    "isAdminUser": false,
+    "isFinance": false,
+    "busUserId": 51636873,
+    "busUserName": null,
+    "versionType": 0,
+    "id": 70353145
+  },
+  "extColumn": {
+    "106": [
+      {
+        "extColumnId": 2083512,
+        "extColumnName": "结算币种",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083512
+      },
+      {
+        "extColumnId": 2083511,
+        "extColumnName": "是否含税",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083511
+      },
+      {
+        "extColumnId": 2083510,
+        "extColumnName": "QQ",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083510
+      },
+      {
+        "extColumnId": 2083509,
+        "extColumnName": "结算方式",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083509
+      },
+      {
+        "extColumnId": 2083508,
+        "extColumnName": "是否加工商",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083508
+      }
+    ],
+    "104": [
+      {
+        "extColumnId": 2083511,
+        "extColumnName": "是否含税",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083511
+      },
+      {
+        "extColumnId": 2083512,
+        "extColumnName": "结算币种",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083512
+      },
+      {
+        "extColumnId": 2083509,
+        "extColumnName": "结算方式",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083509
+      }
+    ],
+    "74": [
+      {
+        "extColumnId": 2083896,
+        "extColumnName": "累计送货数",
+        "position": 2,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 2,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 2,
+        "id": 2083896
+      },
+      {
+        "extColumnId": 2083897,
+        "extColumnName": "订单数量",
+        "position": 2,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 2,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 2,
+        "id": 2083897
+      }
+    ],
+    "26": [
+      {
+        "extColumnId": 2083788,
+        "extColumnName": "客户回签状态",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083788
+      },
+      {
+        "extColumnId": 2083735,
+        "extColumnName": "产品型号",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083735
+      },
+      {
+        "extColumnId": 2083731,
+        "extColumnName": "产品编码",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083731
+      },
+      {
+        "extColumnId": 2083695,
+        "extColumnName": "客户订单号",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 25,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083695
+      }
+    ],
+    "75": [
+      {
+        "extColumnId": 2088817,
+        "extColumnName": "销售订单",
+        "position": 2,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 2,
+        "id": 2088817
+      }
+    ],
+    "27": [
+      {
+        "extColumnId": 2083695,
+        "extColumnName": "客户订单号",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 25,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083695
+      },
+      {
+        "extColumnId": 2088817,
+        "extColumnName": "销售订单",
+        "position": 2,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 75,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2088817
+      }
+    ],
+    "15": [
+      {
+        "extColumnId": 2089393,
+        "extColumnName": "客户代码 ：",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 11,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2089393
+      },
+      {
+        "extColumnId": 2089377,
+        "extColumnName": "产品编码：",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2089377
+      },
+      {
+        "extColumnId": 2089374,
+        "extColumnName": "产品型号：",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2089374
+      }
+    ],
+    "57": [
+      {
+        "extColumnId": 2117442,
+        "extColumnName": "总成本",
+        "position": 2,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 2,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "&2117441  *  produceNumber",
+        "calcFormulaName": "单体:成本单价  *  单体:生产数量",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 2,
+        "id": 2117442
+      },
+      {
+        "extColumnId": 2117441,
+        "extColumnName": "成本单价",
+        "position": 2,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 2,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "info_goods",
+        "bindTableColumn": "costPrice",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 2,
+        "id": 2117441
+      }
+    ],
+    "3": [
+      {
+        "extColumnId": 2083508,
+        "extColumnName": "是否加工商",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 106,
+        "bindExtColumnId": 2083508,
+        "positionType": 1,
+        "id": 2083508
+      },
+      {
+        "extColumnId": 2083509,
+        "extColumnName": "结算方式",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 106,
+        "bindExtColumnId": 2083509,
+        "positionType": 1,
+        "id": 2083509
+      },
+      {
+        "extColumnId": 2083511,
+        "extColumnName": "是否含税",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 106,
+        "bindExtColumnId": 2083511,
+        "positionType": 1,
+        "id": 2083511
+      },
+      {
+        "extColumnId": 2083512,
+        "extColumnName": "结算币种",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 106,
+        "bindExtColumnId": 2083512,
+        "positionType": 1,
+        "id": 2083512
+      }
+    ],
+    "25": [
+      {
+        "extColumnId": 2134516,
+        "extColumnName": "公司抬头",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 4,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "深圳市景立创科技有限公司  惠州市景立创科技有限公司（创祥） 惠州市景立创科技有限公司（润皓）  深圳市景立科技有限公司",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2134516
+      },
+      {
+        "extColumnId": 2089392,
+        "extColumnName": "客户代码：",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "info_company",
+        "bindTableColumn": "companySerial",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2089392
+      },
+      {
+        "extColumnId": 2083695,
+        "extColumnName": "客户订单号",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 0,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083695
+      }
+    ],
+    "2": [
+      {
+        "extColumnId": 2134516,
+        "extColumnName": "公司抬头",
+        "position": 1,
+        "isRequired": true,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 4,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 25,
+        "selectOptions": "深圳市景立创科技有限公司  惠州市景立创科技有限公司（创祥） 惠州市景立创科技有限公司（润皓）  深圳市景立科技有限公司",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2134516
+      },
+      {
+        "extColumnId": 2083695,
+        "extColumnName": "客户订单号",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 25,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 0,
+        "bindExtColumnId": 0,
+        "positionType": 1,
+        "id": 2083695
+      },
+      {
+        "extColumnId": 2083508,
+        "extColumnName": "是否加工商",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 106,
+        "bindExtColumnId": 2083508,
+        "positionType": 1,
+        "id": 2083508
+      },
+      {
+        "extColumnId": 2083511,
+        "extColumnName": "是否含税",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 106,
+        "bindExtColumnId": 2083511,
+        "positionType": 1,
+        "id": 2083511
+      },
+      {
+        "extColumnId": 2083509,
+        "extColumnName": "结算方式",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 106,
+        "bindExtColumnId": 2083509,
+        "positionType": 1,
+        "id": 2083509
+      },
+      {
+        "extColumnId": 2083512,
+        "extColumnName": "结算币种",
+        "position": 1,
+        "isRequired": false,
+        "isRequiredName": null,
+        "idSorted": 0,
+        "dataType": 1,
+        "dataTypeName": null,
+        "isEnable": true,
+        "sourceTableId": 106,
+        "selectOptions": "",
+        "calcFormula": "",
+        "calcFormulaName": "",
+        "bindTableName": "",
+        "bindTableColumn": "",
+        "bindTableId": 106,
+        "bindExtColumnId": 2083512,
+        "positionType": 1,
+        "id": 2083512
+      }
+    ]
+  },
+  "columnSetting": {},
+  "columnWidth": {
+    "148": [
+      {
+        "columnName": "goodsSerial",
+        "columnWidth": 146,
+        "id": 1554530
+      }
+    ],
+    "154": [
+      {
+        "columnName": "outWhIdName",
+        "columnWidth": 99,
+        "id": 1555077
+      }
+    ],
+    "109": [
+      {
+        "columnName": "whName",
+        "columnWidth": 202,
+        "id": 1555766
+      }
+    ],
+    "192": [
+      {
+        "columnName": "proGoodsName",
+        "columnWidth": 207,
+        "id": 1556060
+      },
+      {
+        "columnName": "busUserName",
+        "columnWidth": 98,
+        "id": 1558517
+      },
+      {
+        "columnName": "companyName",
+        "columnWidth": 184,
+        "id": 1558518
+      },
+      {
+        "columnName": "serialNo",
+        "columnWidth": 151,
+        "id": 1579678
+      },
+      {
+        "columnName": "proBomNo",
+        "columnWidth": 324,
+        "id": 1983232
+      },
+      {
+        "columnName": "proGoodsSerial",
+        "columnWidth": 195,
+        "id": 1986908
+      },
+      {
+        "columnName": "proSpecValue",
+        "columnWidth": 276,
+        "id": 1986909
+      }
+    ],
+    "143": [
+      {
+        "columnName": "proGoodsSerial",
+        "columnWidth": 183,
+        "id": 1556448
+      }
+    ],
+    "74": [
+      {
+        "columnName": "sourceSerial",
+        "columnWidth": 153,
+        "id": 1563843
+      }
+    ],
+    "11": [
+      {
+        "columnName": "serialNo",
+        "columnWidth": 274,
+        "id": 1570967
+      }
+    ],
+    "1017": [
+      {
+        "columnName": "sourceSerial",
+        "columnWidth": 154,
+        "id": 1579677
+      }
+    ],
+    "173": [
+      {
+        "columnName": "specValue",
+        "columnWidth": 283,
+        "id": 1654739
+      },
+      {
+        "columnName": "placeNo",
+        "columnWidth": 574,
+        "id": 1654740
+      }
+    ],
+    "47": [
+      {
+        "columnName": "specValue",
+        "columnWidth": 299,
+        "id": 1667262
+      }
+    ],
+    "136": [
+      {
+        "columnName": "whName",
+        "columnWidth": 306,
+        "id": 1667267
+      },
+      {
+        "columnName": "goodsName",
+        "columnWidth": 438,
+        "id": 1667274
+      },
+      {
+        "columnName": "numberSuggestApply",
+        "columnWidth": 200,
+        "id": 1807369
+      }
+    ],
+    "15": [
+      {
+        "columnName": "pendingAuditor",
+        "columnWidth": 589,
+        "id": 1668526
+      },
+      {
+        "columnName": "serialNo",
+        "columnWidth": 330,
+        "id": 1668669
+      }
+    ],
+    "51": [
+      {
+        "columnName": "matWhNumber",
+        "columnWidth": 176,
+        "id": 1668696
+      },
+      {
+        "columnName": "matAvailableNumber",
+        "columnWidth": 196,
+        "id": 1672545
+      },
+      {
+        "columnName": "sourceSerial",
+        "columnWidth": 233,
+        "id": 1672546
+      },
+      {
+        "columnName": "listSerial",
+        "columnWidth": 211,
+        "id": 1672547
+      },
+      {
+        "columnName": "proGoodsSerial",
+        "columnWidth": 172,
+        "id": 1684516
+      },
+      {
+        "columnName": "proSpecValue",
+        "columnWidth": 199,
+        "id": 1819811
+      },
+      {
+        "columnName": "proGoodsName",
+        "columnWidth": 205,
+        "id": 1819812
+      },
+      {
+        "columnName": "matGoodsSerial",
+        "columnWidth": 233,
+        "id": 2023703
+      }
+    ],
+    "12": [
+      {
+        "columnName": "serialDate",
+        "columnWidth": 224,
+        "id": 1668701
+      },
+      {
+        "columnName": "serialNo",
+        "columnWidth": 159,
+        "id": 1668702
+      }
+    ],
+    "167": [
+      {
+        "columnName": "serialNo",
+        "columnWidth": 222,
+        "id": 1673204
+      }
+    ],
+    "108": [
+      {
+        "columnName": "specValue",
+        "columnWidth": 614,
+        "id": 1673324
+      },
+      {
+        "columnName": "goodsSerial",
+        "columnWidth": 529,
+        "id": 1673326
+      },
+      {
+        "columnName": "goodsName",
+        "columnWidth": 226,
+        "id": 1673327
+      },
+      {
+        "columnName": "catalogName",
+        "columnWidth": 119,
+        "id": 1995051
+      }
+    ],
+    "40": [
+      {
+        "columnName": "deliveryDate",
+        "columnWidth": 230,
+        "id": 1673480
+      },
+      {
+        "columnName": "availableNumber",
+        "columnWidth": 214,
+        "id": 1673538
+      },
+      {
+        "columnName": "specValue",
+        "columnWidth": 319,
+        "id": 1673665
+      },
+      {
+        "columnName": "goodsName",
+        "columnWidth": 207,
+        "id": 1673772
+      },
+      {
+        "columnName": "inputNumber",
+        "columnWidth": 162,
+        "id": 1676488
+      },
+      {
+        "columnName": "inputNumberTotal",
+        "columnWidth": 124,
+        "id": 1676489
+      },
+      {
+        "columnName": "returnNoContinueNumber",
+        "columnWidth": 125,
+        "id": 1676490
+      },
+      {
+        "columnName": "unitCode1",
+        "columnWidth": 153,
+        "id": 1676491
+      }
+    ],
+    "49": [
+      {
+        "columnName": "sourceSerial",
+        "columnWidth": 206,
+        "id": 1673759
+      },
+      {
+        "columnName": "companyName",
+        "columnWidth": 256,
+        "id": 1675096
+      },
+      {
+        "columnName": "whName",
+        "columnWidth": 485,
+        "id": 1675097
+      },
+      {
+        "columnName": "specValue",
+        "columnWidth": 266,
+        "id": 1676494
+      },
+      {
+        "columnName": "goodsName",
+        "columnWidth": 266,
+        "id": 1773488
+      }
+    ],
+    "104": [
+      {
+        "columnName": "companyName",
+        "columnWidth": 405,
+        "id": 1673760
+      }
+    ],
+    "9": [
+      {
+        "columnName": "companyName",
+        "columnWidth": 228,
+        "id": 1673795
+      },
+      {
+        "columnName": "statusName",
+        "columnWidth": 140,
+        "id": 1748042
+      },
+      {
+        "columnName": "pendingAuditor",
+        "columnWidth": 263,
+        "id": 1748043
+      }
+    ],
+    "106": [
+      {
+        "columnName": "companySerial",
+        "columnWidth": 249,
+        "id": 1673807
+      }
+    ],
+    "107": [
+      {
+        "columnName": "serialNo",
+        "columnWidth": 138,
+        "id": 1674024
+      },
+      {
+        "columnName": "catalogName",
+        "columnWidth": 354,
+        "id": 1674025
+      }
+    ],
+    "19": [
+      {
+        "columnName": "companyName",
+        "columnWidth": 192,
+        "id": 1674782
+      },
+      {
+        "columnName": "serialNo",
+        "columnWidth": 197,
+        "id": 1674783
+      }
+    ],
+    "57": [
+      {
+        "columnName": "specValue",
+        "columnWidth": 416,
+        "id": 1674992
+      },
+      {
+        "columnName": "goodsSerial",
+        "columnWidth": 481,
+        "id": 1674993
+      },
+      {
+        "columnName": "notes",
+        "columnWidth": 309,
+        "id": 1677248
+      },
+      {
+        "columnName": "unitCode",
+        "columnWidth": 120,
+        "id": 1693111
+      }
+    ],
+    "10": [
+      {
+        "columnName": "serialNo",
+        "columnWidth": 180,
+        "id": 1675092
+      },
+      {
+        "columnName": "companyName",
+        "columnWidth": 321,
+        "id": 1675093
+      }
+    ],
+    "50": [
+      {
+        "columnName": "goodsName",
+        "columnWidth": 359,
+        "id": 1675319
+      }
+    ],
+    "41": [
+      {
+        "columnName": "sourceSerial",
+        "columnWidth": 156,
+        "id": 1676484
+      },
+      {
+        "columnName": "goodsSerial",
+        "columnWidth": 316,
+        "id": 2028695
+      }
+    ],
+    "2": [
+      {
+        "columnName": "extColumn_2083695",
+        "columnWidth": 275,
+        "id": 1676925
+      }
+    ],
+    "126": [
+      {
+        "columnName": "goodsSerial",
+        "columnWidth": 225,
+        "id": 1683767
+      },
+      {
+        "columnName": "goodsName",
+        "columnWidth": 265,
+        "id": 1683769
+      },
+      {
+        "columnName": "specValue",
+        "columnWidth": 403,
+        "id": 1683770
+      }
+    ],
+    "73": [
+      {
+        "columnName": "goodsSerial",
+        "columnWidth": 243,
+        "id": 1688920
+      },
+      {
+        "columnName": "bomNo",
+        "columnWidth": 262,
+        "id": 2001108
+      }
+    ],
+    "53": [
+      {
+        "columnName": "proSpecValue",
+        "columnWidth": 202,
+        "id": 1691032
+      },
+      {
+        "columnName": "proGoodsName",
+        "columnWidth": 183,
+        "id": 1691033
+      }
+    ],
+    "1016": [
+      {
+        "columnName": "sourceSerial",
+        "columnWidth": 171,
+        "id": 1691228
+      }
+    ],
+    "48": [
+      {
+        "columnName": "availableNumber",
+        "columnWidth": 129,
+        "id": 1693376
+      }
+    ],
+    "14": [
+      {
+        "columnName": "serialNo",
+        "columnWidth": 168,
+        "id": 1693498
+      }
+    ],
+    "18": [
+      {
+        "columnName": "sourceSerials",
+        "columnWidth": 689,
+        "id": 1751695
+      }
+    ],
+    "115": [
+      {
+        "columnName": "materialGoodsName",
+        "columnWidth": 265,
+        "id": 1796111
+      },
+      {
+        "columnName": "specValue",
+        "columnWidth": 433,
+        "id": 1817480
+      },
+      {
+        "columnName": "materialGoodsCatalogName",
+        "columnWidth": 164,
+        "id": 1817821
+      },
+      {
+        "columnName": "placeNo",
+        "columnWidth": 30,
+        "id": 2005443
+      },
+      {
+        "columnName": "defBomSerialNo",
+        "columnWidth": 30,
+        "id": 2009276
+      }
+    ],
+    "196": [
+      {
+        "columnName": "numberSuggestApply",
+        "columnWidth": 207,
+        "id": 1800651
+      },
+      {
+        "columnName": "availableWhNumber",
+        "columnWidth": 133,
+        "id": 1800652
+      },
+      {
+        "columnName": "goodsName",
+        "columnWidth": 294,
+        "id": 1800653
+      }
+    ],
+    "111": [
+      {
+        "columnName": "specValue",
+        "columnWidth": 243,
+        "id": 1812957
+      }
+    ],
+    "75": [
+      {
+        "columnName": "sourceSerial",
+        "columnWidth": 210,
+        "id": 2023699
+      }
+    ],
+    "25": [
+      {
+        "columnName": "statusName",
+        "columnWidth": 110,
+        "id": 2023745
+      }
+    ]
+  },
+  "infoGoodsSpec": [],
+  "isAuditSettingList": {
+    "3001": 1,
+    "3002": 1,
+    "3003": 1,
+    "3004": 1,
+    "5001": 1,
+    "5002": 1,
+    "5003": 1,
+    "6005": 1,
+    "7005": 1,
+    "6006": 1,
+    "4003": 1,
+    "4002": 1,
+    "2012": 1
+  },
+  "isVersSelected": false
+}

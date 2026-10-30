@@ -1,0 +1,123 @@
+{
+  "scheme": "现有系统的改造完整方案",
+  "generated_at": "2026-09-22T15:13:55.915667Z",
+  "checks": [
+    {
+      "name": "P0_production_no_intelligence_import",
+      "pass": true,
+      "detail": "production_service 不引用 intelligence_service"
+    },
+    {
+      "name": "P0_fe_views_home_HomeView.vue",
+      "pass": true,
+      "detail": "含 `fetchSmartTodos`"
+    },
+    {
+      "name": "P0_fe_views_production_ProductionOrderView.vue",
+      "pass": true,
+      "detail": "含 `风险`"
+    },
+    {
+      "name": "P0_fe_views_production_ProductionOrderView.vue",
+      "pass": true,
+      "detail": "含 `卡点`"
+    },
+    {
+      "name": "P0_fe_views_production_ProductionOrderView.vue",
+      "pass": true,
+      "detail": "含 `齐套`"
+    },
+    {
+      "name": "P0_fe_composables_usePageReload.ts",
+      "pass": true,
+      "detail": "含 `quiet`"
+    },
+    {
+      "name": "P0_fe_router_index.ts",
+      "pass": true,
+      "detail": "含 `auth.user`"
+    },
+    {
+      "name": "P0_stock_has_qty",
+      "pass": true,
+      "detail": "有结存料号行数=48233（为0则缺料告警易刷屏，可 EMS_AI_STOCK_SHORT=0）"
+    },
+    {
+      "name": "P0_stock_short_switch",
+      "pass": true,
+      "detail": "EMS_AI_STOCK_SHORT 当前=开"
+    },
+    {
+      "name": "P1_todos_shape",
+      "pass": true,
+      "detail": "total=40 counts={'critical': 40, 'warning': 0, 'info': 0} 487.4ms"
+    },
+    {
+      "name": "P1_todos_latency",
+      "pass": true,
+      "detail": "487.4ms < 8000"
+    },
+    {
+      "name": "P1_todos_path_jump",
+      "pass": true,
+      "detail": "待办 path 可跳转"
+    },
+    {
+      "name": "P1_todos_draft_noise",
+      "pass": true,
+      "detail": "紧急草稿待下达=0"
+    },
+    {
+      "name": "P1_batch_latency",
+      "pass": true,
+      "detail": "160.5ms / 40 单"
+    },
+    {
+      "name": "P1_summary_fields",
+      "pass": true,
+      "detail": "三字段齐全"
+    },
+    {
+      "name": "P1_stuck_code_enum",
+      "pass": true,
+      "detail": "codes used in sample ok"
+    },
+    {
+      "name": "P1_kit_visible_pct",
+      "pass": true,
+      "detail": "100.0% ≥ 95%"
+    },
+    {
+      "name": "P2_alert_codes_present",
+      "pass": true,
+      "detail": "本批出现告警码=['mo_need_release', 'mo_station', 'mo_stock_short', 'mo_urge_pick']"
+    },
+    {
+      "name": "P2_station_prefetch_resilient",
+      "pass": true,
+      "detail": "load_device_count_maps 抛错时 batch 仍返回齐套字段"
+    },
+    {
+      "name": "P2_stock_short_switch_works",
+      "pass": true,
+      "detail": "开关关时 short=0；开时 short=5"
+    },
+    {
+      "name": "P2_rework_risk_rule",
+      "pass": true,
+      "detail": "mo=SCJG20260900261 codes=['mo_rework_risk', 'mo_stock_short', 'mo_need_release']"
+    },
+    {
+      "name": "P0_static_vue_index",
+      "pass": true,
+      "detail": "E:\\惠州市景立创电子科技有限公司\\EMS\\backend\\static\\vue\\index.html"
+    },
+    {
+      "name": "P0_static_js_hash",
+      "pass": true,
+      "detail": "index-L7Wcd9Gj.js"
+    }
+  ],
+  "ok": true,
+  "frontend_bundle": "index-L7Wcd9Gj.js"
+}

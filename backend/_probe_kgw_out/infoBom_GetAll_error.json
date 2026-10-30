@@ -1,0 +1,4 @@
+{
+  "error": "库管王请求多次失败 /api/services/app/infoBom/GetAll: HTTP 500: {\"message\":\"An error has occurred.\"}",
+  "path": "/api/services/app/infoBom/GetAll"
+}

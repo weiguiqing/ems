@@ -1,0 +1,91 @@
+{
+  "ok": true,
+  "checks": [
+    {
+      "name": "summary_fields",
+      "pass": true,
+      "detail": "n=20 stuck_nonempty=19 kit=20"
+    },
+    {
+      "name": "batch_latency_ms",
+      "pass": true,
+      "detail": "108.3ms for 20 mos"
+    },
+    {
+      "name": "stuck_code_enum",
+      "pass": true,
+      "detail": "codes={'wait_fg': 1, 'wait_pick': 18} bad=[]"
+    },
+    {
+      "name": "smart_todos",
+      "pass": true,
+      "detail": "total=40 counts={'critical': 40, 'warning': 0, 'info': 0} 231.2ms"
+    }
+  ],
+  "samples": {
+    "36319": {
+      "qty": 5.0,
+      "issued_sets": 5.0,
+      "fg_qty": 0.0,
+      "issue_doc_count": 1,
+      "ai_stuck_code": "wait_fg",
+      "ai_kit_ratio": 1.0,
+      "ai_kit_missing_count": 0
+    },
+    "36318": {
+      "qty": 5.0,
+      "issued_sets": 0.0,
+      "fg_qty": 0.0,
+      "issue_doc_count": 0,
+      "ai_stuck_code": "",
+      "ai_kit_ratio": 0.0,
+      "ai_kit_missing_count": 1
+    },
+    "34824": {
+      "qty": 15.0,
+      "issued_sets": 0.0,
+      "fg_qty": 0.0,
+      "issue_doc_count": 0,
+      "ai_stuck_code": "wait_pick",
+      "ai_kit_ratio": 0.0,
+      "ai_kit_missing_count": 119
+    }
+  },
+  "todo_sample": [
+    {
+      "object_type": "sales_order",
+      "object_id": 293,
+      "object_no": "100CGDD26090316743",
+      "title": "交期已过（14 行未交齐）",
+      "level": "critical",
+      "hint": "请核对生产入库与出货进度",
+      "code": "so_overdue",
+      "path": "/sales/orders/finished?highlight=293",
+      "extra": "美世乐(广东)新能源科技股份有限公司"
+    },
+    {
+      "object_type": "sales_order",
+      "object_id": 120,
+      "object_no": "20260917Y001",
+      "title": "交期已过（1 行未交齐）",
+      "level": "critical",
+      "hint": "请核对生产入库与出货进度",
+      "code": "so_overdue",
+      "path": "/sales/orders/board?highlight=120",
+      "extra": "东莞国耀新能源科技有限公司"
+    },
+    {
+      "object_type": "sales_order",
+      "object_id": 122,
+      "object_no": "A124-WW202608250005",
+      "title": "交期已过（1 行未交齐）",
+      "level": "critical",
+      "hint": "请核对生产入库与出货进度",
+      "code": "so_overdue",
+      "path": "/sales/orders/board?highlight=122",
+      "extra": "深圳赫兹创新技术有限公司"
+    }
+  ],
+  "batch_ms": 108.3,
+  "todo_ms": 231.2
+}

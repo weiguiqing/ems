@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>物料标签</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+      background: #f3f4f6;
+      color: #111;
+      padding: 16px;
+    }
+    .card {
+      max-width: 480px;
+      margin: 0 auto;
+      background: #fff;
+      border-radius: 12px;
+      padding: 20px 18px;
+      box-shadow: 0 1px 4px rgba(0,0,0,.08);
+    }
+    h1 {
+      margin: 0 0 16px;
+      font-size: 20px;
+      text-align: center;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      padding: 10px 0;
+      border-bottom: 1px solid #eee;
+      font-size: 16px;
+      line-height: 1.45;
+    }
+    .row:last-child { border-bottom: none; }
+    .k {
+      flex: 0 0 auto;
+      color: #4b5563;
+      white-space: nowrap;
+    }
+    .v {
+      flex: 1;
+      word-break: break-all;
+      font-weight: 600;
+    }
+    .v.code { font-size: 18px; }
+    .plain {
+      margin: 14px 0 0;
+      padding: 12px;
+      background: #f9fafb;
+      border-radius: 8px;
+      font-size: 14px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .hint {
+      margin-top: 14px;
+      font-size: 12px;
+      color: #6b7280;
+      text-align: center;
+    }
+    .err {
+      color: #b91c1c;
+      text-align: center;
+      padding: 40px 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card" id="card">
+    <div class="hint">加载中…</div>
+  </div>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const id = (location.pathname.split('/').pop() || params.get('id') || '').trim();
+
+    function esc(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    async function load() {
+      const card = document.getElementById('card');
+      if (!id || !/^\d+$/.test(id)) {
+        card.innerHTML = '<div class="err">无效的标签链接</div>';
+        return;
+      }
+      try {
+        const res = await fetch('/api/public/material-label/' + encodeURIComponent(id));
+        if (!res.ok) throw new Error('加载失败');
+        const d = await res.json();
+        card.innerHTML = `
+          <h1>物料标签</h1>
+          <div class="row"><span class="k">客户代码：</span><span class="v">${esc(d.customer_id || '—')}</span></div>
+          <div class="row"><span class="k">数量：</span><span class="v">${esc(d.qty_text != null ? d.qty_text : d.qty)}</span></div>
+          <div class="row"><span class="k">物料编码：</span><span class="v code">${esc(d.material_code || '—')}</span></div>
+          <div class="row"><span class="k">物料名称：</span><span class="v">${esc(d.material_name || '—')}</span></div>
+          <div class="row"><span class="k">规格型号：</span><span class="v">${esc(d.spec || '—')}</span></div>
+          <div class="row"><span class="k">批次：</span><span class="v">${esc(d.lot_no || '—')}</span></div>
+          <pre class="plain">${esc(d.scan_text || '')}</pre>
+          <div class="hint">扫码查看 · 景立创 EMS</div>
+        `;
+        document.title = (d.material_code || '物料标签') + ' · 物料标签';
+      } catch (e) {
+        card.innerHTML = '<div class="err">无法加载标签信息，请确认手机与电脑在同一局域网</div>';
+      }
+    }
+    load();
+  </script>
+</body>
+</html>

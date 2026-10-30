@@ -1,0 +1,10 @@
+{
+  "ems_base": "http://192.168.110.236:8888",
+  "gate_key": "ate-gate-jlc-2026-push",
+  "machine_id": "ATE-51",
+  "watch_dir": "D:\\TestData",
+  "interval_sec": 30,
+  "suffixes": [".txt", ".xlsx", ".xlsm"],
+  "state_file": "D:\\ate_agent_state.json",
+  "log_file": "D:\\ate_agent.log"
+}

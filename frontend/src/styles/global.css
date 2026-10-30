@@ -1,0 +1,195 @@
+:root {
+  --erp-primary: #2563eb;
+  --erp-primary-dark: #1d4ed8;
+  --erp-bg-page: #f0f2f5;
+  --erp-border: #e5e7eb;
+  --erp-text: #1f2937;
+  --erp-text-muted: #6b7280;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  color: var(--erp-text);
+  background: var(--erp-bg-page);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* 全局只留筛选按钮（内含升降序），隐藏 Element Plus 默认双箭头 */
+.el-table .caret-wrapper {
+  display: none !important;
+}
+
+/* 全局表头筛选 / 排序；列名称居中 */
+.ems-th {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.ems-th-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+}
+.ems-th-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--erp-text-muted, #6b7280);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.ems-th-filter-btn:hover,
+.ems-th-filter-btn.active {
+  color: var(--erp-primary, #2563eb);
+  background: rgba(37, 99, 235, 0.08);
+}
+.ems-th-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ems-th-actions {
+  display: flex;
+  gap: 8px;
+}
+.ems-th-actions .el-button {
+  flex: 1;
+}
+
+/* 全局表格：墨带头 + 行首状态轨；列与列竖线要明显 */
+.el-table {
+  --el-table-border-color: #c5cdd8;
+  --el-table-border: 1px solid #c5cdd8;
+  --el-table-header-bg-color: #409eff;
+  --el-table-header-text-color: #f8fafc;
+  --ems-rail: transparent;
+}
+
+.el-table .el-table__header-wrapper,
+.el-table .el-table__fixed-header-wrapper th.el-table__cell {
+  background: #409eff;
+}
+
+.el-table .el-table__header .el-table__cell {
+  text-align: center !important;
+  color: #f8fafc !important;
+  background: #409eff !important;
+  font-weight: 700 !important;
+  font-size: calc(var(--el-font-size-base, 14px) + 1px) !important;
+  /* 蓝底白竖线，列界清晰 */
+  border-right: 1px solid rgba(255, 255, 255, 0.45) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.35) !important;
+}
+
+.el-table .el-table__header .el-table__cell:last-child {
+  border-right: none !important;
+}
+
+.el-table .el-table__header .cell {
+  text-align: center;
+  justify-content: center;
+  color: #f8fafc;
+  font-weight: 700;
+  font-size: inherit;
+}
+
+.el-table .el-table__header .ems-th-label {
+  color: #f8fafc;
+  font-weight: 700;
+}
+
+.el-table .el-table__header .ems-th-filter-btn {
+  color: rgba(248, 250, 252, 0.72);
+}
+
+.el-table .el-table__header .ems-th-filter-btn:hover,
+.el-table .el-table__header .ems-th-filter-btn.active {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* small 表格表头也大一号、黑粗 */
+.el-table--small .el-table__header .el-table__cell {
+  font-size: calc(var(--el-font-size-small, 13px) + 1px) !important;
+}
+
+/* 全局表格：单元格内容居中（覆盖列上 align=left/right） */
+.el-table .el-table__body .el-table__cell,
+.el-table .el-table__footer .el-table__cell {
+  text-align: center !important;
+}
+
+.el-table .el-table__body .cell,
+.el-table .el-table__footer .cell {
+  text-align: center !important;
+  justify-content: center;
+}
+
+.el-table .el-table__body .cell > *,
+.el-table .el-table__footer .cell > * {
+  justify-content: center;
+}
+
+.el-table td.el-table__cell {
+  border-right: 1px solid #c5cdd8 !important;
+  border-bottom: 1px solid #c5cdd8 !important;
+}
+
+.el-table td.el-table__cell:last-child {
+  border-right: none !important;
+}
+
+/* 多层表头（分组列）竖线同样明显 */
+.el-table .el-table__header th.is-leaf,
+.el-table .el-table__header th.el-table__cell {
+  border-right: 1px solid rgba(255, 255, 255, 0.45) !important;
+}
+
+.el-table .el-table__body tr td.el-table__cell:first-child {
+  box-shadow: inset 3px 0 0 var(--ems-rail);
+}
+
+.el-table .el-table__body tr:has(.el-tag--info) {
+  --ems-rail: #94a3b8;
+}
+
+.el-table .el-table__body tr:has(.el-tag--success) {
+  --ems-rail: #17803d;
+}
+
+.el-table .el-table__body tr:has(.el-tag--warning) {
+  --ems-rail: #94a3b8;
+}
+
+.el-table .el-table__body tr:has(.el-tag--danger) {
+  --ems-rail: #b42318;
+}
+
+.el-table--border:before,
+.el-table--border:after,
+.el-table__border-left-patch,
+.el-table__inner-wrapper:before,
+.el-table--border .el-table__inner-wrapper:after {
+  display: none !important;
+}

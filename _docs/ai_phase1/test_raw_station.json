@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "n": 2,
+  "ms": 248.9,
+  "mo_station_alerts": 2,
+  "no_scan": 2,
+  "wait_fg": 0,
+  "samples": [
+    {
+      "mo": "MO202609220002",
+      "stuck": "no_scan",
+      "title": "卡在SMT-AOI",
+      "path": "/production/stations?station=smt&q=WPG-15e8ad"
+    },
+    {
+      "mo": "MO202609200001",
+      "stuck": "no_scan",
+      "title": "卡在SMT-AOI",
+      "path": "/production/stations?station=smt&q=123"
+    }
+  ],
+  "pass_latency": true
+}

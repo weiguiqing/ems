@@ -1,0 +1,4 @@
+{
+  "error": "库管王请求多次失败 /api/services/app/infoBom/GetTree: 库管王接口失败 /api/services/app/infoBom/GetTree: {'code': 0, 'message': '无效bomId', 'details': None, 'validationErrors': None}",
+  "path": "/api/services/app/infoBom/GetTree"
+}

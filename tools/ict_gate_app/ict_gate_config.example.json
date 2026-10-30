@@ -1,0 +1,8 @@
+{
+  "ems_base_url": "http://127.0.0.1:8000",
+  "api_key": "CHANGE_ME_ICT_GATE_KEY",
+  "machine_id": "ict-01",
+  "append_enter": true,
+  "focus_delay_ms": 80,
+  "play_sound": true
+}

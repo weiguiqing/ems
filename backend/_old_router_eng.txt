@@ -1,0 +1,12 @@
+=== line 294 Write contents path=e:\惠州市景立创电子科技有限公司\EMS\frontend\src\router\index.ts ===
+        { path: 'engineering/:pathMatch(.*)*', redirect: OUT_REDIRECT },
+
+=== line 294 StrReplace old_string path=e:\惠州市景立创电子科技有限公司\EMS\frontend\src\views\LoginView.vue ===
+import { fetchEngReviewPendingCount } from '@/api/engineering'
+
+=== line 294 StrReplace old_string path=e:\惠州市景立创电子科技有限公司\EMS\frontend\src\views\LoginView.vue ===
+          redirect = '/engineering/material-control'
+
+=== line 311 text ===
+- 前端：工程、PMC排产、订单跟踪/PDA/产线、品质看板、人事、盘点调拨、应付/应收/出纳/总账、同步等菜单与路由（旧地址统一跳到「订单流程」）  
+- 后端：对应 API 已卸载（如 packing/hr/engineering/dashboard/gl 等已 404）  

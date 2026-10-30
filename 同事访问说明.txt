@@ -1,0 +1,9 @@
+﻿# 同事访问地址（本机当前局域网）
+http://192.168.110.236:8888
+
+# 本机管理员需执行一次（放行防火墙）：
+New-NetFirewallRule -DisplayName "EMS HTTP 8888" -Direction Inbound -Protocol TCP -LocalPort 8888 -Action Allow -Profile Any
+
+# 日常启动（开机后）：
+cd "e:\惠州市景立创电子科技有限公司\EMS"
+.\start_local_windows.ps1 -Force

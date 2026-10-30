@@ -1,0 +1,5 @@
+9d908954-e062-4524-a7d2-492995ce3872.jsonl:294: ing || 0) > 0) {\n          redirect = '/engineering/material-control'\n        }\n      } catch {\n        /* ignore */\n      }\n    }\n    ElMessa
+9d908954-e062-4524-a7d2-492995ce3872.jsonl:305: Request -Uri \"http://127.0.0.1:8888/api/engineering/material-control\" -Headers $h -UseBasicParsing | Select-Object StatusCode } catch { \"eng: $($_
+9d908954-e062-4524-a7d2-492995ce3872.jsonl:307: @('/api/packing/x','/api/hr/staff','/api/engineering/material-control','/api/dashboard/summary','/api/gl/accounts','/api/customer-supply/orders','/ap
+9d908954-e062-4524-a7d2-492995ce3872.jsonl:311: 到「订单流程」）  \n- 后端：对应 API 已卸载（如 packing/hr/engineering/dashboard/gl 等已 404）  \n- `/classic` 已重定向到 Vue 主流程  \n\n请用 **强刷**（Ctrl+F5）打开 http://127.0.0.
+8068da24-e0a8-4104-8063-d462b3f2ad0f.jsonl:9: /master/customers` |\n| `/scheduling*`、`/engineering/files` | `/planning` 或物料管制 |\n| `/quality/:section?` | `/quality/barcode-trace` |\n\n

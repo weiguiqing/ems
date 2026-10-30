@@ -1,0 +1,37 @@
+{
+  "generated_at": "2026-09-23T07:16:32.433694Z",
+  "window_days": 7,
+  "metrics": {
+    "todo_total": 2,
+    "todo_by_level": {
+      "warning": 2
+    },
+    "todo_by_code": {
+      "so_urge_fg": 1,
+      "mo_station": 1
+    },
+    "overdue_open_so_count": 0,
+    "overdue_avg_days": 0,
+    "active_mo_sampled": 1,
+    "kit_ratio_visible_pct": 100.0,
+    "kit_missing_mo_count": 0,
+    "stock_short_alert_count": 0,
+    "station_stuck_alert_count": 1,
+    "rework_risk_alert_count": 0,
+    "stuck_code_dist": {
+      "no_scan": 1
+    },
+    "mo_updated_last_7d": 1
+  },
+  "ok": true,
+  "persisted_files": [],
+  "targets_ref": {
+    "overdue_discover_min": "工作时段 ≤15 分钟（需对照上线前人工发现时长）",
+    "kit_visible_pct": "≥95%",
+    "stock_short_vs_blank_issue": "领料失败/空手发料较上线前 ↓≥40%",
+    "station_discover_min": "≤30 分钟（对照班后发现）",
+    "rework_miss_pct": "漏报批次 ↓≥60%"
+  },
+  "stamp": "20260923",
+  "markdown": "# AI 效果周报 20260923\n\n生成时间（UTC）：2026-09-23T07:16:32.433694Z\n\n| 指标 | 本周快照 |\n|---|---|\n| 待办条数 | 2 |\n| 待办紧急/关注 | {'warning': 2} |\n| 交期已过未闭环销售单 | 0（平均逾期 0 天） |\n| 活跃加工单抽样 | 1 |\n| 齐套率可见比例 | 100.0% |\n| 缺料项>0 的加工单 | 0 |\n| 缺料告警数 | 0 |\n| 工序卡点告警数 | 1 |\n| 返工风险告警数 | 0 |\n| 卡点码分布 | {'no_scan': 1} |\n\n对照目标见 JSON `targets_ref`；连续 4 周导出后与上线前基线对比。\n"
+}

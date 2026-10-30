@@ -1,0 +1,464 @@
+[
+  {
+    "line_no": "HZ-QA-L02",
+    "line_name": "惠州景立创QA二线",
+    "type": "",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ-QA-L03",
+    "line_name": "惠州景立创QA三线",
+    "type": "",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZJLC-QA-L04",
+    "line_name": "惠州景立创QA四线",
+    "type": "",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE-L01",
+    "line_name": "惠州润皓ATE测试生产一线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "HZ/ATE-L02",
+    "line_name": "惠州润皓ATE测试生产二线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "HZ/ATE-L03",
+    "line_name": "惠州润皓ATE测试生产三线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "HZ/ATE-L04",
+    "line_name": "惠州润皓ATE测试生产四线（手动）",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "HZ/ATE(A037)-L01",
+    "line_name": "惠州A037ATE一线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A037)-L02",
+    "line_name": "惠州A037ATE二线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A037)-L03",
+    "line_name": "惠州A037ATE三线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A037)-L04",
+    "line_name": "惠州A037ATE四线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A061)-L01",
+    "line_name": "惠州A061ATE一线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A061)-L02",
+    "line_name": "惠州A061ATE二线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A061)-L03",
+    "line_name": "惠州A061ATE三线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A061)-L04",
+    "line_name": "惠州A061ATE四线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A061)-L05",
+    "line_name": "惠州A061ATE五线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A103)-L01",
+    "line_name": "惠州A103ATE1线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A131)-L01",
+    "line_name": "惠州A131ATE2线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A131)-L02",
+    "line_name": "惠州A131ATE2线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A131)-L03",
+    "line_name": "惠州A131ATE3线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A132)-L01",
+    "line_name": "惠州A132ATE1线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A139)-L01",
+    "line_name": "惠州A139ATE1线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A139)-L02",
+    "line_name": "惠州A139ATE2线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A139)-L03",
+    "line_name": "惠州A139ATE3线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A139)-L04",
+    "line_name": "惠州A139ATE4线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A139)-L05",
+    "line_name": "惠州A139ATE5线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A139)-L06",
+    "line_name": "惠州A139ATE6线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A139)-L07",
+    "line_name": "惠州景立创A139ATE七线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/ATE(A139)-L08",
+    "line_name": "惠州景立创A139ATE八线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/SDCS(A103)-L01",
+    "line_name": "惠州景立创手动测试一线",
+    "type": "ATE",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/QA-L01",
+    "line_name": "惠州润皓QA检验一线",
+    "type": "BZ",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "HZ-QA-L01",
+    "line_name": "惠州景立创QA一线",
+    "type": "BZ",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/BZ-L01",
+    "line_name": "惠州景立创包装1线",
+    "type": "BZ",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/BZ-L02",
+    "line_name": "惠州景立创包装2线",
+    "type": "BZ",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/DIP-L01",
+    "line_name": "惠州DIP1线",
+    "type": "DIP",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/DIP-L02",
+    "line_name": "惠州DIP2线",
+    "type": "DIP",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZJLC/DIP-L03",
+    "line_name": "惠州DIP3线",
+    "type": "DIP",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/DIP-L04",
+    "line_name": "惠州DIP4线",
+    "type": "DIP",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/DIP-L05",
+    "line_name": "惠州DIP5线",
+    "type": "DIP",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/DIP-L06",
+    "line_name": "惠州DIP6线",
+    "type": "DIP",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/DIP-L07",
+    "line_name": "惠州DIP7线",
+    "type": "DIP",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/DIP-L08",
+    "line_name": "惠州DIP8线",
+    "type": "DIP",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/DIP-L09",
+    "line_name": "惠州DIP9线",
+    "type": "DIP",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/SMT-L02",
+    "line_name": "惠州润皓SMT生产二线",
+    "type": "SMT",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "HZ/SMT-L01",
+    "line_name": "惠州SMT1线",
+    "type": "SMT",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZJLC/SMT-L02",
+    "line_name": "惠州SMT2线",
+    "type": "SMT",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/SMT-L03",
+    "line_name": "惠州SMT3线",
+    "type": "SMT",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/SMT-L04",
+    "line_name": "惠州SMT4线",
+    "type": "SMT",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/SMT-L05",
+    "line_name": "惠州SMT5线",
+    "type": "SMT",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/SMT-L06",
+    "line_name": "惠州SMT6线",
+    "type": "SMT",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/SMT-L07",
+    "line_name": "惠州SMT7线",
+    "type": "SMT",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/SMT-L08",
+    "line_name": "惠州SMT8线",
+    "type": "SMT",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/TF-L01",
+    "line_name": "惠州景立创涂覆1线",
+    "type": "TF",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/TF-L02",
+    "line_name": "惠州景立创涂覆2线",
+    "type": "TF",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/TF-L03",
+    "line_name": "惠州景立创涂覆3线",
+    "type": "TF",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/TF-L04",
+    "line_name": "惠州景立创涂覆4线",
+    "type": "TF",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/TF-L05",
+    "line_name": "惠州景立创涂覆5线",
+    "type": "TF",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ/TF-手喷/手刷",
+    "line_name": "惠州景立创手喷/手刷线",
+    "type": "TF",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "A131-ZJCC-L01",
+    "line_name": "A131整机初测一线",
+    "type": "ZZ",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "A131-ZJCC-L02",
+    "line_name": "A131整机初测二线",
+    "type": "ZZ",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "A131-ZJCC-L03",
+    "line_name": "A131整机初测三线",
+    "type": "ZZ",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "A131-ZJCC-L04",
+    "line_name": "A131整机初测四线",
+    "type": "ZZ",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "A131-ZJCC-L05",
+    "line_name": "A131整机初测五线",
+    "type": "ZZ",
+    "org_id": "JLKJ",
+    "locked": "1"
+  },
+  {
+    "line_no": "HZ-ZZ-L01",
+    "line_name": "惠州景立创组装一线",
+    "type": "ZZ",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ-ZZ-L02",
+    "line_name": "惠州景立创组装二线",
+    "type": "ZZ",
+    "org_id": "JLKJ",
+    "locked": "0"
+  },
+  {
+    "line_no": "HZ-ZZ-L03",
+    "line_name": "惠州景立创组装三线",
+    "type": "ZZ",
+    "org_id": "JLKJ",
+    "locked": "0"
+  }
+]

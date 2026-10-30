@@ -1,0 +1,38 @@
+{
+  "ok": true,
+  "so_batch_ms": 111.8,
+  "so_with_kit": 4,
+  "so_sample": {
+    "19633": {
+      "ordered_qty": 5.0,
+      "shipped_qty": 5.0,
+      "mo_count": 1,
+      "open_mo_count": 0,
+      "issue_doc_count": 1,
+      "fg_qty": 10.0,
+      "ai_kit_ratio": 1.0,
+      "ai_kit_missing_count": 0
+    },
+    "19632": {
+      "ordered_qty": 5.0,
+      "shipped_qty": 5.0,
+      "mo_count": 1,
+      "open_mo_count": 0,
+      "issue_doc_count": 1,
+      "fg_qty": 5.0,
+      "ai_kit_ratio": 1.0,
+      "ai_kit_missing_count": 0
+    }
+  },
+  "shortage": {
+    "mo": "MO202609220004",
+    "missing": 0,
+    "lines": 0
+  },
+  "kpi_stamp": "20260922",
+  "kpi_files": [
+    "E:\\惠州市景立创电子科技有限公司\\_docs\\ai_phase1\\kpi_weekly_20260922.json",
+    "E:\\惠州市景立创电子科技有限公司\\_docs\\ai_phase1\\kpi_weekly_20260922.md"
+  ],
+  "kpi_todo_total": 100
+}

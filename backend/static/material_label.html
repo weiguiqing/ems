@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>物料标签打印</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+      color: #111;
+      background: #e5e7eb;
+    }
+    .toolbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      background: #fff;
+      border-bottom: 1px solid #d1d5db;
+    }
+    .toolbar button {
+      padding: 6px 14px;
+      border: 1px solid #9ca3af;
+      background: #111827;
+      color: #fff;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .toolbar button.secondary {
+      background: #fff;
+      color: #111;
+    }
+    .toolbar .meta { color: #6b7280; font-size: 12px; }
+    .sheet {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      align-items: center;
+    }
+    /* 50mm × 30mm：上条码+二维码，下文字 */
+    .label {
+      width: 50mm;
+      height: 30mm;
+      background: #fff;
+      border: 1px solid #9ca3af;
+      padding: 0.9mm 1.1mm;
+      display: flex;
+      flex-direction: column;
+      gap: 0.4mm;
+      overflow: hidden;
+      page-break-after: always;
+      break-after: page;
+    }
+    .label:last-child {
+      page-break-after: auto;
+      break-after: auto;
+    }
+    .codes {
+      display: flex;
+      align-items: center;
+      gap: 1.2mm;
+      height: 13.5mm;
+      flex-shrink: 0;
+    }
+    .bar {
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .bar img {
+      max-width: 100%;
+      max-height: 100%;
+      height: 11mm;
+      width: auto;
+      object-fit: contain;
+    }
+    .qr-wrap {
+      width: 13.5mm;
+      height: 13.5mm;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qr-wrap img {
+      width: 13.5mm;
+      height: 13.5mm;
+      object-fit: contain;
+    }
+    .body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.08mm;
+      overflow: hidden;
+      font-size: var(--fs, 5.8pt);
+      line-height: 1.1;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      column-gap: 0.4mm;
+      min-width: 0;
+    }
+    .row.row-lot {
+      grid-template-columns: auto 1fr auto auto;
+      column-gap: 0.5mm;
+    }
+    .k { white-space: nowrap; }
+    .v {
+      min-width: 0;
+      word-break: break-all;
+      overflow-wrap: anywhere;
+    }
+    .v.nowrap { white-space: nowrap; overflow: hidden; }
+    .v.code-v {
+      font-weight: 700;
+      font-size: var(--fs-code, 7.5pt);
+      white-space: nowrap;
+    }
+    .v.spec-v { font-size: var(--fs-spec, var(--fs, 5.8pt)); }
+    .v.name-v { font-size: var(--fs-name, var(--fs, 5.8pt)); }
+    .err {
+      margin: 24px;
+      padding: 12px 16px;
+      background: #fef2f2;
+      color: #991b1b;
+      border-radius: 6px;
+    }
+    @page { size: 50mm 30mm; margin: 0; }
+    @media print {
+      body { background: #fff; }
+      .toolbar { display: none !important; }
+      .sheet { padding: 0; gap: 0; }
+      .label { border: none; margin: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar no-print">
+    <button onclick="window.print()">打印</button>
+    <button class="secondary" onclick="window.close()">关闭</button>
+    <span class="meta" id="meta">加载中…</span>
+  </div>
+  <div class="sheet" id="sheet"></div>
+  <div class="err" id="err" style="display:none"></div>
+
+  <script>
+    const API = '/api';
+    const token = localStorage.getItem('ems_auth_token') || '';
+    const params = new URLSearchParams(location.search);
+    const ids = (params.get('ids') || '').trim();
+    const receiptNo = (params.get('receipt_no') || '').trim();
+    const includePending = params.get('include_pending') === '1';
+
+    function esc(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function textUnits(s) {
+      let u = 0;
+      for (const ch of String(s || '')) {
+        u += /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(ch) ? 1 : 0.55;
+      }
+      return u;
+    }
+
+    function sizeByUnits(units, maxPt, minPt, softAt) {
+      if (units <= softAt) return maxPt;
+      const t = Math.min(1, (units - softAt) / (softAt * 1.8));
+      return Math.max(minPt, maxPt - (maxPt - minPt) * t);
+    }
+
+    function pickFontVars(it) {
+      const name = String(it.material_name || '');
+      const spec = String(it.spec || '');
+      const code = String(it.material_code || '');
+      const base = sizeByUnits(textUnits(name) + textUnits(spec) * 0.7, 5.8, 3.8, 16);
+      return {
+        base,
+        fsCode: sizeByUnits(textUnits(code), 7.5, 5.0, 12),
+        fsName: sizeByUnits(textUnits(name), base + 0.2, 3.6, 10),
+        fsSpec: sizeByUnits(textUnits(spec), base, 3.4, 14),
+      };
+    }
+
+    function renderLabel(it) {
+      const cus = it.customer_id || '—';
+      const qty = it.qty_text != null ? it.qty_text : (it.qty ?? '—');
+      const code = it.material_code || '—';
+      const name = it.material_name || '—';
+      const spec = it.spec || '—';
+      const lot = it.lot_no || '—';
+      const bar = it.barcode_png || it.gun_barcode_png || '';
+      const qr = it.qr_png || '';
+      const f = pickFontVars(it);
+      return `
+        <div class="label" data-fit="1"
+          style="--fs:${f.base}pt;--fs-code:${f.fsCode}pt;--fs-name:${f.fsName}pt;--fs-spec:${f.fsSpec}pt">
+          <div class="codes">
+            <div class="bar">${bar ? `<img src="${bar}" alt="barcode" />` : '<span style="font-size:7px">无条码</span>'}</div>
+            <div class="qr-wrap">${qr ? `<img src="${qr}" alt="qr" />` : ''}</div>
+          </div>
+          <div class="body">
+            <div class="row">
+              <span class="k">客户代码：</span><span class="v nowrap">${esc(cus)}</span>
+            </div>
+            <div class="row">
+              <span class="k">物料编码：</span><span class="v code-v">${esc(code)}</span>
+            </div>
+            <div class="row">
+              <span class="k">物料名称：</span><span class="v name-v">${esc(name)}</span>
+            </div>
+            <div class="row">
+              <span class="k">规格型号：</span><span class="v spec-v">${esc(spec)}</span>
+            </div>
+            <div class="row row-lot">
+              <span class="k">批次：</span><span class="v nowrap">${esc(lot)}</span>
+              <span class="k">数量：</span><span class="v nowrap">${esc(qty)}</span>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function readPt(el, name, fallback) {
+      const n = parseFloat(getComputedStyle(el).getPropertyValue(name).trim());
+      return Number.isFinite(n) ? n : fallback;
+    }
+
+    function fitLabel(label) {
+      const body = label.querySelector('.body');
+      if (!body) return;
+      const minFs = 3.2, minSpec = 3.0;
+      for (let i = 0; i < 28; i++) {
+        const overflow = body.scrollHeight > body.clientHeight + 0.5
+          || label.scrollHeight > label.clientHeight + 0.5;
+        if (!overflow) break;
+        const fs = readPt(label, '--fs', 6);
+        const fsCode = readPt(label, '--fs-code', 8);
+        const fsName = readPt(label, '--fs-name', 6);
+        const fsSpec = readPt(label, '--fs-spec', 6);
+        if (fs <= minFs && fsSpec <= minSpec) break;
+        const step = 0.25;
+        label.style.setProperty('--fs', Math.max(minFs, fs - step) + 'pt');
+        label.style.setProperty('--fs-code', Math.max(minFs + 0.8, fsCode - step) + 'pt');
+        label.style.setProperty('--fs-name', Math.max(minFs, fsName - step) + 'pt');
+        label.style.setProperty('--fs-spec', Math.max(minSpec, fsSpec - step * 1.1) + 'pt');
+      }
+    }
+
+    function fitAllLabels() {
+      document.querySelectorAll('.label[data-fit]').forEach(fitLabel);
+    }
+
+    async function load() {
+      const errEl = document.getElementById('err');
+      const sheet = document.getElementById('sheet');
+      const meta = document.getElementById('meta');
+      if (!ids && !receiptNo) {
+        errEl.style.display = 'block';
+        errEl.textContent = '缺少打印参数（ids 或 receipt_no）';
+        meta.textContent = '';
+        return;
+      }
+      const qs = new URLSearchParams();
+      if (ids) qs.set('record_ids', ids);
+      if (receiptNo) qs.set('receipt_no', receiptNo);
+      if (includePending) qs.set('include_pending', 'true');
+      try {
+        const res = await fetch(`${API}/warehouse/material-labels?${qs}`, {
+          headers: token ? { 'X-Auth-Token': token } : {},
+        });
+        if (!res.ok) {
+          let msg = '加载标签失败';
+          try {
+            const d = await res.json();
+            if (d && d.detail) msg = typeof d.detail === 'string' ? d.detail : msg;
+          } catch (_) {}
+          throw new Error(msg);
+        }
+        const data = await res.json();
+        const items = data.items || [];
+        if (!items.length) {
+          errEl.style.display = 'block';
+          errEl.textContent = '没有可打印的已审核标签（请先审核入库单）';
+          meta.textContent = '0 张';
+          return;
+        }
+        sheet.innerHTML = items.map(renderLabel).join('');
+        requestAnimationFrame(() => {
+          fitAllLabels();
+          requestAnimationFrame(fitAllLabels);
+        });
+        meta.textContent = `共 ${items.length} 张 · 条码=料号:数量:批次 · 二维码=中文字段`;
+        if (params.get('autoprint') === '1') {
+          setTimeout(() => { fitAllLabels(); window.print(); }, 400);
+        }
+      } catch (e) {
+        errEl.style.display = 'block';
+        errEl.textContent = e.message || '加载失败';
+        meta.textContent = '';
+      }
+    }
+
+    window.addEventListener('beforeprint', fitAllLabels);
+    load();
+  </script>
+</body>
+</html>

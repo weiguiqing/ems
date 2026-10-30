@@ -1,0 +1,8 @@
+1. 把下面 3 个文件复制到 51 机 D:\ 覆盖旧文件：
+   - ate_upload_incremental.bat
+   - ate_upload_hidden.vbs
+   - ate_upload_setup_task_win7.bat（可放 D:\ 或任意处运行）
+2. 在 51 上双击运行 ate_upload_setup_task_win7.bat，重建每2分钟任务（后台静默，不弹黑窗）
+3. 看 D:\ate_upload.log 应出现：COPY long=FR01-2S-2.2BDRV1 V100 以及 ALIGN FY32JH~H -> ...
+4. 共享根目录应变成完整长名，不再是 FY32JH~H
+5. 确认：之后每2分钟不应再弹出 cmd 黑窗口

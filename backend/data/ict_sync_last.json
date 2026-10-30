@@ -1,0 +1,63 @@
+{
+  "status": "ok",
+  "finished_at": "2026-10-30 14:57:10",
+  "machines": [
+    {
+      "machine_id": "ict-115",
+      "host": "ICT-HOST",
+      "files_seen": 0,
+      "files_processed": 0,
+      "files_skipped": 0,
+      "boards_upserted": 0,
+      "errors": [
+        "跳过：host 未配置或仍为占位"
+      ],
+      "elapsed_sec": 0
+    },
+    {
+      "machine_id": "ict-119",
+      "host": "ICT-HOST",
+      "files_seen": 0,
+      "files_processed": 0,
+      "files_skipped": 0,
+      "boards_upserted": 0,
+      "errors": [
+        "跳过：host 未配置或仍为占位"
+      ],
+      "elapsed_sec": 0
+    },
+    {
+      "machine_id": "ict-126",
+      "host": "ICT-HOST",
+      "files_seen": 0,
+      "files_processed": 0,
+      "files_skipped": 0,
+      "boards_upserted": 0,
+      "errors": [
+        "跳过：host 未配置或仍为占位"
+      ],
+      "elapsed_sec": 0
+    },
+    {
+      "machine_id": "a139-test-repair",
+      "host": "local",
+      "share": "\\\\192.168.0.10\\测试维修\\A139",
+      "enum_mode": "local_tree",
+      "files_seen": 0,
+      "files_processed": 0,
+      "files_skipped": 0,
+      "boards_upserted": 0,
+      "errors": [
+        "目录不存在: \\\\192.168.0.10\\测试维修\\A139"
+      ],
+      "gap_fill_queued": 0,
+      "gap_fill_processed": 0,
+      "mtime_thresh": 1788159429.9537988,
+      "fresh_thresh": 1788159429.9537988,
+      "last_synced_mtime": 0.0,
+      "elapsed_sec": 0.1
+    }
+  ],
+  "boards_upserted": 0,
+  "files_processed": 0
+}

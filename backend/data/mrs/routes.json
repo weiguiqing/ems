@@ -1,0 +1,346 @@
+[
+  {
+    "route_no": "W01",
+    "route_name": "SMT上板",
+    "type": "SMT",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W02",
+    "route_name": "PCB印刷",
+    "type": "SMT",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W03",
+    "route_name": "SPI检测",
+    "type": "SMT",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W04",
+    "route_name": "SMT绑料过站",
+    "type": "SMT",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "1"
+  },
+  {
+    "route_no": "W05",
+    "route_name": "AOI检验—B",
+    "type": "SMT",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W06",
+    "route_name": "AOI检验—T",
+    "type": "SMT",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W07",
+    "route_name": "AOI检验",
+    "type": "SMT",
+    "repair": "0",
+    "test": "1",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W08",
+    "route_name": "DIP上板",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+    {
+    "route_no": "W09",
+    "route_name": "DIP插件绑料",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "1"
+  },
+  {
+    "route_no": "W10",
+    "route_name": "DIP插件扫码",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W11",
+    "route_name": "DIP插件扫码(绑定小板)",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W12",
+    "route_name": "执锡检验(绑定小板)",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W13",
+    "route_name": "ICT测试",
+    "type": "DIP",
+    "repair": "0",
+    "test": "1",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W14",
+    "route_name": "执锡QC检验",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W15",
+    "route_name": "软件烧录",
+    "type": "ATE",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W16",
+    "route_name": "ATE测试",
+    "type": "ATE",
+    "repair": "0",
+    "test": "1",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W17",
+    "route_name": "涂覆上板",
+    "type": "TF",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W18",
+    "route_name": "涂覆后点胶",
+    "type": "TF",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W19",
+    "route_name": "涂覆QC检验",
+    "type": "TF",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W21",
+    "route_name": "组装投入",
+    "type": "ZZ",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W22",
+    "route_name": "组装上料",
+    "type": "ZZ",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W23",
+    "route_name": "整机复测",
+    "type": "ZZ",
+    "repair": "0",
+    "test": "1",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W24",
+    "route_name": "组装ATE测试",
+    "type": "ZZ",
+    "repair": "0",
+    "test": "1",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W26",
+    "route_name": "QA检验",
+    "type": "ZZ",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W27",
+    "route_name": "OQC检验",
+    "type": "BZ",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W28",
+    "route_name": "内箱包装",
+    "type": "BZ",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W29",
+    "route_name": "栈板包装",
+    "type": "BZ",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W30",
+    "route_name": "SMT绑料过站T",
+    "type": "SMT",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "1"
+  },
+  {
+    "route_no": "W31",
+    "route_name": "SMT绑料过站B",
+    "type": "SMT",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "1"
+  },
+  {
+    "route_no": "w33",
+    "route_name": "外箱包装",
+    "type": "BZ",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W34",
+    "route_name": "返工焊接正确物料",
+    "type": "SMT",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W35",
+    "route_name": "返工焊料检测",
+    "type": "SMT",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W36",
+    "route_name": "返工更换条码",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W37",
+    "route_name": "返工补刷三防",
+    "type": "TF",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W38",
+    "route_name": "返工锁螺丝",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W39",
+    "route_name": "返工焊接旧料",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+    {
+    "route_no": "W40",
+    "route_name": "返工维修",
+    "type": "BZ",
+    "repair": "1",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W41",
+    "route_name": "返工维修QA检验",
+    "type": "BZ",
+    "repair": "1",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W42",
+    "route_name": "DIP-炉前AOI",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W43",
+    "route_name": "组装成品包装",
+    "type": "ZZ",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W44",
+    "route_name": "DIP-炉后AOI",
+    "type": "DIP",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W45",
+    "route_name": "组装内箱包装",
+    "type": "ZZ",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  },
+  {
+    "route_no": "W46",
+    "route_name": "组装老化",
+    "type": "ZZ",
+    "repair": "0",
+    "test": "0",
+    "smt_bind": "0"
+  }
+]

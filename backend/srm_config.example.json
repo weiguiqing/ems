@@ -1,0 +1,603 @@
+{
+  "sync_interval_minutes": 10,
+  "sync_daily_hour": 7,
+  "sync_daily_minute": 0,
+  "sync_daily_hours": [
+    7,
+    12,
+    17
+  ],
+  "sync_daily_slots": [
+    "07:00",
+    "12:05",
+    "17:35"
+  ],
+  "auto_sync_enabled": false,
+  "login_username": "admin",
+  "login_password": "CHANGE_ME",
+  "dashboard_password": "CHANGE_ME",
+  "receive_board": {
+    "history_start": "2026-01-01"
+  },
+  "warehouse_share_path": "",
+  "warehouse_auto_sync_enabled": false,
+  "warehouse_sync_interval_minutes": 120,
+  "tooling_stencil_path": "",
+  "tooling_fixture_path": "",
+  "tooling_auto_sync_enabled": false,
+  "tooling_sync_interval_minutes": 120,
+  "substitution_file_path": "",
+  "process_detail_file_path": "",
+  "engineering_share_base": "",
+  "hr_roster_path": "",
+  "laser_import_default_path": "",
+  "laser_print_register_path": "",
+  "eng_auto_review_enabled": false,
+  "engineering_customers": [
+    {
+      "internal_code": "A123",
+      "customer_id": "feilisi",
+      "name": "A123",
+      "bom_folder": "A123客户最新资料",
+      "asset_folders": [
+        "A123"
+      ],
+      "rules": {
+        "model_key_regex": "1\\d{2}-\\d{6}-\\d{2}",
+        "bom_parse_profile": "feilisi",
+        "assets_scope": "order",
+        "checklist": {
+          "bom": true,
+          "placement": true,
+          "gerber": false,
+          "refmap": false,
+          "mount_resolved": true
+        },
+        "mount": {
+          "extra_smt_name_patterns": [],
+          "extra_dip_name_patterns": [],
+          "extra_assy_name_patterns": []
+        },
+        "workflow": {
+          "require_placement": true,
+          "allow_approve_without_mount": false
+        }
+      }
+    },
+    {
+      "internal_code": "A116",
+      "customer_id": "enjiu",
+      "name": "A116",
+      "bom_folder": "A116-NJ",
+      "rules": {
+        "model_key_regex": "^(0\\d{7,8}|99\\d{6,8})",
+        "bom_parse_profile": "enjiu",
+        "assets_scope": "order",
+        "model_code_variants": [
+          {
+            "from_prefix": "03019",
+            "to_prefix": "03029"
+          },
+          {
+            "from_prefix": "03029",
+            "to_prefix": "03019"
+          }
+        ],
+        "checklist": {
+          "bom": true,
+          "placement": true,
+          "gerber": false,
+          "refmap": false,
+          "mount_resolved": true
+        },
+        "mount": {
+          "extra_smt_name_patterns": [],
+          "extra_dip_name_patterns": [],
+          "extra_assy_name_patterns": []
+        },
+        "workflow": {
+          "require_placement": true,
+          "allow_approve_without_mount": false
+        }
+      }
+    },
+    {
+      "internal_code": "A067",
+      "customer_id": "yonglian",
+      "name": "A067",
+      "bom_folder": "A067-YL",
+      "asset_folders": [
+        "A067-YL"
+      ],
+      "rules": {
+        "model_key_regex": "^(91\\.\\d{4}\\.\\d+|03\\.\\d{2}\\.\\d+)",
+        "bom_parse_profile": "yonglian",
+        "checklist": {
+          "bom": true,
+          "placement": true,
+          "gerber": false,
+          "refmap": false,
+          "mount_resolved": true
+        },
+        "mount": {
+          "extra_smt_name_patterns": [],
+          "extra_dip_name_patterns": [],
+          "extra_assy_name_patterns": []
+        },
+        "workflow": {
+          "require_placement": true,
+          "allow_approve_without_mount": false
+        }
+      }
+    },
+    {
+      "internal_code": "A120",
+      "customer_id": "yilanke",
+      "customer_id_aliases": [
+        "manual_daeae675",
+        "wh_yilanke"
+      ],
+      "name": "A120",
+      "bom_folder": "A120客户最新资料",
+      "asset_folders": [
+        "A120"
+      ],
+      "rules": {
+        "model_key_regex": "^(3001-\\d+[A-Za-z]?)",
+        "bom_parse_profile": "auto",
+        "checklist": {
+          "bom": true,
+          "placement": true,
+          "gerber": false,
+          "refmap": false,
+          "mount_resolved": true
+        },
+        "mount": {
+          "extra_smt_name_patterns": [],
+          "extra_dip_name_patterns": [],
+          "extra_assy_name_patterns": []
+        },
+        "workflow": {
+          "require_placement": true,
+          "allow_approve_without_mount": false
+        }
+      }
+    },
+    {
+      "internal_code": "A114",
+      "customer_id": "yuanxin",
+      "customer_id_aliases": [
+        "manual_a58399fe",
+        "wh_yuanxin"
+      ],
+      "name": "A114",
+      "bom_folder": "A114客户最新资料",
+      "asset_folders": [
+        "A114"
+      ],
+      "rules": {
+        "model_key_regex": "^(02\\.\\d{2}\\.\\d+)",
+        "bom_parse_profile": "enjiu",
+        "assets_scope": "order",
+        "checklist": {
+          "bom": true,
+          "placement": true,
+          "gerber": false,
+          "refmap": false,
+          "mount_resolved": true
+        },
+        "mount": {
+          "extra_smt_name_patterns": [],
+          "extra_dip_name_patterns": [],
+          "extra_assy_name_patterns": []
+        },
+        "workflow": {
+          "require_placement": true,
+          "allow_approve_without_mount": false
+        }
+      }
+    },
+    {
+      "internal_code": "A137",
+      "customer_id": "huaxia_hengtai",
+      "customer_id_aliases": [
+        "wh_huaxia_hengtai",
+        "wh_huaxia",
+        "hxht",
+        "manual_36fec023"
+      ],
+      "name": "A137",
+      "bom_folder": "A137客户最新资料",
+      "asset_folders": [
+        "A137"
+      ],
+      "rules": {
+        "model_key_regex": "^(YM\\w+[-\\w]*|PC\\d{3,6}|[A-Z]{2}\\w{3,})",
+        "bom_parse_profile": "enjiu",
+        "assets_scope": "order",
+        "checklist": {
+          "bom": true,
+          "placement": true,
+          "gerber": false,
+          "refmap": false,
+          "mount_resolved": true
+        },
+        "mount": {
+          "extra_smt_name_patterns": [],
+          "extra_dip_name_patterns": [],
+          "extra_assy_name_patterns": []
+        },
+        "workflow": {
+          "require_placement": true,
+          "allow_approve_without_mount": false
+        }
+      }
+    },
+    {
+      "internal_code": "A111",
+      "customer_id": "manual_b47e9bc2",
+      "name": "A111",
+      "bom_folder": "A111客户最新资料",
+      "asset_folders": [
+        "A111"
+      ],
+      "rules": {
+        "model_key_regex": "^(.+)$",
+        "model_code_variants": [],
+        "bom_parse_profile": "auto",
+        "assets_scope": "model",
+        "checklist": {
+          "bom": true,
+          "placement": true,
+          "gerber": false,
+          "refmap": false,
+          "mount_resolved": true
+        },
+        "skip_folder_prefixes": [
+          "000",
+          "生产资料压缩包",
+          "管制明细",
+          "旧资料"
+        ],
+        "mount": {
+          "extra_smt_name_patterns": [],
+          "extra_dip_name_patterns": [],
+          "extra_assy_name_patterns": []
+        },
+        "workflow": {
+          "require_placement": true,
+          "allow_approve_without_mount": false,
+          "auto_approve": true
+        }
+      }
+    },
+    {
+      "internal_code": "A061",
+      "customer_id": "A061",
+      "name": "A061",
+      "bom_folder": "A061客户最新资料",
+      "asset_folders": [
+        "A061"
+      ],
+      "rules": {
+        "model_key_regex": "^(.+)$",
+        "model_code_variants": [],
+        "bom_parse_profile": "auto",
+        "assets_scope": "model",
+        "checklist": {
+          "bom": true,
+          "placement": true,
+          "gerber": false,
+          "refmap": false,
+          "mount_resolved": true
+        },
+        "skip_folder_prefixes": [
+          "000",
+          "生产资料压缩包",
+          "管制明细",
+          "旧资料"
+        ],
+        "mount": {
+          "extra_smt_name_patterns": [],
+          "extra_dip_name_patterns": [],
+          "extra_assy_name_patterns": []
+        },
+        "workflow": {
+          "require_placement": true,
+          "allow_approve_without_mount": false,
+          "auto_approve": true
+        }
+      }
+    }
+  ],
+  "customers": [
+    {
+      "id": "feilisi",
+      "name": "客户模板-feilisi",
+      "api_type": "v1",
+      "srm_base_url": "",
+      "api_path": "",
+      "login_name": "",
+      "password": "",
+      "enabled": false,
+      "order_remark": "",
+      "acct_id": "",
+      "entry_role": "SRM"
+    },
+    {
+      "id": "enjiu",
+      "name": "客户模板-enjiu",
+      "api_type": "v2",
+      "srm_base_url": "",
+      "api_path": "/adpweb",
+      "login_name": "",
+      "password": "",
+      "enabled": false,
+      "order_remark": "",
+      "acct_id": "",
+      "entry_role": "SRM"
+    },
+    {
+      "id": "yonglian",
+      "name": "客户模板-yonglian",
+      "api_type": "kingdee",
+      "srm_base_url": "",
+      "api_path": "/k3cloud",
+      "login_name": "",
+      "password": "",
+      "enabled": false,
+      "order_remark": "",
+      "acct_id": "",
+      "entry_role": "SRM"
+    },
+    {
+      "id": "yilanke",
+      "name": "客户模板-yilanke",
+      "api_type": "yilanke_mom",
+      "srm_base_url": "",
+      "api_path": "",
+      "login_name": "",
+      "password": "",
+      "enabled": false,
+      "order_remark": "",
+      "acct_id": "",
+      "entry_role": "SRM"
+    },
+    {
+      "id": "huaxia_hengtai",
+      "name": "客户模板-huaxia_hengtai",
+      "api_type": "manual",
+      "srm_base_url": "",
+      "api_path": "",
+      "login_name": "",
+      "password": "",
+      "enabled": false,
+      "order_remark": "",
+      "acct_id": "",
+      "entry_role": "MANUAL"
+    },
+    {
+      "id": "manual_b47e9bc2",
+      "name": "客户模板-manual_b47e9bc2",
+      "api_type": "manual",
+      "srm_base_url": "",
+      "api_path": "",
+      "login_name": "",
+      "password": "",
+      "enabled": false,
+      "order_remark": "",
+      "acct_id": "",
+      "entry_role": "MANUAL"
+    }
+  ],
+  "laser_print_register": {
+    "auto_sync_enabled": true,
+    "sync_interval_minutes": 15
+  },
+  "public_base_url": "http://127.0.0.1:8000",
+  "aoi": {
+    "share": "mes_txt",
+    "username": "",
+    "password": "",
+    "auto_sync_enabled": false,
+    "sync_interval_minutes": 5,
+    "max_files_per_sync": 0,
+    "lookback_days": 14,
+    "machines": [
+      {
+        "id": "aoi-159",
+        "host": "AOI-HOST",
+        "share": "mes_txt"
+      },
+      {
+        "id": "aoi-116",
+        "host": "AOI-HOST",
+        "share": "mes_txt"
+      }
+    ]
+  },
+  "pre_oven_aoi": {
+    "auto_sync_enabled": false,
+    "sync_interval_minutes": 5,
+    "max_files_per_sync": 0,
+    "lookback_days": 30,
+    "share": "mes_data",
+    "username": "",
+    "password": "",
+    "machines": [
+      {
+        "id": "pre-oven-aoi",
+        "host": "192.168.x.x",
+        "share": "mes_data"
+      },
+      {
+        "id": "pre-oven-line2",
+        "host": "192.168.x.x",
+        "share": "mes_data"
+      }
+    ]
+  },
+  "smt_station_table": {
+    "share_root": "",
+    "username": "",
+    "password": "",
+    "auto_sync_enabled": false,
+    "sync_interval_minutes": 15,
+    "lookback_days": 120
+  },
+  "ict": {
+    "auto_sync_enabled": false,
+    "sync_interval_minutes": 5,
+    "max_files_per_sync": 8000,
+    "gap_fill_max_files": 8000,
+    "lookback_days": 30,
+    "share": "ICT测试记录",
+    "subpath": "",
+    "recursive": true,
+    "timezone": "Asia/Shanghai",
+    "gate_api_key": "CHANGE_ME_ICT_GATE_KEY",
+    "sync_windows": [
+      {
+        "start": "00:00",
+        "end": "08:00",
+        "interval_minutes": 15
+      },
+      {
+        "start": "08:00",
+        "end": "12:00"
+      },
+      {
+        "start": "12:00",
+        "end": "13:30",
+        "interval_minutes": 30
+      },
+      {
+        "start": "13:30",
+        "end": "17:30"
+      },
+      {
+        "start": "18:00",
+        "end": "23:00"
+      },
+      {
+        "start": "23:00",
+        "end": "24:00",
+        "interval_minutes": 15
+      }
+    ],
+    "machines": [
+      {
+        "id": "ict-115",
+        "host": "ICT-HOST",
+        "username": "",
+        "password": ""
+      },
+      {
+        "id": "ict-119",
+        "host": "ICT-HOST",
+        "username": "",
+        "password": ""
+      },
+      {
+        "id": "ict-126",
+        "host": "ICT-HOST",
+        "username": "",
+        "password": ""
+      }
+    ]
+  },
+  "enjiu_ats": {
+    "auto_sync_enabled": false,
+    "open_orders_only": true,
+    "archive_non_open": true,
+    "lookback_days": 14,
+    "max_files_per_sync": 400,
+    "share": "ENJOY",
+    "timezone": "Asia/Shanghai",
+    "machines": [
+      {
+        "id": "enjiu-ats-157",
+        "host": "192.168.x.x",
+        "hostname": "HOSTNAME",
+        "username": "",
+        "password": ""
+      },
+      {
+        "id": "enjiu-ats-158",
+        "host": "192.168.x.x",
+        "hostname": "HOSTNAME",
+        "username": "",
+        "password": ""
+      }
+    ],
+    "sources": [
+      {
+        "id": "enjiu-ats-157",
+        "host": "192.168.x.x",
+        "hostname": "HOSTNAME",
+        "username": "",
+        "password": "",
+        "share": "ENJOY",
+        "subpath": "ATS/log/Var_Type",
+        "kind": "var_type_json"
+      },
+      {
+        "id": "enjiu-digitest-157",
+        "host": "192.168.x.x",
+        "hostname": "HOSTNAME",
+        "username": "",
+        "password": "",
+        "share": "ENJOY",
+        "subpath": "DigiTest/log",
+        "kind": "digitest_log"
+      },
+      {
+        "id": "enjiu-ats-158",
+        "host": "192.168.x.x",
+        "hostname": "HOSTNAME",
+        "username": "",
+        "password": "",
+        "share": "ENJOY",
+        "subpath": "ATS/log/Var_Type",
+        "kind": "var_type_json"
+      },
+      {
+        "id": "enjiu-digitest-158",
+        "host": "192.168.x.x",
+        "hostname": "HOSTNAME",
+        "username": "",
+        "password": "",
+        "share": "ENJOY",
+        "subpath": "DigiTest/log",
+        "kind": "digitest_log"
+      }
+    ]
+  },
+  "wang123_legacy": {
+    "api_base": "https://zym.wang123.online",
+    "web_base": "https://www.wang123.online",
+    "username": "",
+    "password": "",
+    "auto_sync_enabled": false,
+    "sync_interval_minutes": 30,
+    "default_scan_status": "shipped",
+    "process_auto_sync_enabled": false,
+    "process_sync_interval_minutes": 30,
+    "process_max_pages_per_station": 30,
+    "process_lookback_hours": 48,
+    "process_page_size": 200,
+    "ict_auto_sync_enabled": false,
+    "ict_max_pages": 40,
+    "ict_lookback_hours": 48
+  },
+  "tts": {
+    "api_base": "http://YOUR_TTS_HOST",
+    "username": "",
+    "password": "",
+    "customer_id": "feilisi",
+    "customer_name": "未配置客户",
+    "auto_sync_enabled": false,
+    "sync_interval_minutes": 60,
+    "max_workers": 8
+  }
+}

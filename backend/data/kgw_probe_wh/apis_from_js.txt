@@ -1,0 +1,9 @@
+/api/services/app/auditing/AuditTypeCount
+/api/services/app/index/GetIndexRankData2
+/api/services/app/infoCurrency/GetList
+/api/services/app/infoMessage/isReadMessage
+/api/services/app/initialization/isShowInitialization
+/api/services/app/sysClientUser/GetPageSetting
+/api/services/app/sysClientUser/PageSetting
+/api/services/app/sysUpdateInfo/GetFirstModel
+/api/services/app/whInventorySafeLevel/GetWarningTotal

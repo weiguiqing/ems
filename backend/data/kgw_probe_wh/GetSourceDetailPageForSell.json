@@ -1,0 +1,16 @@
+{
+  "result": [
+    {
+      "id": 2648208,
+      "serialNo": "YSK20191200001",
+      "serialDate": "2019-12-16T11:54:09",
+      "totalAmount": 503.94,
+      "currencyName": "人民币"
+    }
+  ],
+  "targetUrl": null,
+  "success": true,
+  "error": null,
+  "unAuthorizedRequest": false,
+  "__abp": true
+}

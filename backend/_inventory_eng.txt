@@ -1,0 +1,8 @@
+16|| 集成 | SRM 订单、仓库 Excel、AOI/ICT/ATS、人事花名册、替代料等（共享盘 + `srm_config.json`） |
+24|### 已上线（有真实 Vue 页或经典壳）
+30|| 前端工程 | 物料管制；替代料/工序对照 | 后两者 `LegacyFrameView`（classic） |
+56|| `/scheduling*`、`/engineering/files` | `/planning` 或物料管制 |
+81|**关键断层：** `flow_chain_service.get_flow_chain` 仍只聚合 **6 步**（售前 / SO+BOM / MPS·MRP 三类计划 / 采购·生产·委外执行 / 出库发货 / 应收），**未挂齐套、客供、入库汇合、预生产、派工、退货、核算对账**。单据能力与「订单流程」可视化不同步。
+90|| 共享盘 | `EMS_SHARE_ROOT=Z:\共享-测试软件资料`；仓库进销表、工程资料、人事花名册、镭雕登记等 |
+91|| 定时同步 | SRM / 仓库 / AOI / ICT / ATS / 人事 / 替代料等（`sync_scheduler.py`）；本机启动 warmup 120s |
+126|4. **过渡页收敛**：成品发货(过渡)、生产日报、classic 工程页迁完或降权        

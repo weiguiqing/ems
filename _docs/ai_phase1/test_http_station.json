@@ -1,0 +1,15 @@
+﻿{
+    "ok":  true,
+    "n":  3,
+    "batch_ms":  108,
+    "mo_station":  1,
+    "no_scan":  1,
+    "examples":  [
+                     {
+                         "mo":  "MO202609220002",
+                         "title":  "å¡å¨SMT-AOI",
+                         "stuck":  "no_scan",
+                         "path":  "/production/stations?station=smt\u0026q=WPG-15e8ad"
+                     }
+                 ]
+}

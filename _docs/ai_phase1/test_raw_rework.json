@@ -1,0 +1,11 @@
+{
+  "ok": true,
+  "mo": "MO202609200001",
+  "codes": [
+    "mo_rework_risk",
+    "mo_station"
+  ],
+  "titles": [
+    "返工风险：连续 3 次工序不良"
+  ]
+}
