@@ -186,6 +186,8 @@ type FlowNode = {
 const props = defineProps<{
   soId?: number | null
   q?: string
+  /** 料号：一单多机型展开时按料号取对应进度，避免同单共用最新 MO */
+  modelCode?: string | null
   stuckStation?: string | null
   stuckLabel?: string | null
   stuckPath?: string | null
@@ -460,7 +462,7 @@ async function loadChainFlow() {
   const key = ctxQ.value
   if (!key) return
   try {
-    const res = await fetchOrderChain(key)
+    const res = await fetchOrderChain(key, props.modelCode || undefined)
     chainSteps.value = res.steps || []
     chainMoNo.value = res.mo_no || ''
   } catch {
@@ -517,7 +519,7 @@ async function loadStuck() {
 
 onMounted(() => void loadStuck())
 watch(
-  () => [props.soId, props.q, props.stuckStation, props.stuckPath, props.embedded],
+  () => [props.soId, props.q, props.modelCode, props.stuckStation, props.stuckPath, props.embedded],
   () => {
     resolvedSoId.value = 0
     void loadStuck()

@@ -98,11 +98,62 @@ export async function submitProcessScan(payload: {
   operator?: string
   material_lot?: string
   material_code?: string
+  /** 插件绑定模式：多物料序列号 */
+  material_lots?: string[]
+  /** 与 material_lots 一一对应的手输校验关键字 */
+  material_lot_rules?: string[]
   result?: 'pass' | 'fail' | string
 }) {
   return apiFetch<ProcessScanResult>('/process-scan/scan', {
     method: 'POST',
     body: JSON.stringify(payload),
+  })
+}
+
+export type BindRecord = {
+  id: number
+  barcode: string
+  station: string
+  station_label: string
+  material_lot: string
+  material_code: string
+  purchase_no: string
+  mo_no: string
+  model_code: string
+  operator: string
+  scanned_at: string
+}
+
+export async function fetchBindRecords(
+  opts: {
+    barcode?: string
+    station?: string
+    purchase_no?: string
+    material_lot?: string
+    material_code?: string
+    keyword?: string
+    date_from?: string
+    date_to?: string
+    limit?: number
+  } = {},
+) {
+  const p = new URLSearchParams()
+  if (opts.barcode) p.set('barcode', opts.barcode)
+  if (opts.station) p.set('station', opts.station)
+  if (opts.purchase_no) p.set('purchase_no', opts.purchase_no)
+  if (opts.material_lot) p.set('material_lot', opts.material_lot)
+  if (opts.material_code) p.set('material_code', opts.material_code)
+  if (opts.keyword) p.set('keyword', opts.keyword)
+  if (opts.date_from) p.set('date_from', opts.date_from)
+  if (opts.date_to) p.set('date_to', opts.date_to)
+  if (opts.limit) p.set('limit', String(opts.limit))
+  const qs = p.toString() ? `?${p.toString()}` : ''
+  return apiFetch<{ items: BindRecord[] }>(`/process-scan/binds${qs}`)
+}
+
+export async function deleteBindRecord(id: number) {
+  return apiFetch<{ status: string; message: string; item?: BindRecord }>(`/process-scan/binds/${id}`, {
+    method: 'DELETE',
   })
 }
 
@@ -338,9 +389,12 @@ export type ChainStep = {
   path: string
 }
 
-export function fetchOrderChain(q: string) {
+export function fetchOrderChain(q: string, modelCode?: string) {
+  const p = new URLSearchParams()
+  p.set('q', q)
+  if (modelCode?.trim()) p.set('model_code', modelCode.trim())
   return apiFetch<{ purchase_no: string; mo_no: string; steps: ChainStep[] }>(
-    `/process-scan/chain?q=${encodeURIComponent(q)}`,
+    `/process-scan/chain?${p.toString()}`,
   )
 }
 

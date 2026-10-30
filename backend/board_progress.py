@@ -18,6 +18,62 @@ from models import (
 from process_route_service import resolve_scan_gate_steps
 
 
+def _purchase_distinct_materials(db: Session, purchase_no: str) -> set[str]:
+    """同一销售单下有几个不同料号（加工单 + 订单行）。多料号时禁止空机型扫码整单摊算。"""
+    from engineering_service import normalize_code
+
+    pn = (purchase_no or "").strip()
+    mats: set[str] = set()
+    if not pn:
+        return mats
+    for (mc,) in (
+        db.query(ProductionOrder.material_code)
+        .filter(
+            ProductionOrder.source_so_no == pn,
+            ~ProductionOrder.status.in_(["void", "draft"]),
+        )
+        .distinct()
+        .all()
+    ):
+        n = normalize_code(mc)
+        if n:
+            mats.add(n)
+    for (mc,) in (
+        db.query(SrmOrder.product_goods_no)
+        .filter(SrmOrder.purchase_no == pn)
+        .distinct()
+        .all()
+    ):
+        n = normalize_code(mc)
+        if n:
+            mats.add(n)
+    return mats
+
+
+def _pick_stuck_by_waterline(enabled: list[dict], target: float) -> dict | None:
+    """按水位线取当前卡点：后面站已有过站时，前面未满站视为已过，避免误卡在首站。
+
+    - 有过站：卡在「最远已开工且未满」的站；该站已满则卡下一道未满站
+    - 全未开工：卡在第一道未满站（如 AOI）
+    """
+    if not enabled:
+        return None
+    tgt = float(target or 0)
+    last_started = -1
+    for i, s in enumerate(enabled):
+        if float(s.get("qty") or 0) > 1e-6:
+            last_started = i
+    if last_started >= 0:
+        cur = enabled[last_started]
+        if float(cur.get("qty") or 0) + 1e-6 < tgt:
+            return cur
+        for s in enabled[last_started + 1 :]:
+            if float(s.get("qty") or 0) + 1e-6 < tgt:
+                return s
+        return None
+    return next((s for s in enabled if float(s.get("qty") or 0) + 1e-6 < tgt), None)
+
+
 def _ship_stuck(db: Session, mo: ProductionOrder) -> tuple[str, str]:
     """入库之后：待出库 / 待发货 / 待对账。返回 (path, stuck_label)。"""
     if float(mo.fg_qty or 0) <= 1e-6 and mo.status not in ("fg_done", "closed"):
@@ -468,7 +524,8 @@ def _progress_from_parts(
         else:
             qty = int(counts.get(kind, 0) or 0)
         enabled.append({"key": key, "label": label, "qty": qty, "station": station})
-    stuck = next((s for s in enabled if s["qty"] + 1e-6 < target), None)
+    stuck = _pick_stuck_by_waterline(enabled, target)
+    stuck_idx = next((i for i, s in enumerate(enabled) if s is stuck), -1)
     last = enabled[-1] if enabled else None
     ready = int(last["qty"]) if last else int(target)
     from urllib.parse import quote
@@ -476,7 +533,7 @@ def _progress_from_parts(
     qn = quote(purchase_no or "")
     issued = float(mo.issued_sets or 0)
     mat_ok, mat_lab = _mo_pick_satisfied(db, mo)
-    seen_stuck = False
+    pick_current = False
     chain_steps = []
     if not mat_ok and mo.status not in ("fg_done", "closed"):
         chain_steps.append(
@@ -488,7 +545,7 @@ def _progress_from_parts(
                 "path": _mo_pick_path(mo, db),
             }
         )
-        seen_stuck = True
+        pick_current = True
     elif mat_ok and issued <= 1e-6 and mo.status not in ("fg_done", "closed"):
         # 仓库已调入线边、未记 issued_sets：火车厢标「线边已够」已完成，不再卡领料
         chain_steps.append(
@@ -500,13 +557,16 @@ def _progress_from_parts(
                 "path": "",
             }
         )
-    for step in enabled:
+    for i, step in enumerate(enabled):
         if mo.status in ("fg_done", "closed"):
             state = "done"
-        elif not seen_stuck and step["qty"] + 1e-6 < target:
+        elif pick_current:
+            state = "wait"
+        elif stuck_idx >= 0 and i == stuck_idx:
             state = "current"
-            seen_stuck = True
-        elif not seen_stuck:
+        elif stuck_idx >= 0 and i < stuck_idx:
+            state = "done"
+        elif stuck_idx < 0:
             state = "done"
         else:
             state = "wait"
@@ -521,7 +581,7 @@ def _progress_from_parts(
         )
     if mo.status in ("fg_done", "closed"):
         inbound_state = "done"
-    elif mat_ok and not seen_stuck:
+    elif mat_ok and stuck_idx < 0 and not pick_current:
         inbound_state = "current"
     else:
         inbound_state = "wait"
@@ -605,13 +665,15 @@ def _progress_from_w_route(
             .all()
         )
         has_model_splits = any(normalize_code(mc) for _st, mc, _n in rows2)
+        # 一单多料号：空 model_code 扫码不得摊到每一个料号行（否则进度全变成同一站）
+        multi_mat = len(_purchase_distinct_materials(db, pn)) >= 2
+        block_empty_model = bool(mk) and (has_model_splits or multi_mat)
         for st, mc, n in rows2:
             mc_n = normalize_code(mc)
             if mk:
-                # 本料号；仅当整单没有任何带料号记录时，才把空机型历史并入
                 if mc_n and mc_n != mk:
                     continue
-                if not mc_n and has_model_splits:
+                if not mc_n and block_empty_model:
                     continue
             elif mc_n:
                 # 加工单无机型：不计已拆到具体料号的扫码，避免串数
@@ -664,13 +726,14 @@ def _progress_from_w_route(
             }
         )
 
-    stuck = next((s for s in enabled if s["qty"] + 1e-6 < target), None)
+    stuck = _pick_stuck_by_waterline(enabled, target)
+    stuck_idx = next((i for i, s in enumerate(enabled) if s is stuck), -1)
     last = enabled[-1] if enabled else None
     ready = int(last["qty"]) if last else int(target)
     qn = quote(purchase_no or "")
     issued = float(mo.issued_sets or 0)
     mat_ok, mat_lab = _mo_pick_satisfied(db, mo)
-    seen_stuck = False
+    pick_current = False
     chain_steps = []
     if not mat_ok and mo.status not in ("fg_done", "closed"):
         chain_steps.append(
@@ -682,7 +745,7 @@ def _progress_from_w_route(
                 "path": _mo_pick_path(mo, db),
             }
         )
-        seen_stuck = True
+        pick_current = True
     elif mat_ok and issued <= 1e-6 and mo.status not in ("fg_done", "closed"):
         chain_steps.append(
             {
@@ -693,13 +756,16 @@ def _progress_from_w_route(
                 "path": "",
             }
         )
-    for step in enabled:
+    for i, step in enumerate(enabled):
         if mo.status in ("fg_done", "closed"):
             state = "done"
-        elif not seen_stuck and step["qty"] + 1e-6 < target:
+        elif pick_current:
+            state = "wait"
+        elif stuck_idx >= 0 and i == stuck_idx:
             state = "current"
-            seen_stuck = True
-        elif not seen_stuck:
+        elif stuck_idx >= 0 and i < stuck_idx:
+            state = "done"
+        elif stuck_idx < 0:
             state = "done"
         else:
             state = "wait"
@@ -714,7 +780,7 @@ def _progress_from_w_route(
         )
     if mo.status in ("fg_done", "closed"):
         inbound_state = "done"
-    elif mat_ok and not seen_stuck:
+    elif mat_ok and stuck_idx < 0 and not pick_current:
         inbound_state = "current"
     else:
         inbound_state = "wait"
@@ -840,7 +906,9 @@ def stuck_index_for_purchases(
         )
     else:
         q = q.filter(ProductionOrder.source_so_no.in_(pns))
-    mos = q.order_by(ProductionOrder.id.desc()).limit(max(20, min(int(limit or 120), 200))).all()
+    # 已按采购单过滤：提高上限，避免一单多机型被截断；同料号多 MO 时只保留最新一张
+    cap = max(80, min(max(int(limit or 120), len(pns) * 10), 2000))
+    mos = q.order_by(ProductionOrder.id.desc()).limit(cap).all()
     if not mos:
         return {}
 
@@ -858,7 +926,6 @@ def stuck_index_for_purchases(
         if pn and pn not in srm_by_pn:
             srm_by_pn[pn] = row
 
-    route_cache: dict[tuple[str, str], dict] = {}
     out: dict[tuple[str, str], dict] = {}
     for mo in mos:
         so = so_by_id.get(int(mo.source_so_id or 0)) if mo.source_so_id else None
@@ -869,9 +936,13 @@ def stuck_index_for_purchases(
         model = (mo.material_code or "").strip()
         hit = srm_by_pn.get(so_no) or srm_by_pn.get(ext_po)
         purchase_no = (hit.purchase_no if hit else "") or ext_po or so_no
-        category = (so.order_category if so else "") or "board"
-        customer_id = (hit.customer_id if hit else "") or ""
         model_norm = normalize_code(model)
+        key = (purchase_no, model_norm)
+        # id 已倒序：同一 (订单,料号) 先到的是最新加工单，旧单不得覆盖
+        if key in out:
+            if so_no and (so_no, model_norm) not in out:
+                out[(so_no, model_norm)] = out[key]
+            continue
 
         from mo_fusion_service import enrich_stuck_slot
 
@@ -904,13 +975,8 @@ def stuck_index_for_purchases(
                     label, path = "可入库", _mo_fg_path(mo, db)
 
         slot = enrich_stuck_slot(mo, label, path, station=station)
-        key = (purchase_no, model_norm)
-        prev = out.get(key)
-        if prev and prev.get("label") and not label:
-            pass
-        else:
-            out[key] = slot
-        if so_no and (so_no, model_norm) not in out:
+        out[key] = slot
+        if so_no:
             out[(so_no, model_norm)] = slot
     return out
 
@@ -999,23 +1065,38 @@ def progress_for_so(db: Session, so: ErpSalesOrder) -> dict:
     }
 
 
-def chain_for_query(db: Session, text: str) -> dict:
+def chain_for_query(db: Session, text: str, model_code: str = "") -> dict:
     """按订单号或加工单号给出已勾工序，标出当前这一道。
 
     有加工单：走 MO.route_steps（与 456 执行态一致）。
     无加工单但工程已定 MRS：回退销售单工程路线预览，避免展开空白。
+    model_code：一单多料号时按料号定位加工单，避免展开行共用最新一张 MO 的进度。
     """
+    from engineering_service import normalize_code
+
     key = (text or "").strip()
+    want_model = normalize_code(model_code)
     if not key:
         return {"steps": []}
     so: ErpSalesOrder | None = None
     mo = db.query(ProductionOrder).filter(ProductionOrder.mo_no == key, ProductionOrder.status != "void").first()
+
+    def _pick_mo(q):
+        rows = q.order_by(ProductionOrder.id.desc()).all()
+        if not rows:
+            return None
+        if want_model:
+            for r in rows:
+                if normalize_code(getattr(r, "material_code", None) or "") == want_model:
+                    return r
+        return rows[0]
+
     if not mo:
-        mo = (
-            db.query(ProductionOrder)
-            .filter(ProductionOrder.source_so_no == key, ~ProductionOrder.status.in_(["void", "draft"]))
-            .order_by(ProductionOrder.id.desc())
-            .first()
+        mo = _pick_mo(
+            db.query(ProductionOrder).filter(
+                ProductionOrder.source_so_no == key,
+                ~ProductionOrder.status.in_(["void", "draft"]),
+            )
         )
     if not mo:
         so = (
@@ -1024,24 +1105,18 @@ def chain_for_query(db: Session, text: str) -> dict:
             .first()
         )
         if so:
-            mo = (
-                db.query(ProductionOrder)
-                .filter(
+            mo = _pick_mo(
+                db.query(ProductionOrder).filter(
                     ProductionOrder.source_so_id == so.id,
                     ~ProductionOrder.status.in_(["void", "draft"]),
                 )
-                .order_by(ProductionOrder.id.desc())
-                .first()
             )
             if not mo and so.so_no:
-                mo = (
-                    db.query(ProductionOrder)
-                    .filter(
+                mo = _pick_mo(
+                    db.query(ProductionOrder).filter(
                         ProductionOrder.source_so_no == so.so_no,
                         ~ProductionOrder.status.in_(["void", "draft"]),
                     )
-                    .order_by(ProductionOrder.id.desc())
-                    .first()
                 )
     if mo:
         info = progress_for_mo(db, mo)

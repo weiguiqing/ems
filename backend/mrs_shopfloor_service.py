@@ -186,10 +186,27 @@ def record_bind(
     mo_no: str = "",
     model_code: str = "",
     operator: str = "",
+    require_unique_lot: bool = True,
+    lot_rule: str = "",
 ) -> SmtBindRecord:
     lot = (material_lot or "").strip()
     if not lot:
         raise ValueError("绑料站必须扫物料批次")
+    rule = (lot_rule or "").strip()
+    if rule and rule not in lot:
+        raise ValueError(f"物料序列号未包含校验关键字「{rule}」，不能绑定")
+    if require_unique_lot:
+        hit = (
+            db.query(SmtBindRecord)
+            .filter(SmtBindRecord.material_lot == lot)
+            .order_by(SmtBindRecord.id.desc())
+            .first()
+        )
+        if hit:
+            raise ValueError(
+                f"物料序列号已绑定过：{lot}"
+                + (f"（板码 {hit.barcode}）" if hit.barcode else "")
+            )
     row = SmtBindRecord(
         barcode=(barcode or "").strip(),
         station=normalize_station_code(station),
@@ -204,6 +221,25 @@ def record_bind(
     db.add(row)
     db.flush()
     return row
+
+
+def delete_bind(db: Session, bind_id: int) -> dict[str, Any]:
+    """删除一条绑料明细。"""
+    bid = int(bind_id or 0)
+    if bid <= 0:
+        raise ValueError("无效的绑料记录")
+    row = db.query(SmtBindRecord).filter(SmtBindRecord.id == bid).first()
+    if not row:
+        raise ValueError("绑料记录不存在或已删除")
+    info = {
+        "id": row.id,
+        "barcode": row.barcode or "",
+        "material_lot": row.material_lot or "",
+        "station": row.station or "",
+    }
+    db.delete(row)
+    db.flush()
+    return info
 
 
 def has_bind(db: Session, barcode: str, station: str) -> bool:
@@ -225,8 +261,17 @@ def list_binds(
     barcode: str = "",
     station: str = "",
     purchase_no: str = "",
+    material_lot: str = "",
+    material_code: str = "",
+    keyword: str = "",
+    date_from: str = "",
+    date_to: str = "",
     limit: int = 200,
 ) -> list[dict[str, Any]]:
+    from datetime import timedelta
+
+    from sqlalchemy import or_
+
     q = db.query(SmtBindRecord)
     if (barcode or "").strip():
         q = q.filter(SmtBindRecord.barcode == barcode.strip())
@@ -234,7 +279,45 @@ def list_binds(
         q = q.filter(SmtBindRecord.station == normalize_station_code(station))
     if (purchase_no or "").strip():
         q = q.filter(SmtBindRecord.purchase_no == purchase_no.strip())
-    rows = q.order_by(SmtBindRecord.id.desc()).limit(limit).all()
+    if (material_lot or "").strip():
+        q = q.filter(SmtBindRecord.material_lot.contains(material_lot.strip()))
+    if (material_code or "").strip():
+        q = q.filter(SmtBindRecord.material_code.contains(material_code.strip()))
+    kw = (keyword or "").strip()
+    if kw:
+        like = f"%{kw}%"
+        q = q.filter(
+            or_(
+                SmtBindRecord.barcode.ilike(like),
+                SmtBindRecord.material_lot.ilike(like),
+                SmtBindRecord.material_code.ilike(like),
+                SmtBindRecord.purchase_no.ilike(like),
+                SmtBindRecord.mo_no.ilike(like),
+                SmtBindRecord.model_code.ilike(like),
+                SmtBindRecord.operator.ilike(like),
+            )
+        )
+
+    def _parse_day(raw: str, *, end: bool = False) -> datetime | None:
+        s = (raw or "").strip()[:10]
+        if not s:
+            return None
+        try:
+            d = datetime.strptime(s, "%Y-%m-%d")
+        except ValueError:
+            return None
+        if end:
+            return d + timedelta(days=1)
+        return d
+
+    df = _parse_day(date_from)
+    dt = _parse_day(date_to, end=True)
+    if df:
+        q = q.filter(SmtBindRecord.scanned_at >= df)
+    if dt:
+        q = q.filter(SmtBindRecord.scanned_at < dt)
+
+    rows = q.order_by(SmtBindRecord.id.desc()).limit(max(1, min(int(limit or 200), 2000))).all()
     return [
         {
             "id": r.id,

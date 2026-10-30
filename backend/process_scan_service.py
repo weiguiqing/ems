@@ -904,6 +904,8 @@ def scan_process(
     model_code: str = "",
     material_lot: str = "",
     material_code: str = "",
+    material_lots: list[str] | None = None,
+    material_lot_rules: list[str] | None = None,
     result: str = "pass",
 ) -> dict[str, Any]:
     from mrs_route_exec import (
@@ -1148,10 +1150,57 @@ def scan_process(
                 "purchase_no": selected_pn or prior_pn or laser_pn or print_pn,
             }
 
-    # 绑料站：必须带物料批次
-    if station_needs_bind(station):
-        lot = (material_lot or "").strip()
-        if not lot:
+    # 绑料：强制绑料站必须有批次；插件等站可主动传多条物料序列号（一物料一关键字）
+    bind_pairs: list[tuple[str, str]] = []
+    multi_bind = bool(material_lots)
+    if multi_bind:
+        lots_in = [(x or "").strip() for x in (material_lots or [])]
+        rules_in = [(x or "").strip() for x in (material_lot_rules or [])]
+        if not lots_in or any(not x for x in lots_in):
+            return {
+                "status": "blocked",
+                "message": "绑定模式请扫齐全部物料序列号",
+                "barcode": code,
+                "station": station,
+                "station_label": _station_label(station),
+                "need_bind": True,
+            }
+        if len(rules_in) != len(lots_in):
+            return {
+                "status": "blocked",
+                "message": f"物料数与关键字数不一致（物料 {len(lots_in)} / 关键字 {len(rules_in)}）",
+                "barcode": code,
+                "station": station,
+                "station_label": _station_label(station),
+                "need_bind": True,
+            }
+        if any(not r for r in rules_in):
+            return {
+                "status": "blocked",
+                "message": "每个物料都必须手输各自的校验关键字",
+                "barcode": code,
+                "station": station,
+                "station_label": _station_label(station),
+                "need_bind": True,
+            }
+        if len(set(lots_in)) != len(lots_in):
+            return {
+                "status": "blocked",
+                "message": "本批物料序列号不能重复",
+                "barcode": code,
+                "station": station,
+                "station_label": _station_label(station),
+                "need_bind": True,
+            }
+        bind_pairs = list(zip(lots_in, rules_in))
+    else:
+        one_lot = (material_lot or "").strip()
+        if one_lot:
+            bind_pairs.append((one_lot, ""))
+
+    bind_lots = [p[0] for p in bind_pairs]
+    if station_needs_bind(station) or bind_pairs:
+        if station_needs_bind(station) and not bind_pairs:
             return {
                 "status": "blocked",
                 "message": "绑料站请先扫物料批次，再扫板码",
@@ -1160,27 +1209,39 @@ def scan_process(
                 "station_label": _station_label(station),
                 "need_bind": True,
             }
-        try:
-            record_bind(
-                db,
-                barcode=code,
-                station=station,
-                material_lot=lot,
-                material_code=(material_code or "").strip(),
-                purchase_no=(selected_pn or prior_pn or laser_pn or print_pn or ""),
-                mo_no=(mo.mo_no if mo else ""),
-                model_code=(sel_model or print_model or ""),
-                operator=(operator or "").strip(),
-            )
-        except ValueError as e:
-            return {
-                "status": "blocked",
-                "message": str(e),
-                "barcode": code,
-                "station": station,
-                "station_label": _station_label(station),
-                "need_bind": True,
-            }
+        bind_pn = selected_pn or prior_pn or laser_pn or print_pn or ""
+        bind_model = sel_model or print_model or ""
+        bind_mo = mo.mo_no if mo else ""
+        bind_op = (operator or "").strip()
+        bind_code = (material_code or "").strip()
+        # 插件绑定：每条序列号对应该条关键字（须包含）+ 全局唯一；SMT 批次可复用
+        for i, (lot, rule) in enumerate(bind_pairs):
+            try:
+                record_bind(
+                    db,
+                    barcode=code,
+                    station=station,
+                    material_lot=lot,
+                    material_code=bind_code if i == 0 else "",
+                    purchase_no=bind_pn,
+                    mo_no=bind_mo,
+                    model_code=bind_model,
+                    operator=bind_op,
+                    require_unique_lot=multi_bind,
+                    lot_rule=rule if multi_bind else "",
+                )
+            except ValueError as e:
+                msg = str(e)
+                if multi_bind:
+                    msg = f"物料 {i + 1}：{msg}"
+                return {
+                    "status": "blocked",
+                    "message": msg,
+                    "barcode": code,
+                    "station": station,
+                    "station_label": _station_label(station),
+                    "need_bind": True,
+                }
 
     repair_ticket = None
     if is_repair:
@@ -1395,8 +1456,11 @@ def scan_process(
     db.add(row)
     db.flush()
     msg = f"{_station_label(station)}扫码成功"
-    if station_needs_bind(station) and (material_lot or "").strip():
-        msg = f"{msg}（已绑料 { (material_lot or '').strip() }）"
+    if bind_lots:
+        if len(bind_lots) == 1:
+            msg = f"{msg}（已绑料 {bind_lots[0]}）"
+        else:
+            msg = f"{msg}（已绑料 {len(bind_lots)} 条）"
     if is_repair and station.upper() == "W41":
         msg = "维修QA完成，可回原工序重测"
     elif is_repair and station.upper() == "W40":

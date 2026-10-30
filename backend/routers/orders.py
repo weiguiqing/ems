@@ -287,11 +287,12 @@ def _serialize_orders(
             ict_by_line = ict_counts_by_print_range_for_lines(db, orders) or {}
         except Exception:
             ict_by_line = {}
+        # 一单多机型：limit 要盖住本页所有采购单下的加工单，避免机型进度被截断/串挂
         stuck_index = stuck_index_for_purchases(
             db,
             purchase_nos,
             count_maps=count_maps,
-            limit=max(40, min(len(orders) * 3, 120)),
+            limit=max(80, min(max(len(orders) * 4, len(purchase_nos) * 10), 2000)),
         )
 
     # 计划状态：按 line_key 是否已在「生产主计划」

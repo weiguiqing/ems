@@ -1,1 +1,0 @@
-import{o,Z as f,a1 as n,a2 as c,v as l}from"./index-C0PnB6j0.js";function d(t,a){let r=!1,u=!1,e=!0;o(()=>{r=!0,e=!0,t()}),f(()=>{if(e=!0,r){r=!1;return}t({quiet:!0})}),n(()=>{e=!1}),c(s=>{if(!e||u)return;u=!0;const i=!!s.force||s.source==="tab-refresh";Promise.resolve(t(i?void 0:{quiet:!0})).finally(()=>{u=!1})},a==null?void 0:a.match),l(()=>{e=!1})}export{d as u};

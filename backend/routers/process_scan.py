@@ -37,6 +37,11 @@ class ProcessScanIn(BaseModel):
     operator: str = ""
     material_lot: str = ""
     material_code: str = ""
+    material_lots: list[str] = Field(default_factory=list, description="多物料序列号绑料（插件绑定模式）")
+    material_lot_rules: list[str] = Field(
+        default_factory=list,
+        description="与 material_lots 一一对应的手输校验关键字（序列号须包含对应关键字）",
+    )
     result: str = Field("pass", description="pass / fail（fail 开维修单）")
 
 
@@ -115,10 +120,14 @@ def api_stations():
 
 
 @router.get("/chain")
-def api_chain(q: str = Query(""), db: Session = Depends(get_db)):
+def api_chain(
+    q: str = Query(""),
+    model_code: str = Query("", description="料号：一单多机型时按料号取对应加工单进度"),
+    db: Session = Depends(get_db),
+):
     from board_progress import chain_for_query
 
-    return chain_for_query(db, q)
+    return chain_for_query(db, q, model_code=model_code)
 
 
 @router.get("/wip")
@@ -139,12 +148,53 @@ def api_binds(
     barcode: str = "",
     station: str = "",
     purchase_no: str = "",
-    limit: int = Query(200, ge=1, le=500),
+    material_lot: str = "",
+    material_code: str = "",
+    keyword: str = Query("", description="板码/物料序列号/料号/订单/操作人"),
+    date_from: str = Query("", description="YYYY-MM-DD"),
+    date_to: str = Query("", description="YYYY-MM-DD"),
+    limit: int = Query(500, ge=1, le=2000),
     db: Session = Depends(get_db),
 ):
     from mrs_shopfloor_service import list_binds
 
-    return {"items": list_binds(db, barcode=barcode, station=station, purchase_no=purchase_no, limit=limit)}
+    return {
+        "items": list_binds(
+            db,
+            barcode=barcode,
+            station=station,
+            purchase_no=purchase_no,
+            material_lot=material_lot,
+            material_code=material_code,
+            keyword=keyword,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+        )
+    }
+
+
+@router.delete("/binds/{bind_id}")
+def api_delete_bind(
+    bind_id: int,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    if principal.role == "packing":
+        raise HTTPException(status_code=403, detail="包装账号不可删除绑料")
+    from mrs_shopfloor_service import delete_bind
+
+    try:
+        info = delete_bind(db, bind_id)
+        db.commit()
+        return {"status": "ok", "message": "已删除", "item": info}
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        db.rollback()
+        logger.exception("process-scan/binds delete failed")
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.get("/repairs")
@@ -382,6 +432,8 @@ def api_scan(
             model_code=body.model_code,
             material_lot=body.material_lot,
             material_code=body.material_code,
+            material_lots=list(body.material_lots or []),
+            material_lot_rules=list(body.material_lot_rules or []),
             result=body.result,
         )
         if result.get("status") in ("ok", "already_scanned"):

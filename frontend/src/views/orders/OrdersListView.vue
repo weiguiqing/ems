@@ -160,6 +160,7 @@
                   embedded
                   :so-id="soIdFromRow(row) || undefined"
                   :q="row.purchase_no || ''"
+                  :model-code="row.product_goods_no || ''"
                   :stuck-station="row.stuck_station || ''"
                   :stuck-label="row.stuck_label || ''"
                   :stuck-path="row.stuck_path || ''"

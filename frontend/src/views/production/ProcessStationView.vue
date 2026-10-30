@@ -66,6 +66,27 @@
                     placeholder="可空，按板码认单"
                   />
                 </label>
+                <div v-if="isPluginStation" class="scan-field scan-result-field">
+                  <span>模式</span>
+                  <div class="scan-result-toggle" role="group" aria-label="插件扫码模式">
+                    <button
+                      type="button"
+                      class="scan-result-btn is-pass"
+                      :class="{ active: pluginMode === 'normal' }"
+                      @click="setPluginMode('normal')"
+                    >
+                      正常
+                    </button>
+                    <button
+                      type="button"
+                      class="scan-result-btn is-fail"
+                      :class="{ active: pluginMode === 'bind' }"
+                      @click="setPluginMode('bind')"
+                    >
+                      绑定
+                    </button>
+                  </div>
+                </div>
                 <label v-if="needBind" class="scan-field">
                   <span>物料批次</span>
                   <el-input v-model="materialLot" clearable size="large" placeholder="先扫批次" />
@@ -99,11 +120,80 @@
                   v-model="barcode"
                   size="large"
                   class="scan-code-input"
-                  :placeholder="needBind ? '再扫板码，回车过站' : '扫板码，回车过站'"
+                  :disabled="pluginBindPending"
+                  :placeholder="pluginBindPlaceholder"
                   @keyup.enter="onScan"
                 />
               </label>
-              <p class="scan-console-tip">焦点保持在板码框 · 连续扫不用点鼠标</p>
+              <div v-if="pluginBindActive" class="plugin-bind-panel">
+                <div class="plugin-bind-head">
+                  <strong v-if="pendingBarcode">板码 {{ pendingBarcode }}</strong>
+                  <strong v-else>绑定物料</strong>
+                  <span class="muted">一物料一手输关键字 · 扫码须包含对应关键字 · 序列号全局唯一</span>
+                  <el-button v-if="pendingBarcode" link type="danger" @click="cancelPluginBind">
+                    取消板码
+                  </el-button>
+                </div>
+                <div class="plugin-bind-count">
+                  <span>物料数</span>
+                  <el-input-number
+                    v-model="pluginBindCount"
+                    :min="1"
+                    :max="100"
+                    size="small"
+                    @change="syncPluginSlots"
+                  />
+                  <el-button size="small" @click="addPluginSlot">+ 物料</el-button>
+                </div>
+                <div
+                  v-for="(slot, idx) in pluginSlots"
+                  :key="idx"
+                  class="plugin-bind-slot is-pair"
+                >
+                  <span>物料 {{ idx + 1 }}</span>
+                  <el-input
+                    v-model="slot.rule"
+                    size="large"
+                    clearable
+                    placeholder="手输本物料关键字"
+                    @keyup.enter="focusPluginLot(idx)"
+                  />
+                  <el-input
+                    :ref="(el) => setPluginLotRef(el, idx)"
+                    v-model="slot.lot"
+                    size="large"
+                    clearable
+                    :disabled="!pendingBarcode"
+                    :placeholder="
+                      pendingBarcode
+                        ? slot.rule.trim()
+                          ? `扫序列号（须含 ${slot.rule.trim()}）`
+                          : '先手输关键字再扫'
+                        : '先扫板码'
+                    "
+                    @keyup.enter="onPluginLotEnter(idx)"
+                  />
+                </div>
+                <div class="plugin-bind-actions">
+                  <el-button
+                    type="primary"
+                    :loading="scanning"
+                    :disabled="!pendingBarcode"
+                    @click="submitPluginBind"
+                  >
+                    绑定并过站
+                  </el-button>
+                </div>
+              </div>
+              <p class="scan-console-tip">
+                {{
+                  pluginBindPending
+                    ? '先手输各物料关键字，再扫对应序列号'
+                    : pluginBindActive
+                      ? '先设物料数并手输各关键字，再扫板码'
+                      : '焦点保持在板码框 · 连续扫不用点鼠标'
+                }}
+              </p>
             </section>
 
             <div
@@ -169,6 +259,7 @@
                   :row-class-name="recentRowClass"
                   @row-click="onRecentRowClick"
                 >
+                  <el-table-column type="index" label="序号" width="56" align="center" />
                   <el-table-column prop="scanned_at" label="时间" width="160" />
                   <el-table-column label="结果" width="110">
                     <template #default="{ row }">
@@ -413,6 +504,8 @@ const SCAN_STATIONS = new Set([
 
 const BIND_STATIONS = new Set(['W04', 'W09', 'W30', 'W31'])
 const REPAIR_STATIONS = new Set(['W40', 'W41'])
+const PLUGIN_STATIONS = new Set(['W10', 'PLUGIN'])
+const PLUGIN_MODE_KEY = 'ems.pluginScanMode'
 
 function isScanStation(code: string) {
   if (!code) return false
@@ -428,6 +521,11 @@ function isRepairStation(code: string) {
   return REPAIR_STATIONS.has(code) || REPAIR_STATIONS.has(code.toUpperCase())
 }
 
+function isPluginStationCode(code: string) {
+  const u = (code || '').trim().toUpperCase()
+  return PLUGIN_STATIONS.has(u) || u === 'PLUGIN'
+}
+
 const barcode = ref('')
 const scanPo = ref('')
 /** 待做行点选的料号/加工单：已扫列表按此过滤，避免一单多机型共用同一个「已扫」数 */
@@ -438,6 +536,17 @@ const scanResult = ref<'pass' | 'fail'>('pass')
 const scanning = ref(false)
 const barcodeInputRef = ref<{ focus?: () => void; input?: HTMLInputElement; $el?: HTMLElement } | null>(null)
 const focusTimers: number[] = []
+
+/** 插件站：正常过站 / 绑定（每物料各自手输关键字，不自动恢复） */
+const pluginMode = ref<'normal' | 'bind'>('normal')
+const pendingBarcode = ref('')
+const pluginBindCount = ref(1)
+const pluginSlots = ref<{ rule: string; lot: string }[]>([{ rule: '', lot: '' }])
+const pluginLotRefs: Array<{ focus?: () => void; input?: HTMLInputElement; $el?: HTMLElement } | null> = []
+
+function emptyPluginSlot() {
+  return { rule: '', lot: '' }
+}
 
 function clearFocusTimers() {
   while (focusTimers.length) window.clearTimeout(focusTimers.pop())
@@ -549,12 +658,112 @@ async function loadMatBanner() {
 const flowMode = computed(() => !!FLOW_NAMES[station.value] || isScanStation(station.value))
 const needBind = computed(() => isBindStation(station.value))
 const isRepair = computed(() => isRepairStation(station.value))
+const isPluginStation = computed(() => isPluginStationCode(station.value))
+const pluginBindActive = computed(() => isPluginStation.value && pluginMode.value === 'bind')
+const pluginBindPending = computed(() => pluginBindActive.value && !!pendingBarcode.value.trim())
+const pluginBindPlaceholder = computed(() => {
+  if (pluginBindPending.value) return `已锁定 ${pendingBarcode.value}`
+  if (pluginBindActive.value) return '手输各关键字后扫板码'
+  if (needBind.value) return '再扫板码，回车过站'
+  return '扫板码，回车过站'
+})
 /** W40：专用返工维修台（待修列表 + 扫码开工 + 留档） */
 const isW40RepairDesk = computed(() => station.value.toUpperCase() === 'W40')
 const routeRepairBarcode = computed(() => String(route.query.barcode || '').trim())
 /** 可选：smt / dip / assy，来自三个维修菜单或 ?segment= */
 const routeRepairSegment = computed(() => String(route.query.segment || '').trim().toLowerCase())
 const focusQ = computed(() => String(route.query.q || '').trim())
+
+async function setPluginMode(mode: 'normal' | 'bind') {
+  if (mode === 'normal') {
+    pluginMode.value = 'normal'
+    try {
+      localStorage.setItem(PLUGIN_MODE_KEY, 'normal')
+    } catch {
+      /* ignore */
+    }
+    cancelPluginBind()
+    return
+  }
+  pluginMode.value = 'bind'
+  syncPluginSlots()
+  try {
+    localStorage.setItem(PLUGIN_MODE_KEY, 'bind')
+  } catch {
+    /* ignore */
+  }
+  ElMessage.info('请为每个物料手输关键字，再扫板码与序列号')
+  focusBarcode()
+}
+
+function cancelPluginBind() {
+  pendingBarcode.value = ''
+  pluginSlots.value = Array.from({ length: Math.max(1, pluginBindCount.value) }, () => emptyPluginSlot())
+  focusBarcode()
+}
+
+/** 校验单条：该物料自己的关键字须出现在序列号中 + 本批不重复 */
+function validatePluginLot(idx: number): string | null {
+  const slot = pluginSlots.value[idx]
+  const rule = (slot?.rule || '').trim()
+  const s = (slot?.lot || '').trim()
+  if (!rule) return `物料 ${idx + 1} 请先手输关键字`
+  if (/\s/.test(rule)) return `物料 ${idx + 1} 关键字不能含空格`
+  if (!s) return `物料 ${idx + 1} 请扫序列号`
+  if (!s.includes(rule)) return `物料 ${idx + 1} 序列号未包含「${rule}」，不能过站`
+  const dupIdx = pluginSlots.value.findIndex((x, i) => i !== idx && (x.lot || '').trim() === s)
+  if (dupIdx >= 0) return `与物料 ${dupIdx + 1} 序列号重复`
+  return null
+}
+
+function syncPluginSlots() {
+  const n = Math.max(1, Math.min(100, Number(pluginBindCount.value) || 1))
+  pluginBindCount.value = n
+  const cur = pluginSlots.value
+  if (cur.length === n) return
+  if (cur.length < n) {
+    pluginSlots.value = [
+      ...cur,
+      ...Array.from({ length: n - cur.length }, () => emptyPluginSlot()),
+    ]
+  } else {
+    pluginSlots.value = cur.slice(0, n)
+  }
+}
+
+function addPluginSlot() {
+  if (pluginSlots.value.length >= 100) return
+  pluginBindCount.value = pluginSlots.value.length + 1
+  pluginSlots.value.push(emptyPluginSlot())
+}
+
+function setPluginLotRef(el: unknown, idx: number) {
+  pluginLotRefs[idx] = (el as { focus?: () => void; input?: HTMLInputElement; $el?: HTMLElement } | null) || null
+}
+
+function focusPluginLot(idx: number) {
+  void nextTick(() => {
+    const inst = pluginLotRefs[idx]
+    inst?.focus?.()
+    const native = inst?.input || (inst?.$el?.querySelector?.('input') as HTMLInputElement | null | undefined)
+    native?.focus?.()
+    native?.select?.()
+  })
+}
+
+function onPluginLotEnter(idx: number) {
+  const err = validatePluginLot(idx)
+  if (err) {
+    ElMessage.warning(err)
+    focusPluginLot(idx)
+    return
+  }
+  if (idx < pluginSlots.value.length - 1) {
+    focusPluginLot(idx + 1)
+    return
+  }
+  void submitPluginBind()
+}
 const waitingShown = computed(() => {
   const k = focusQ.value.toLowerCase()
   if (!k) return waiting.value
@@ -658,6 +867,10 @@ const flowHint = computed(() => {
     return '返工维修台：看全部待修板，扫码认板开始修；修好必填不良现象、位号、怎么修好，再去维修QA。'
   if (isRepair.value) return '维修QA：扫板码关维修单后回原站重测。'
   if (needBind.value) return '绑料站：先扫物料批次，再扫板码过站。'
+  if (pluginBindActive.value)
+    return '绑定模式：每个物料各自手输关键字，扫入序列号须包含对应关键字，且全局唯一。'
+  if (isPluginStation.value)
+    return '插件扫码：默认正常过站；切「绑定」为每个物料手输关键字后再扫码绑定。'
   if (isScanStation(station.value)) return '扫板码就过这一站。不合格可选「不良→维修」。须按工艺顺序过站。'
   return '在制加工单。点右边按钮记当前卡住的工序。'
 })
@@ -886,8 +1099,98 @@ async function guideAfterScan(res: ProcessScanResult) {
   }
 }
 
+async function runProcessScan(
+  code: string,
+  lots: string[] = [],
+  rules: string[] = [],
+) {
+  const wantFail = !isRepair.value && scanResult.value === 'fail'
+  const res = await submitProcessScan({
+    station: station.value as ProcessStation,
+    barcode: code,
+    purchase_no: scanPo.value.trim(),
+    material_lot: lots.length ? '' : materialLot.value.trim(),
+    material_lots: lots.length ? lots : undefined,
+    material_lot_rules: lots.length ? rules : undefined,
+    result: isRepair.value ? 'pass' : scanResult.value,
+  })
+  if (res.status === 'ok') {
+    const msg = res.message || '已扫'
+    ElMessage.success(msg)
+    speakScanMessage(wantFail ? '不通过' : '通过', wantFail ? 'err' : 'ok')
+    if (needBind.value) materialLot.value = ''
+    if (scanResult.value === 'fail') scanResult.value = 'pass'
+    pendingBarcode.value = ''
+    // 成功后清空序列号，保留各物料关键字便于连扫
+    pluginSlots.value = pluginSlots.value.map((s) => ({ rule: s.rule, lot: '' }))
+    await guideAfterScan(res)
+  } else if (res.status === 'already_scanned') {
+    const msg = res.message || '已扫过'
+    ElMessage.warning(msg)
+    speakScanMessage('已扫过', 'warn')
+  } else {
+    const msg = res.message || '不能过站'
+    ElMessage.error(msg)
+    speakScanMessage('不通过', 'err')
+    if (/领料|未领|没领/.test(msg)) {
+      try {
+        await ElMessageBox.confirm(msg + '\n\n去领料？', '不能过站', {
+          type: 'warning',
+          confirmButtonText: '去领料',
+          cancelButtonText: '继续扫',
+        })
+        const path =
+          matBanner.value?.pickPath ||
+          (scanPo.value.trim()
+            ? `/warehouse/material?q=${encodeURIComponent(scanPo.value.trim())}`
+            : '/warehouse/material')
+        await router.push(path)
+      } catch {
+        /* 继续扫 */
+      }
+    }
+  }
+  await loadFlow()
+}
+
+async function submitPluginBind() {
+  if (scanning.value) return
+  const code = pendingBarcode.value.trim()
+  if (!code) {
+    ElMessage.warning('请先扫板码')
+    focusBarcode()
+    return
+  }
+  for (let i = 0; i < pluginSlots.value.length; i++) {
+    const err = validatePluginLot(i)
+    if (err) {
+      ElMessage.warning(err)
+      focusPluginLot(i)
+      return
+    }
+  }
+  const lots = pluginSlots.value.map((s) => (s.lot || '').trim())
+  const rules = pluginSlots.value.map((s) => (s.rule || '').trim())
+  scanning.value = true
+  try {
+    await runProcessScan(code, lots, rules)
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '扫码失败'
+    ElMessage.error(msg)
+    speakScanMessage('不通过', 'err')
+  } finally {
+    scanning.value = false
+    if (pendingBarcode.value.trim()) focusPluginLot(0)
+    else focusBarcode()
+  }
+}
+
 async function onScan() {
   if (scanning.value) return
+  if (pluginBindPending.value) {
+    focusPluginLot(0)
+    return
+  }
   const code = barcode.value.trim()
   if (!code) {
     focusBarcode()
@@ -898,53 +1201,24 @@ async function onScan() {
     ElMessage.warning('绑料站请先扫物料批次')
     return
   }
+  // 插件绑定模式：先锁板码，再按各物料关键字扫序列号
+  if (pluginBindActive.value) {
+    const missRule = pluginSlots.value.findIndex((s) => !(s.rule || '').trim())
+    if (missRule >= 0) {
+      ElMessage.warning(`请先手输物料 ${missRule + 1} 的关键字`)
+      return
+    }
+    pendingBarcode.value = code
+    barcode.value = ''
+    syncPluginSlots()
+    ElMessage.success(`板码已锁定，请按各关键字扫 ${pluginBindCount.value} 个物料序列号`)
+    focusPluginLot(0)
+    return
+  }
   scanning.value = true
   barcode.value = ''
   try {
-    const wantFail = !isRepair.value && scanResult.value === 'fail'
-    const res = await submitProcessScan({
-      station: station.value as ProcessStation,
-      barcode: code,
-      purchase_no: scanPo.value.trim(),
-      material_lot: materialLot.value.trim(),
-      result: isRepair.value ? 'pass' : scanResult.value,
-    })
-    if (res.status === 'ok') {
-      const msg = res.message || '已扫'
-      ElMessage.success(msg)
-      // 语音只播：通过 / 不通过（合格过站=通过；不良送修=不通过）
-      speakScanMessage(wantFail ? '不通过' : '通过', wantFail ? 'err' : 'ok')
-      if (needBind.value) materialLot.value = ''
-      if (scanResult.value === 'fail') scanResult.value = 'pass'
-      await guideAfterScan(res)
-    } else if (res.status === 'already_scanned') {
-      const msg = res.message || '已扫过'
-      ElMessage.warning(msg)
-      speakScanMessage('已扫过', 'warn')
-    } else {
-      const msg = res.message || '不能过站'
-      ElMessage.error(msg)
-      speakScanMessage('不通过', 'err')
-      // 仅真正缺料时引导领料；订单不匹配等不要误弹「去领料」
-      if (/领料|未领|没领/.test(msg)) {
-        try {
-          await ElMessageBox.confirm(msg + '\n\n去领料？', '不能过站', {
-            type: 'warning',
-            confirmButtonText: '去领料',
-            cancelButtonText: '继续扫',
-          })
-          const path =
-            matBanner.value?.pickPath ||
-            (scanPo.value.trim()
-              ? `/warehouse/material?q=${encodeURIComponent(scanPo.value.trim())}`
-              : '/warehouse/material')
-          await router.push(path)
-        } catch {
-          /* 继续扫 */
-        }
-      }
-    }
-    await loadFlow()
+    await runProcessScan(code)
   } catch (e) {
     const msg = e instanceof Error ? e.message : '扫码失败'
     ElMessage.error(msg)
@@ -1246,6 +1520,78 @@ watch(
 .scan-result-btn.active.is-fail {
   background: var(--scan-fail);
   color: #fff;
+}
+
+.plugin-prefix-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.plugin-prefix-row .el-input {
+  flex: 1;
+}
+
+.plugin-bind-panel {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px dashed var(--scan-line);
+  border-radius: 12px;
+  background: rgba(245, 248, 252, 0.9);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.plugin-bind-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.plugin-bind-head .muted {
+  color: var(--scan-muted);
+  font-size: 13px;
+}
+
+.plugin-bind-count {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--scan-muted);
+}
+
+.plugin-bind-slot {
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  gap: 8px;
+  align-items: center;
+}
+
+.plugin-bind-slot.is-pair {
+  grid-template-columns: 64px minmax(120px, 0.9fr) minmax(160px, 1.2fr);
+}
+
+.plugin-bind-slot > span {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--scan-muted);
+}
+
+@media (max-width: 900px) {
+  .plugin-bind-slot.is-pair {
+    grid-template-columns: 64px 1fr;
+  }
+  .plugin-bind-slot.is-pair > span {
+    grid-column: 1 / -1;
+  }
+}
+
+.plugin-bind-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .scan-console-tip {

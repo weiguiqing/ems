@@ -208,6 +208,7 @@ def _barcode_has_station(db: Session, barcode: str, route_no: str) -> bool:
     """条码是否已过该 W 站（含旧站码别名）。
 
     ProcessScanRecord 无 result 列：合格过站才写记录，不良走维修单不过站。
+    SMT-AOI（W07）：机台 AoiBoardResult PASS 也算已过，避免「机台已测却显示未过 AOI」。
     """
     code = (barcode or "").strip()
     if not code:
@@ -221,7 +222,19 @@ def _barcode_has_station(db: Session, barcode: str, route_no: str) -> bool:
         .filter(ProcessScanRecord.barcode == code, ProcessScanRecord.station.in_(aliases))
         .first()
     )
-    return bool(hit)
+    if hit:
+        return True
+    # 机台 AOI PASS 顶 W07：不必再手工扫 AOI 站（现场常见「机台已测、系统仍卡未过 AOI」）
+    cur = canonical_w(w).upper()
+    if cur == "W07" or "smt" in {a.lower() for a in aliases}:
+        try:
+            from board_gate import check_aoi_pass
+
+            if check_aoi_pass(db, code).get("ok"):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def assert_route_order(

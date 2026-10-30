@@ -98,13 +98,26 @@ export function canAccessMenu(item: MenuItem, user: AuthUser | null): boolean {
             p === 'prd-process' ||
             p === 'production-daily',
         )
+      const bindsOk =
+        item.key === 'prd-binds' &&
+        pages.some(
+          (p) =>
+            p === 'prd-binds' ||
+            p === 'prd-battlefield' ||
+            p === 'prd-floor' ||
+            p === 'prd-process' ||
+            p === 'prd-repair' ||
+            p === 'prd-repair-smt' ||
+            p === 'prd-repair-dip' ||
+            p === 'production-daily',
+        )
       const finOk =
         (item.key === 'fin-order-confirm' || item.key === 'fin-order-approve') &&
         pages.some((p) => p === 'fin-order-confirm' || p === 'fin-order-approve' || p === 'ship-so-recon')
       const hrOk =
         (item.key === 'flow-hr' || item.key === 'hr-staff' || item.key === 'hr-attendance') &&
         (['admin', 'hr', 'pmc'].includes(user.role) || pages.includes('hr-staff') || pages.includes('hr-attendance'))
-      if (!inboundOk && !flowOk && !battlefieldOk && !repairOk && !finOk && !hrOk) return false
+      if (!inboundOk && !flowOk && !battlefieldOk && !repairOk && !bindsOk && !finOk && !hrOk) return false
     }
     if (hasUsers && !hasRoles && !inUsers) return false
     return true
@@ -318,6 +331,7 @@ export const menuTree: MenuItem[] = [
       { key: 'prd-repair-smt', title: 'SMT维修', path: '/production/repairs/smt', group: '维修', roles: R_PROD },
       { key: 'prd-repair-dip', title: 'DIP维修', path: '/production/repairs/dip', group: '维修', roles: R_PROD },
       { key: 'prd-repair-assy', title: '整机维修', path: '/production/repairs/assy', group: '维修', roles: R_PROD },
+      { key: 'prd-binds', title: '绑料明细', path: '/production/binds', group: '绑料', roles: R_PROD },
     ],
   },
   {

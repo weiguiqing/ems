@@ -545,6 +545,12 @@ const router = createRouter({
           meta: { title: '整机维修', repairSegment: 'assy' },
         },
         {
+          path: 'production/binds',
+          name: 'production-binds',
+          component: () => import('@/views/production/BindRecordsView.vue'),
+          meta: { title: '绑料明细' },
+        },
+        {
           path: 'production/battlefield',
           name: 'production-battlefield',
           component: () => import('@/views/production/ProductionBattlefieldView.vue'),
