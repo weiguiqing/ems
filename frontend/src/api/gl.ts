@@ -39,8 +39,16 @@ export function reviewGlVoucher(id: number) {
   return apiFetch<GlVoucher>(`/finance/gl/vouchers/${id}/review`, { method: 'POST' })
 }
 
+export function unreviewGlVoucher(id: number) {
+  return apiFetch<GlVoucher>(`/finance/gl/vouchers/${id}/unreview`, { method: 'POST' })
+}
+
 export function postGlVoucher(id: number) {
   return apiFetch<GlVoucher>(`/finance/gl/vouchers/${id}/post`, { method: 'POST' })
+}
+
+export function reverseGlVoucher(id: number) {
+  return apiFetch<GlVoucher>(`/finance/gl/vouchers/${id}/reverse`, { method: 'POST' })
 }
 
 export function createCostAccrual(amount: number, remark = '') {

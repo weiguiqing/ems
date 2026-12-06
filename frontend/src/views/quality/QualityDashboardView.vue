@@ -333,8 +333,9 @@ function resizeCharts() {
   respChart?.resize()
 }
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   loadError.value = ''
   try {
     summary.value = await fetchQaMonthlyDashboard({
@@ -348,7 +349,7 @@ async function load() {
     loadError.value = e instanceof Error ? e.message : '加载失败'
     ElMessage.error(loadError.value)
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -365,8 +366,8 @@ function goRepair() {
   void router.push('/quality/repairs')
 }
 function goEvents() {
-  tabs.openTab('/quality/events', '异常与巡检')
-  void router.push('/quality/events')
+  tabs.openTab('/quality/sync', '月报同步')
+  void router.push('/quality/sync')
 }
 
 watch([month, customer], () => {

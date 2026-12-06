@@ -147,6 +147,20 @@ export function deleteRole(id: number) {
   return apiFetch<{ ok: boolean }>(`/org/roles/${id}`, { method: 'DELETE' })
 }
 
+export type PageActionRegistry = {
+  pages: Record<
+    string,
+    {
+      buttons: { code: string; title: string; action: string }[]
+      hints: string[]
+    }
+  >
+}
+
+export function fetchPageActionRegistry() {
+  return apiFetch<PageActionRegistry>('/org/page-action-registry')
+}
+
 export type AccountPermUser = {
   id: number
   username: string

@@ -121,16 +121,38 @@ DEFAULT_CONFIG = {
     "eng_auto_review_enabled": True,
     "engineering_customers": [],
     "customers": DEFAULT_CUSTOMERS,
-    # 惠州 AOI 采集端：D 盘原始库 + 转发 SwiftMOM（双写，现网不断）
+    # 惠州 AOI 采集端：D 盘原始库；默认不外发
     "aoi_collector": {
         "enabled": True,
         "db_path": r"D:\EMS-collector\aoi_ingest.db",
-        "forward_base": "http://192.168.110.200:8080/swiftmom/api",
-        "forward_enabled": True,
-        "pilot_site": "HZJLC/SMT-AOI-L04",
-        "pilot_line": "HZJLC/SMT-L04",
-        "pilot_machine": "B002",
+        "forward_base": "",
+        "forward_enabled": False,
+        "pilot_site": "",
+        "pilot_line": "",
+        "pilot_machine": "",
         "forward_timeout_sec": 15,
+        # DIP 炉后：来源 IP 173 或机台 DIPB001；勿用 SMT 的 B001
+        "post_oven_machines": ["DIPB001"],
+        "post_oven_client_ips": ["192.168.110.173"],
+        "post_oven_exclude_site_prefixes": ["SMT-AOI", "HZJLC/SMT-AOI"],
+        "post_oven_credit_on": "all",
+        # 本厂机台档案：报文缺站位/线别时按机器号或 IP 补本厂名
+        "machine_profiles": [
+            {
+                "machine_no": "SMTB001",
+                "client_ips": ["192.168.110.86"],
+                "site": "SMT-AOI-L01",
+                "line": "SMT-L01",
+            }
+        ],
+        "local_mes_enabled": True,
+        "local_mes_accept_ems_users": True,
+        "local_mes_users": [
+            {"user_no": "123", "password": "123", "display_name": "DIP-AOI"}
+        ],
+        "local_mes_company": "EMS",
+        "local_mes_org": "景立创",
+        "post_oven_forward_enabled": False,
     },
     # 文控中心月度品质报表（准实时扫目录）
     "qa_monthly": {
@@ -140,6 +162,30 @@ DEFAULT_CONFIG = {
         "max_files_per_sync": 80,
         "lookback_months": 12,
         "parse_types": [4, 5, 7, 8, 9],
+    },
+    # 资材条码打印记录（景立创条码 / 客供条码 Excel）
+    "barcode_print": {
+        "auto_sync_enabled": True,
+        "sync_interval_minutes": 30,
+        "root_path": r"\\192.168.0.10\惠州景立创资材部文件\条码打印记录",
+    },
+    # 库管王销售订单 → 业务订单（ErpSalesOrder）
+    # min_doc_date：仅首次/本地无单时的起点；incremental=true 时定时按本地 max(doc_date) 增量
+    "kuguanwang_sales": {
+        "auto_sync_enabled": True,
+        "sync_daily_hour": 7,
+        "sync_daily_minute": 0,
+        "min_doc_date": "2026-11-23",
+        "incremental": True,
+        "page_size": 50,
+        "with_details": True,
+    },
+    # 库管王启用 BOM → 工程 BOM（与销售同日链路：BOM → 销售 → 回绑）
+    "kuguanwang_bom": {
+        "auto_sync_enabled": True,
+        "with_details": True,
+        "page_size": 100,
+        "max_pages": 0,
     },
 }
 
@@ -404,12 +450,35 @@ def save_config(data: dict) -> dict:
 
 
 def expand_customer_ids_for_filter(customer_id: str = "") -> list[str]:
-    """把客户 ID 展开为自身 + 别名，供订单/工程筛选。"""
+    """把客户 ID 展开为自身 + 别名，供订单/工程筛选。
+
+    支持：
+    - 进度板 ID（如 ems:A061）
+    - 裸客户代码（A061 / 061）→ 补 ems: 前缀
+    """
     cid = (customer_id or "").strip()
     if not cid:
         return []
     out = [cid]
+    # 客户代码输入：A061 / 061 → ems:A061（进度板多为 ems: 前缀）
+    if not cid.lower().startswith("ems:"):
+        code = cid
+        ems_id = f"ems:{code}"
+        if ems_id not in out:
+            out.append(ems_id)
+        # 纯数字段时也尝试带常见前缀 A（与主数据 061→A061 一致）
+        if code and code[0].isdigit():
+            for prefix in ("A", "a"):
+                alt = f"ems:{prefix}{code}"
+                if alt not in out:
+                    out.append(alt)
+    else:
+        bare = cid[4:].strip()
+        if bare and bare not in out:
+            out.append(bare)
     cust = get_customer(cid)
+    if not cust and cid.lower().startswith("ems:"):
+        cust = get_customer(cid[4:].strip())
     if cust:
         for alias in cust.get("customer_id_aliases") or []:
             a = str(alias).strip()
@@ -418,10 +487,15 @@ def expand_customer_ids_for_filter(customer_id: str = "") -> list[str]:
     # 反向：若传入的是别名，找回主 ID
     for item in get_enabled_customers() or []:
         aliases = [str(a).strip() for a in (item.get("customer_id_aliases") or [])]
-        if cid in aliases or cid == str(item.get("id") or "").strip():
-            main = str(item.get("id") or "").strip()
+        item_id = str(item.get("id") or "").strip()
+        if cid in aliases or cid == item_id or (cid.lower().startswith("ems:") and cid[4:] == item_id):
+            main = item_id
             if main and main not in out:
                 out.insert(0, main)
+            if main and not main.lower().startswith("ems:"):
+                ems_main = f"ems:{main}"
+                if ems_main not in out:
+                    out.append(ems_main)
             for a in aliases:
                 if a and a not in out:
                     out.append(a)

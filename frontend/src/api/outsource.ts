@@ -110,6 +110,10 @@ export function confirmShip(id: number) {
   return apiFetch<ShipDoc>(`/outsource/ships/${id}/confirm`, { method: 'POST' })
 }
 
+export function reverseShip(id: number) {
+  return apiFetch<ShipDoc>(`/outsource/ships/${id}/reverse`, { method: 'POST' })
+}
+
 export function registerBarcode(body: {
   ww_id: number
   barcode: string
@@ -125,6 +129,10 @@ export function createInspectFromWw(wwId: number) {
 
 export function fetchInspects() {
   return apiFetch<{ items: InspectDoc[] }>('/outsource/inspects')
+}
+
+export function reverseInspect(id: number) {
+  return apiFetch<InspectDoc>(`/outsource/inspects/${id}/reverse`, { method: 'POST' })
 }
 
 export function judgeInspect(id: number, lines: Array<{ line_id: number; pass_qty: number; fail_qty: number }>) {
@@ -156,4 +164,8 @@ export function fetchReturns() {
 
 export function confirmReturn(id: number) {
   return apiFetch<ReturnDoc>(`/outsource/returns/${id}/confirm`, { method: 'POST' })
+}
+
+export function reverseReturn(id: number) {
+  return apiFetch<ReturnDoc>(`/outsource/returns/${id}/reverse`, { method: 'POST' })
 }

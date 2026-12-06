@@ -45,12 +45,13 @@ from schemas import (
     WarehouseOperationIn,
     WorkbookSnapshotOut,
 )
-from system_auth import AuthPrincipal, require_system_auth
+from system_auth import AuthPrincipal, deny_unless_action, require_system_auth
 from warehouse_excel import build_template_workbook, export_inventory_workbook, resolve_share_dir, sync_all_from_share
 from warehouse_inbound_excel import build_inbound_template_workbook, parse_inbound_excel
 from warehouse_issue_excel import build_issue_template_workbook, issue_template_filename, parse_issue_excel
 from warehouse_batch import (
     approve_inbound_receipt,
+    approve_inbound_receipts_batch,
     batch_inbound,
     batch_issue_order,
     change_inbound_lines_owner,
@@ -76,6 +77,8 @@ from warehouse_service import (
     get_material,
     reject_issue,
     reject_return,
+    reverse_issue,
+    reverse_return,
     stock_in,
 )
 from substitution_service import resolve_group_stock
@@ -672,6 +675,7 @@ def api_approve_material_inbound(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
+    deny_unless_action(principal, "stock-inbound", "audit")
     if not principal.can_approve_inbound:
         raise HTTPException(status_code=403, detail="没有入库审核权限（管理员或 PMC 可审核）")
     try:
@@ -682,6 +686,33 @@ def api_approve_material_inbound(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.commit()
     return result
+
+
+class InboundApproveBatchIn(BaseModel):
+    receipt_nos: list[str] = []
+
+
+@router.post("/material-inbounds/approve-batch")
+def api_approve_material_inbound_batch(
+    body: InboundApproveBatchIn,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    """勾选多张入库单一键批量审核。"""
+    deny_unless_action(principal, "stock-inbound", "audit")
+    if not principal.can_approve_inbound:
+        raise HTTPException(status_code=403, detail="没有入库审核权限（管理员或 PMC 可审核）")
+    try:
+        # 逐单已在 service 内 commit/rollback，此处不再二次 commit
+        return approve_inbound_receipts_batch(
+            db,
+            body.receipt_nos or [],
+            principal.display_name or principal.username,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 class OwnerChangeIn(BaseModel):
@@ -715,6 +746,7 @@ def api_update_material_inbound_lines(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
+    deny_unless_action(principal, "stock-inbound", "edit")
     if principal.role not in ("admin", "pmc", "warehouse"):
         raise HTTPException(status_code=403, detail="没有修改入库单的权限")
     try:
@@ -757,6 +789,7 @@ def api_delete_material_inbounds(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
+    deny_unless_action(principal, "stock-inbound", "delete")
     if principal.role not in ("admin", "pmc", "warehouse"):
         raise HTTPException(status_code=403, detail="没有删除入库行的权限")
     try:
@@ -775,6 +808,7 @@ def api_reverse_material_inbound(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
+    deny_unless_action(principal, "stock-inbound", "unaudit")
     if not principal.can_approve_inbound:
         raise HTTPException(status_code=403, detail="没有反审核权限（管理员或 PMC）")
     try:
@@ -892,43 +926,67 @@ def api_owner_balances(
 
 @router.get("/customers")
 def warehouse_customers(db: Session = Depends(get_db)):
-    """仓库客户下拉：id/name 均为客户码（A061…），入库落账也用该码。"""
+    """仓库客户下拉：id=客户码（入库/筛选用），name=客户名称（界面展示，可模糊搜）。"""
     from config import get_engineering_customers
+    from master_data_service import is_line_side_owner
+    from models import SrmOrder
     from planning_service import resolve_stock_owner_code
 
-    codes: dict[str, str] = {}
+    codes: set[str] = set()
+    name_by_code: dict[str, str] = {}
+
+    def _remember(code: str, name: str = "") -> None:
+        c = (code or "").strip()
+        if not c or c.lower() in ("internal", "kgw"):
+            return
+        codes.add(c)
+        n = (name or "").strip()
+        if n and n.upper() != c.upper() and (not name_by_code.get(c) or name_by_code[c] == c):
+            name_by_code[c] = n
 
     for c in get_engineering_customers():
         code = resolve_stock_owner_code(c.get("customer_id") or c.get("name") or "")
         if code:
-            codes[code] = code
-
-    from master_data_service import is_line_side_owner
+            _remember(code, str(c.get("name") or ""))
 
     for row in db.query(WarehouseMaterial.customer_id).distinct():
         raw = row[0] or ""
         if is_line_side_owner(raw):
             continue
         code = resolve_stock_owner_code(raw)
-        if code and code.lower() not in ("internal", "kgw"):
-            codes.setdefault(code, code)
+        if code:
+            _remember(code)
 
     for customer in load_config().get("customers", []):
         code = resolve_stock_owner_code(customer.get("id") or "")
         if code:
-            codes.setdefault(code, code)
+            _remember(code, str(customer.get("name") or ""))
 
     for row in db.query(ErpCustomer).filter(ErpCustomer.is_active.is_(True)).all():
         code = resolve_stock_owner_code(row.code or "")
         if code:
-            codes.setdefault(code, code)
+            _remember(code, (row.name or "").strip())
 
     for (raw,) in db.query(ErpSalesOrder.customer_code).distinct():
         code = resolve_stock_owner_code(raw or "")
         if code:
-            codes.setdefault(code, code)
+            _remember(code)
 
-    return [{"id": cid, "name": name} for cid, name in sorted(codes.items(), key=lambda x: x[0])]
+    # 包装订单上的客户名优先补齐（PCBA半成品仓 / 整机成品仓常用）
+    for cid, cname in (
+        db.query(SrmOrder.customer_id, SrmOrder.customer_name).distinct().all()
+    ):
+        code = resolve_stock_owner_code(cid or "")
+        if code:
+            _remember(code, (cname or "").strip())
+
+    out = []
+    for cid in sorted(codes):
+        label = (name_by_code.get(cid) or "").strip() or cid
+        out.append({"id": cid, "name": label, "code": cid})
+    # 按名称排序，便于按客户名找
+    out.sort(key=lambda x: (str(x.get("name") or "").lower(), str(x.get("id") or "")))
+    return out
 
 
 _OPEN_ORDER_STATUS_LABELS = {
@@ -1007,20 +1065,33 @@ def finished_goods_list(
     keyword: str = "",
     include_completed: bool = Query(False),
     only_with_inbound: bool = Query(False),
+    category: str = Query("", description="board=PCBA库存 / finished=成品库存；空=不限"),
+    ship_plan_id: int = Query(0, description="按 PMC 发货计划过滤（已确认）"),
+    pack_today: bool = Query(
+        False, description="True=按已确认发货计划展示包装任务（订单/计划/已包装/待完成）"
+    ),
+    plan_date: str = Query("", description="发货计划日期 YYYY-MM-DD；空=今天"),
     limit: int = Query(2000, ge=1, le=5000),
     db: Session = Depends(get_db),
 ):
-    """成品库存列表：客户/订单/机型/订单量/客户收货/入库/结存；待出库可发货。"""
+    """PCBA/成品库存列表（查询展示）：客户/订单/机型/订单量/客户收货/入库/结存。"""
     from finished_goods_service import list_finished_goods
 
-    rows = list_finished_goods(
-        db,
-        customer_id=customer_id,
-        keyword=keyword,
-        include_completed=include_completed,
-        only_with_inbound=only_with_inbound,
-        limit=limit,
-    )
+    try:
+        rows = list_finished_goods(
+            db,
+            customer_id=customer_id,
+            keyword=keyword,
+            include_completed=include_completed,
+            only_with_inbound=only_with_inbound,
+            category=category,
+            ship_plan_id=ship_plan_id,
+            pack_today=pack_today,
+            plan_date=plan_date,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return [FinishedGoodsRowOut(**row) for row in rows]
 
 
@@ -1365,6 +1436,7 @@ def api_stock_in(
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
     _require_warehouse(principal)
+    deny_unless_action(principal, "stock-inbound", "add")
     stock_in(
         db,
         payload.material_id,
@@ -1383,6 +1455,7 @@ def api_create_issue(
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
     _require_warehouse(principal)
+    deny_unless_action(principal, "scan-wh-issue", "add", "edit")
     issue = create_issue(
         db,
         payload.material_id,
@@ -1437,6 +1510,20 @@ def api_reject_issue(
     if not principal.is_warehouse and not principal.is_dept:
         raise HTTPException(status_code=403, detail="无权限")
     issue = reject_issue(db, issue_id, principal, remark)
+    db.commit()
+    db.refresh(issue)
+    return issue
+
+
+@router.post("/issues/{issue_id}/reverse", response_model=StockIssueOut)
+def api_reverse_issue(
+    issue_id: int,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    if not principal.is_warehouse and not principal.is_dept:
+        raise HTTPException(status_code=403, detail="无权限")
+    issue = reverse_issue(db, issue_id, principal)
     db.commit()
     db.refresh(issue)
     return issue
@@ -1505,6 +1592,20 @@ def api_reject_return(
     row = reject_return(db, return_id, principal.display_name or principal.username, remark)
     db.commit()
     db.refresh(row)
+    return row
+
+
+@router.post("/returns/{return_id}/reverse", response_model=StockReturnOut)
+def api_reverse_return(
+    return_id: int,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    _require_warehouse(principal)
+    row = reverse_return(db, return_id, principal.display_name or principal.username)
+    db.commit()
+    db.refresh(row)
+    return row
     return row
 
 
@@ -1702,6 +1803,7 @@ def create_operation(
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
     _require_warehouse(principal)
+    deny_unless_action(principal, "stock-inbound", "edit", "add")
     row = apply_movement(
         db,
         body.material_id,
@@ -1731,6 +1833,7 @@ def api_batch_inbound(
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
     _require_warehouse(principal)
+    deny_unless_action(principal, "stock-inbound", "add")
     result = batch_inbound(
         db,
         body.customer_id.strip(),
@@ -1741,6 +1844,7 @@ def api_batch_inbound(
         giver=body.giver or "",
         receiver=body.receiver or "",
         so_id=body.so_id,
+        entry=body.entry or "",
     )
     db.commit()
     return _batch_result_out(result)
@@ -2017,3 +2121,92 @@ def export_inventory(
 def dept_summary(db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_system_auth)):
     # 部门领料菜单已下线（计划书清理死入口）；接口保留 410 避免静默误用
     raise HTTPException(status_code=410, detail="部门领料模块已下线，请改用仓库管理相关功能")
+
+
+@router.get("/material-progress")
+def api_material_progress(
+    keyword: str = Query(""),
+    customer_id: str = Query(""),
+    workorder_filter: str = Query("has", pattern="^(all|has|missing)$"),
+    completed: str = Query("incomplete", pattern="^(all|incomplete|completed)$"),
+    stuck: str = Query(
+        "all",
+        pattern="^(all|open|inbound|kit|lock|smt|dip|assy|mo|done)$",
+        description="卡点：open=未齐备；或具体节点",
+    ),
+    beat: str = Query(
+        "command",
+        description="排序：command=跟指挥台节拍；today=仅今日有计划；released=按下达时间",
+    ),
+    so_id: Optional[int] = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    """仓库物料进度：入库→齐套→锁料→SMT/DIP/组装调拨（领用在订单进度）。默认跟指挥台节拍。"""
+    _require_warehouse(principal)
+    from material_progress_service import list_material_progress
+
+    return list_material_progress(
+        db,
+        keyword=keyword,
+        customer_id=customer_id,
+        workorder_filter=workorder_filter,
+        completed=completed,
+        stuck=stuck,
+        beat=beat,
+        so_id=so_id,
+        page=page,
+        page_size=page_size,
+    )
+
+
+class MaterialProgressRecalcKitIn(BaseModel):
+    so_ids: list[int] = []
+
+
+@router.post("/material-progress/recalc-kit")
+def api_material_progress_recalc_kit(
+    body: MaterialProgressRecalcKitIn,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    """按销售单重算已锁行齐套快照（入库后自愈 / 物料进度手工刷新）。不改占库。"""
+    _require_warehouse(principal)
+    deny_unless_action(principal, "stock-material-progress", "edit")
+    from mc_kitting_lock import refresh_kit_locks_after_inbound
+
+    so_ids = [int(x) for x in (body.so_ids or []) if int(x or 0) > 0]
+    if not so_ids:
+        from models import SoMaterialLock
+        from sqlalchemy import or_
+
+        so_ids = [
+            int(r[0])
+            for r in (
+                db.query(SoMaterialLock.so_id)
+                .filter(
+                    SoMaterialLock.status == "posted",
+                    or_(
+                        SoMaterialLock.kit_shortage_count > 0,
+                        SoMaterialLock.kit_status.in_(("partial", "shortage", "short")),
+                    ),
+                )
+                .distinct()
+                .limit(40)
+                .all()
+            )
+            if r[0]
+        ]
+    try:
+        kit = refresh_kit_locks_after_inbound(
+            db,
+            so_ids=so_ids,
+            material_codes=[],
+            operator=principal.display_name or principal.username or "物料进度",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    return {"kit": kit}

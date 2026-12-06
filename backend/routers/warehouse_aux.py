@@ -18,6 +18,8 @@ from warehouse_aux_service import (
     list_transfers,
     post_stocktake,
     post_transfer,
+    reverse_stocktake,
+    reverse_transfer,
     stocktake_to_dict,
     transfer_to_dict,
 )
@@ -104,6 +106,18 @@ def api_post_st(sid: int, db: Session = Depends(get_db), principal: AuthPrincipa
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+@router.post("/stocktakes/{sid}/reverse")
+def api_reverse_st(sid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_wh)):
+    try:
+        reverse_stocktake(db, sid, user=principal.username)
+        db.commit()
+        row, lines = get_stocktake(db, sid)
+        return stocktake_to_dict(row, lines)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 @router.get("/transfers")
 def api_list_tf(kind: str = Query(""), db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_wh)):
     items = []
@@ -129,6 +143,18 @@ def api_create_tf(body: TransferIn, db: Session = Depends(get_db), principal: Au
 def api_post_tf(tid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_wh)):
     try:
         post_transfer(db, tid, user=principal.username)
+        db.commit()
+        row, lines = get_transfer(db, tid)
+        return transfer_to_dict(row, lines)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/transfers/{tid}/reverse")
+def api_reverse_tf(tid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_wh)):
+    try:
+        reverse_transfer(db, tid, user=principal.username)
         db.commit()
         row, lines = get_transfer(db, tid)
         return transfer_to_dict(row, lines)

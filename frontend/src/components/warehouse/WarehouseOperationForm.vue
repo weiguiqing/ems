@@ -15,7 +15,7 @@
             <el-input-number v-model="qty" :min="0.0001" :precision="4" style="width: 100%" />
           </el-form-item>
         </el-col>
-        <el-col :span="12">
+        <el-col v-if="showGiver" :span="12">
           <el-form-item :label="giverLabel" :required="giverRequired">
             <el-input v-model="giver" :placeholder="giverPlaceholder" />
           </el-form-item>
@@ -118,9 +118,10 @@ const isIssueLike = computed(() =>
   ['issue', 'overissue', 'smt_loss', 'adjust', 'customer_return'].includes(movementType.value),
 )
 
+/** 入库类不再填送货人；发料/退客等仍保留给方 */
+const showGiver = computed(() => !isInboundLike.value)
 const giverLabel = computed(() => {
   if (movementType.value === 'customer_return') return '退料人'
-  if (isInboundLike.value) return '送货人'
   if (isIssueLike.value) return '发料人'
   return '给方'
 })
@@ -132,13 +133,13 @@ const receiverLabel = computed(() => {
 })
 const giverPlaceholder = computed(() => {
   if (movementType.value === 'customer_return') return '仓库 / 谁经手退客'
-  return isInboundLike.value ? '送货人 / 谁送来的' : '谁发出的'
+  return '谁发出的'
 })
 const receiverPlaceholder = computed(() => {
   if (movementType.value === 'customer_return') return '退回客户 / 签收人'
   return isInboundLike.value ? '仓管签收人' : '领料 / 接收人'
 })
-const giverRequired = computed(() => isInboundLike.value || movementType.value === 'customer_return')
+const giverRequired = computed(() => movementType.value === 'customer_return')
 
 watch(
   () => props.materialId,

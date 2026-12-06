@@ -3,7 +3,7 @@
     :loading="loading"
     :total="total"
     :show-search="false"
-    show-add
+    :show-add="canAdd"
     :add-label="`新增${pageCategoryLabel}`"
     @add="openEdit()"
     @refresh="load"
@@ -15,8 +15,9 @@
       </el-select>
       <el-select v-model="dateField" size="small" style="width: 86px" @change="onSearch">
         <el-option label="交期" value="delivery" />
-        <el-option label="单据" value="doc" />
+        <el-option label="下单" value="doc" />
       </el-select>
+      <span class="so-date-range-wrap">
       <el-date-picker
         v-model="dateRange"
         type="daterange"
@@ -26,31 +27,55 @@
         end-placeholder="止"
         unlink-panels
         clearable
-        style="width: 200px"
+          :style="{ width: '220px' }"
         @change="onSearch"
       />
+      </span>
       <el-button size="small" type="primary" plain @click="onSearch">查询</el-button>
     </template>
     <template #extra-actions>
-      <el-button size="small" type="success" plain :loading="exporting" :disabled="!selectedRows.length" @click="onExportXlsx">
-        导出勾选 XLSX{{ selectedRows.length ? `（${selectedRows.length}）` : '' }}
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
+      <el-button
+        v-if="canExport"
+        size="small"
+        type="success"
+        plain
+        :loading="exporting"
+        :disabled="!selectedRows.length"
+        @click="onExportXlsx"
+      >
+        导出勾选 XLSX{{ selectedSoCount ? `（${selectedSoCount}）` : '' }}
+      </el-button>
+      <el-button
+        v-if="canDeleteOrder"
+        size="small"
+        type="danger"
+        plain
+        :loading="batchDeleting"
+        :disabled="!selectedSoCount"
+        @click="onBatchDelete"
+      >
+        删除勾选{{ selectedSoCount ? `（${selectedSoCount}）` : '' }}
       </el-button>
     </template>
     <template #pager>
       <el-pagination
-        v-model:current-page="page"
-        v-model:page-size="pageSize"
+        :current-page="page"
+        :page-size="pageSize"
         :total="total"
         :page-sizes="[20, 50, 100, 200]"
         layout="total, sizes, prev, pager, next, jumper"
         small
         background
-        @current-change="load"
+        @current-change="onPageChange"
         @size-change="onPageSizeChange"
       />
     </template>
 
         <el-table
+          ref="soTableRef"
           :key="listKey"
           v-loading="loading"
           :data="flatRows"
@@ -65,6 +90,7 @@
           @expand-change="onExpandChange"
           @selection-change="onSelectionChange"
           @row-dblclick="(row) => openEdit(row.so)"
+          @header-dragend="onSoHeaderDragEnd"
         >
           <el-table-column type="expand" width="40">
             <template #default="{ row }">
@@ -101,7 +127,7 @@
                   <el-table-column label="BOM" min-width="120" show-overflow-tooltip>
                     <template #default="{ row: ln }">
                       <span :class="ln.bom_model_id ? 'so-kit-ok' : 'so-kit-miss'">
-                        {{ ln.bom_no || (ln.bom_model_id ? '已绑' : '未绑定') }}
+                        {{ ln.bom_no || (ln.bom_model_id ? '已绑(无编号)' : '未绑定') }}
                       </span>
                     </template>
                   </el-table-column>
@@ -110,17 +136,20 @@
                   </el-table-column>
                 </el-table>
                 <div class="so-kit-actions">
-                  <el-button type="primary" size="small" @click="openEdit(row.so)">修改</el-button>
-                  <el-button
-                    type="danger"
-                    size="small"
-                    plain
-                    :disabled="!canDelete(row.so)"
-                    :loading="acting === `${row.so.id}:delete`"
-                    @click="onDelete(row.so)"
-                  >
-                    删除
+                  <el-button type="primary" size="small" @click="openEdit(row.so)">
+                    {{ canEdit ? '修改' : '查看' }}
                   </el-button>
+              <el-button
+                    v-if="canDeleteOrder"
+                type="danger"
+                size="small"
+                    plain
+                :disabled="!canDelete(row.so)"
+                :loading="acting === `${row.so.id}:delete`"
+                @click="onDelete(row.so)"
+              >
+                删除
+              </el-button>
                   <el-button
                     v-if="row.so.status === 'pending_eng' || row.so.eng_bom_checked || row.so.eng_process_confirmed"
                     type="warning"
@@ -134,27 +163,27 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column type="selection" width="42" fixed="left" />
+          <el-table-column type="selection" width="42" fixed="left" reserve-selection />
           <el-table-column type="index" label="序号" width="56" :index="(i: number) => i + 1" fixed="left" />
           <el-table-column
             v-for="col in visibleCols"
             :key="col.key"
             :prop="col.prop"
             :label="col.label"
-            :width="col.width"
-            :min-width="col.minWidth"
+            v-bind="colSizeProps(col.key, col.width || col.minWidth || 100)"
+            :fixed="colFixed(col.key)"
             :align="col.align || 'left'"
             show-overflow-tooltip
           >
             <template #header>
               <span
                 class="so-col-header"
-                :class="{ 'is-dragging': headerDragKey === col.key }"
+                :class="{ 'is-dragging': dragKey === col.key }"
                 draggable="true"
                 @dragstart.stop="onHeaderDragStart(col.key, $event)"
                 @dragover.prevent
                 @drop.stop.prevent="onHeaderDrop(col.key)"
-                @dragend="headerDragKey = ''"
+                @dragend="dragKey = ''"
                 @contextmenu.prevent="openHeaderMenu(col.key, $event)"
               >
                 {{ col.label }}
@@ -169,11 +198,12 @@
                   v-if="row.line.bom_model_id"
                   link
                   type="primary"
+                  :title="row.line.bom_no ? '查看 BOM 明细' : '已绑定但缺编号，点此查看明细'"
                   @click="openBomDetail(row)"
                 >
-                  {{ row.line.bom_no || '查看详情' }}
+                  {{ row.line.bom_no || '已绑(无编号)' }}
                 </el-button>
-                <span v-else class="so-bom-empty">{{ row.line.bom_no || '未绑定' }}</span>
+                <span v-else class="so-bom-empty" title="本行尚未绑定工程 BOM">未绑定</span>
               </span>
               <span
                 v-else-if="col.key === 'unit_price'"
@@ -206,13 +236,29 @@
           隐藏「{{ colMeta[headerMenu.key]?.label || headerMenu.key }}」
         </button>
         <div class="so-header-menu-divider" />
-        <label v-for="key in colOrder" :key="key" class="so-header-menu-item">
-          <el-checkbox v-model="colVisible[key]">{{ colMeta[key]?.label || key }}</el-checkbox>
+        <label v-for="key in layoutOrder" :key="key" class="so-header-menu-item">
+          <el-checkbox
+            :model-value="isColVisible(key)"
+            @update:model-value="(v: boolean) => setColVisible(key, v)"
+          >{{ colMeta[key]?.label || key }}</el-checkbox>
         </label>
         <div class="so-header-menu-divider" />
-        <button type="button" class="so-header-menu-action" @click="resetCols(); closeHeaderMenu()">恢复默认</button>
+        <button type="button" class="so-header-menu-action" @click="resetLayout(); closeHeaderMenu()">恢复默认</button>
       </div>
     </Teleport>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="SO_LAYOUT_LABELS"
+      :default-order="SO_DEFAULT_ORDER"
+      :default-widths="SO_DEFAULT_WIDTHS"
+      :default-frozen="SO_DEFAULT_FROZEN"
+      @apply="applyLayout"
+    />
 
     <el-dialog
       v-model="open"
@@ -262,7 +308,7 @@
                 </el-form-item>
               </el-col>
               <el-col :span="8">
-                <el-form-item label="PCBA订单号">
+                <el-form-item :label="soNoFieldLabel">
                   <el-input :model-value="form.so_no || '保存后自动生成'" disabled />
                 </el-form-item>
               </el-col>
@@ -272,7 +318,7 @@
                     v-model="form.customer_code"
                     :disabled="!editable"
                     clearable
-                    placeholder="输入代码带出名称"
+                    placeholder="如 061 可认 A061"
                     @blur="onCustomerCodeLookup"
                     @keyup.enter="onCustomerCodeLookup"
                   />
@@ -291,6 +337,20 @@
                 </el-form-item>
               </el-col>
               <el-col :span="8">
+                <el-form-item label="下单日期">
+                  <el-date-picker
+                    v-model="form.doc_date"
+                    type="date"
+                    value-format="YYYY-MM-DD"
+                    placeholder="新增订单日期"
+                    style="width: 100%"
+                    :disabled="!editable"
+                  />
+                </el-form-item>
+              </el-col>
+            </el-row>
+            <el-row :gutter="12">
+              <el-col :span="8">
                 <el-form-item label="交期">
                   <el-date-picker
                     v-model="form.delivery_date"
@@ -302,8 +362,6 @@
                   />
                 </el-form-item>
               </el-col>
-            </el-row>
-            <el-row :gutter="12">
               <el-col :span="8">
                 <el-form-item label="计税方式">
                   <el-select v-model="form.tax_method" clearable style="width: 100%" :disabled="!editable">
@@ -321,13 +379,11 @@
                 </el-form-item>
               </el-col>
             </el-row>
-            <div v-if="showProcessPicker" class="so-source-block">
-              <div class="so-source-title">大工序（按型号在明细行勾选）</div>
+            <div v-if="showEngProcessTip" class="so-source-block">
+              <div class="so-source-title">过站工序</div>
               <p class="so-source-tip">
-                每个型号各自勾选大工序（如 SMT → DIP → ICT测试 → ATE测试 → 三防涂覆 → 组装 → 整机测试）。勾了 SMT
-                才出钢网，勾了 DIP 才出波峰治具，勾了测试类才出测试工装。
+                商务录单无需勾选工序。各机型过站细工序由工程在「订单核对」时按料号勾选确认。
               </p>
-              <div v-if="orderMajorSummary" class="so-major-summary">本单汇总：{{ orderMajorSummary }}</div>
             </div>
             <el-form-item label="强制BOM">
               <el-switch v-model="form.require_bom" :disabled="!editable" />
@@ -337,7 +393,7 @@
           </el-form>
           <div style="margin: 8px 0 12px; font-weight: 600">订单行</div>
           <div class="so-lines-wrap">
-            <el-table :data="form.lines" border size="small" style="min-width: 1600px">
+            <el-table :data="form.lines" border size="small" style="min-width: 1380px">
               <el-table-column label="货品类别" width="130">
                 <template #default="{ row }">
                   <el-select
@@ -356,7 +412,16 @@
                 </template>
               </el-table-column>
               <el-table-column label="货品编号" min-width="110">
-                <template #default="{ row }"><el-input v-model="row.material_code" size="small" :disabled="!editable" /></template>
+                <template #default="{ row }">
+                  <el-input
+                    v-model="row.material_code"
+                    size="small"
+                    :disabled="!editable"
+                    placeholder="编号（自动带名称）"
+                    @blur="onMaterialCodeLookup(row)"
+                    @keyup.enter="onMaterialCodeLookup(row)"
+                  />
+                </template>
               </el-table-column>
               <el-table-column label="货品名称" min-width="180">
                 <template #default="{ row }">
@@ -364,34 +429,13 @@
                     v-model="row.material_name"
                     size="small"
                     :disabled="!editable"
-                    placeholder="品名（自动带大工序）"
+                    placeholder="品名（编号自动带出）"
                     @blur="syncLineMaterialName(row)"
                   />
                 </template>
               </el-table-column>
               <el-table-column label="货品规格" min-width="120">
                 <template #default="{ row }"><el-input v-model="row.spec" size="small" :disabled="!editable" /></template>
-              </el-table-column>
-              <el-table-column v-if="showProcessPicker" label="大工序" min-width="360">
-                <template #default="{ row }">
-                  <el-select
-                    :model-value="row.major_processes || []"
-                    multiple
-                    clearable
-                    size="small"
-                    placeholder="勾选本型号大工序"
-                    style="width: 100%"
-                    :disabled="!editable"
-                    @change="(v: string[]) => onLineMajorsChange(row, v)"
-                  >
-                    <el-option
-                      v-for="o in majorProcessOptions"
-                      :key="o.code"
-                      :label="o.label"
-                      :value="o.code"
-                    />
-                  </el-select>
-                </template>
               </el-table-column>
               <el-table-column label="单位" width="72">
                 <template #default="{ row }"><el-input v-model="row.unit" size="small" :disabled="!editable" /></template>
@@ -439,6 +483,9 @@
                   </span>
                 </template>
               </el-table-column>
+              <el-table-column label="金额" width="110" align="right">
+                <template #default="{ row }">{{ lineAmount(row) }}</template>
+              </el-table-column>
               <el-table-column label="工程费" width="100">
                 <template #default="{ row }">
                   <el-input-number v-model="row.engineering_fee" :min="0" size="small" controls-position="right" :disabled="!editable" />
@@ -470,6 +517,21 @@
                   </el-select>
                 </template>
               </el-table-column>
+              <el-table-column label="客户工单号" min-width="140">
+                <template #default="{ row }">
+                  <el-input
+                    v-model="row.customer_wo_no"
+                    size="small"
+                    placeholder="如 WWGD80-…"
+                    :disabled="!editable"
+                  />
+                </template>
+              </el-table-column>
+              <el-table-column label="备注" min-width="140">
+                <template #default="{ row }">
+                  <el-input v-model="row.remark" size="small" placeholder="行备注" :disabled="!editable" />
+                </template>
+              </el-table-column>
               <el-table-column v-if="editable" label="" width="56" fixed="right">
                 <template #default="{ $index }">
                   <el-button link type="danger" @click="form.lines.splice($index, 1)">删</el-button>
@@ -479,7 +541,7 @@
           </div>
           <el-button v-if="editable" style="margin-top: 8px" @click="form.lines.push(emptyLine())">加一行</el-button>
           <div class="so-source-block" style="margin-top: 14px">
-            <div class="so-source-title">来源确认（按大工序必填）</div>
+            <div class="so-source-title">来源确认（按工序必填）</div>
             <p v-if="!editable && form.id" class="so-source-tip">
               已确认不可直接改。客供改自购等：先反审 → 改来源 → 保存 → 再请工程核对。若已有计划/加工单，须先作废或反审下游。
             </p>
@@ -519,6 +581,17 @@
         </el-tab-pane>
       </el-tabs>
       <template v-else>
+        <div class="so-pdf-import-bar">
+          <el-upload
+            :show-file-list="false"
+            accept=".pdf,.png,.jpg,.jpeg,.bmp,.webp"
+            :disabled="poParsing"
+            :http-request="onParsePoUpload"
+          >
+            <el-button v-if="canAdd" size="small" type="primary" plain :loading="poParsing">导入 PDF 识别填单</el-button>
+          </el-upload>
+          <span class="so-pdf-import-tip">支持委托加工合同（如 WWJGD-…），识别后预填，核对再保存</span>
+        </div>
         <el-form label-width="100px" size="small">
           <el-row :gutter="12">
             <el-col :span="8">
@@ -527,8 +600,13 @@
               </el-form-item>
             </el-col>
             <el-col :span="8">
-              <el-form-item label="PCBA订单号" required>
-                <el-input v-model="form.so_no" clearable placeholder="请输入PCBA订单号" maxlength="64" />
+              <el-form-item :label="soNoFieldLabel" required>
+                <el-input
+                  v-model="form.so_no"
+                  clearable
+                  :placeholder="`请输入${soNoFieldLabel}`"
+                  maxlength="64"
+                />
               </el-form-item>
             </el-col>
             <el-col :span="8">
@@ -536,7 +614,7 @@
                 <el-input
                   v-model="form.customer_code"
                   clearable
-                  placeholder="输入代码带出名称"
+                  placeholder="如 061 可认 A061"
                   @blur="onCustomerCodeLookup"
                   @keyup.enter="onCustomerCodeLookup"
                 />
@@ -555,6 +633,19 @@
               </el-form-item>
             </el-col>
             <el-col :span="8">
+              <el-form-item label="下单日期">
+                <el-date-picker
+                  v-model="form.doc_date"
+                  type="date"
+                  value-format="YYYY-MM-DD"
+                  placeholder="新增订单日期"
+                  style="width: 100%"
+                />
+              </el-form-item>
+            </el-col>
+          </el-row>
+          <el-row :gutter="12">
+            <el-col :span="8">
               <el-form-item label="交期">
                 <el-date-picker
                   v-model="form.delivery_date"
@@ -565,8 +656,6 @@
                 />
               </el-form-item>
             </el-col>
-          </el-row>
-          <el-row :gutter="12">
             <el-col :span="8">
               <el-form-item label="计税方式">
                 <el-select v-model="form.tax_method" clearable style="width: 100%">
@@ -584,13 +673,11 @@
               </el-form-item>
             </el-col>
           </el-row>
-          <div v-if="showProcessPicker" class="so-source-block">
-            <div class="so-source-title">大工序（按型号在明细行勾选）</div>
+          <div v-if="showEngProcessTip" class="so-source-block">
+            <div class="so-source-title">过站工序</div>
             <p class="so-source-tip">
-              每个型号各自勾选大工序（如 SMT → DIP → ICT测试 → ATE测试 → 三防涂覆 → 组装 → 整机测试）。勾了 SMT
-              才出钢网，勾了 DIP 才出波峰治具，勾了测试类才出测试工装。
+              商务录单无需勾选工序。各机型过站细工序由工程在「订单核对」时按料号勾选确认。
             </p>
-            <div v-if="orderMajorSummary" class="so-major-summary">本单汇总：{{ orderMajorSummary }}</div>
           </div>
           <el-form-item label="强制BOM">
             <el-switch v-model="form.require_bom" />
@@ -600,7 +687,7 @@
         </el-form>
         <div style="margin: 8px 0 12px; font-weight: 600">订单行</div>
         <div class="so-lines-wrap">
-          <el-table :data="form.lines" border size="small" style="min-width: 1600px">
+          <el-table :data="form.lines" border size="small" style="min-width: 1380px">
             <el-table-column label="货品类别" width="130">
               <template #default="{ row }">
                 <el-select
@@ -618,40 +705,28 @@
               </template>
             </el-table-column>
             <el-table-column label="货品编号" min-width="110">
-              <template #default="{ row }"><el-input v-model="row.material_code" size="small" /></template>
+              <template #default="{ row }">
+                <el-input
+                  v-model="row.material_code"
+                  size="small"
+                  placeholder="编号（自动带名称）"
+                  @blur="onMaterialCodeLookup(row)"
+                  @keyup.enter="onMaterialCodeLookup(row)"
+                />
+              </template>
             </el-table-column>
             <el-table-column label="货品名称" min-width="180">
               <template #default="{ row }">
                 <el-input
                   v-model="row.material_name"
                   size="small"
-                  placeholder="品名（自动带大工序）"
+                  placeholder="品名（编号自动带出）"
                   @blur="syncLineMaterialName(row)"
                 />
               </template>
             </el-table-column>
             <el-table-column label="货品规格" min-width="120">
               <template #default="{ row }"><el-input v-model="row.spec" size="small" /></template>
-            </el-table-column>
-            <el-table-column v-if="showProcessPicker" label="大工序" min-width="360">
-              <template #default="{ row }">
-                <el-select
-                  :model-value="row.major_processes || []"
-                  multiple
-                  clearable
-                  size="small"
-                  placeholder="勾选本型号大工序"
-                  style="width: 100%"
-                  @change="(v: string[]) => onLineMajorsChange(row, v)"
-                >
-                  <el-option
-                    v-for="o in majorProcessOptions"
-                    :key="o.code"
-                    :label="o.label"
-                    :value="o.code"
-                  />
-                </el-select>
-              </template>
             </el-table-column>
             <el-table-column label="单位" width="72">
               <template #default="{ row }"><el-input v-model="row.unit" size="small" /></template>
@@ -684,6 +759,9 @@
                 <el-input-number v-model="row.unit_price" :min="0" size="small" controls-position="right" />
               </template>
             </el-table-column>
+            <el-table-column label="金额" width="110" align="right">
+              <template #default="{ row }">{{ lineAmount(row) }}</template>
+            </el-table-column>
             <el-table-column label="工程费" width="100">
               <template #default="{ row }">
                 <el-input-number v-model="row.engineering_fee" :min="0" size="small" controls-position="right" />
@@ -714,6 +792,16 @@
                 </el-select>
               </template>
             </el-table-column>
+            <el-table-column label="客户工单号" min-width="140">
+              <template #default="{ row }">
+                <el-input v-model="row.customer_wo_no" size="small" placeholder="如 WWGD80-…" />
+              </template>
+            </el-table-column>
+            <el-table-column label="备注" min-width="140">
+              <template #default="{ row }">
+                <el-input v-model="row.remark" size="small" placeholder="行备注" />
+              </template>
+            </el-table-column>
             <el-table-column label="" width="56" fixed="right">
               <template #default="{ $index }">
                 <el-button link type="danger" @click="form.lines.splice($index, 1)">删</el-button>
@@ -723,7 +811,7 @@
         </div>
         <el-button style="margin-top: 8px" @click="form.lines.push(emptyLine())">加一行</el-button>
         <div class="so-source-block" style="margin-top: 14px">
-          <div class="so-source-title">来源确认（按大工序必填）</div>
+          <div class="so-source-title">来源确认（按工序必填）</div>
           <el-form label-width="100px" size="small">
             <el-row :gutter="12">
               <el-col :span="6">
@@ -761,7 +849,7 @@
       <template #footer>
         <el-button @click="open = false">关闭</el-button>
         <el-button
-          v-if="form.id && canDelete({ id: form.id, status: form.status } as SalesOrder)"
+          v-if="form.id && canDeleteOrder && canDelete({ id: form.id, status: form.status } as SalesOrder)"
           type="danger"
           plain
           :loading="acting === `${form.id}:delete`"
@@ -770,31 +858,39 @@
           删除
         </el-button>
         <span v-if="!form.id || form.status === 'draft'" class="so-eng-confirm-hint">
-          保存为草稿后，点订单号打开确认抽屉，点「提交财务审核」
+          点「保存」后直接提交财务，无需再点提交审核
         </span>
         <span v-else-if="form.status === 'pending_finance'" class="so-eng-confirm-hint">
-          已提交。请回列表点订单号打开确认抽屉，点「财务确认」
+          已提交财务，不可直接改。要改内容请点「撤回提审」回草稿后再保存；或让财务在「财务→订单确认」驳回。
         </span>
         <span v-else-if="form.status === 'pending_eng'" class="so-eng-confirm-hint">
-          财务已过。请回列表展开本单点「订单核对」，完成 BOM / 生产工艺核对
+          财务已过，不可直接改。要改单价/数量请点「退回改单」回草稿；工程核对请到「工程 → 订单核对」
         </span>
         <el-button
-          v-if="form.id && form.status === 'draft'"
-          type="success"
-          :loading="acting === `${form.id}:submit`"
-          @click="onSubmitFinance"
+          v-if="form.id && form.status === 'pending_finance'"
+          type="warning"
+          :loading="acting === `${form.id}:withdraw`"
+          @click="onWithdrawFinance"
         >
-          提交财务审核
+          撤回提审
         </el-button>
         <el-button
-          v-if="form.id && (form.status === 'confirmed' || form.status === 'planning')"
+          v-if="form.id && form.status === 'pending_eng'"
+          type="warning"
+          :loading="acting === `${form.id}:reverse`"
+          @click="onReverseSo"
+        >
+          退回改单
+        </el-button>
+        <el-button
+          v-if="canUnaudit && form.id && (form.status === 'confirmed' || form.status === 'planning')"
           type="warning"
           :loading="acting === `${form.id}:reverse`"
           @click="onReverseSo"
         >
           反审
         </el-button>
-        <el-button v-if="editable" type="primary" :loading="saving" @click="onSave">保存</el-button>
+        <el-button v-if="editable && canSave" type="primary" :loading="saving" @click="onSave">保存</el-button>
       </template>
     </el-dialog>
 
@@ -843,7 +939,9 @@
         />
         <el-empty v-else description="无法加载确认链" />
         <div class="so-flow-drawer-foot">
-          <el-button size="small" :disabled="!(flowSoId > 0)" @click="openEditFromFlow">修改本单</el-button>
+          <el-button size="small" :disabled="!(flowSoId > 0)" @click="openEditFromFlow">
+            {{ canEdit ? '修改本单' : '查看本单' }}
+          </el-button>
           <el-button
             size="small"
             type="warning"
@@ -879,11 +977,11 @@
             <el-table-column label="BOM编号" min-width="120" show-overflow-tooltip>
               <template #default="{ row }">
                 <span :class="row.bom_model_id ? 'so-kit-ok' : 'so-kit-miss'">
-                  {{ row.bom_no || (row.bom_model_id ? '已绑' : '未绑定') }}
+                  {{ row.bom_no || (row.bom_model_id ? '已绑(无编号)' : '未绑定') }}
                 </span>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="88" align="center">
+            <el-table-column v-if="canOps" label="操作" width="88" align="center">
               <template #default="{ row }">
                 <el-button
                   link
@@ -916,7 +1014,7 @@
             <el-table-column label="明细行数" width="88" align="center">
               <template #default="{ row }">{{ row.eng_assets?.bom_line_count ?? '—' }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="88" align="center">
+            <el-table-column v-if="canOps" label="操作" width="88" align="center">
               <template #default="{ row }">
                 <el-button
                   link
@@ -970,7 +1068,7 @@
             <el-table-column label="说明" min-width="140" show-overflow-tooltip>
               <template #default="{ row }">{{ row.eng_assets?.placement_audit_message || '—' }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="88" align="center">
+            <el-table-column v-if="canOps" label="操作" width="88" align="center">
               <template #default="{ row }">
                 <el-button
                   link
@@ -1007,7 +1105,7 @@
             <el-table-column label="说明" min-width="140" show-overflow-tooltip>
               <template #default="{ row }">{{ row.eng_assets?.gerber_audit_message || '—' }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="88" align="center">
+            <el-table-column v-if="canOps" label="操作" width="88" align="center">
               <template #default="{ row }">
                 <el-button
                   link
@@ -1033,6 +1131,12 @@
             <span v-if="docCheckEng?.so_confirmed_at || docCheckEng?.eng_bom_checked_at">
               · {{ formatDt(docCheckEng.so_confirmed_at || docCheckEng.eng_bom_checked_at) }}
             </span>
+          </p>
+          <p v-if="!docCheckFocusLine" class="so-source-tip" style="margin-bottom: 8px">
+            请从展开行点开某一料号，查看并修改该料号自己的工序（扫码按料号走）。
+          </p>
+          <p v-else class="so-source-tip" style="margin-bottom: 8px">
+            仅显示料号 {{ docCheckFocusLine.material_code || '—' }} 的工序；扫码也按本料号走。
           </p>
           <div v-if="docProcessGroups.length" class="so-doc-process">
             <div v-for="g in docProcessGroups" :key="g.type_label" class="so-process-group">
@@ -1083,11 +1187,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch, onActivated } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
 import { useListRefresh } from '@/composables/useListRefresh'
+import { usePersistedPager } from '@/composables/usePersistedPager'
+import { useTableLayout } from '@/composables/useTableLayout'
+import { usePerms } from '@/composables/usePerms'
+import { mergeListByKey } from '@/utils/mergeListByKey'
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import SoFlowPanel from '@/components/sales/SoFlowPanel.vue'
 import SoEngConfirmDialog from '@/components/sales/SoEngConfirmDialog.vue'
 import SelectableDocLink from '@/components/SelectableDocLink.vue'
@@ -1102,16 +1212,21 @@ import {
 import {
   bindSalesLineBom,
   createSalesOrder,
+  batchDeleteSalesOrders,
   deleteSalesOrder,
   exportSalesOrdersBlob,
   fetchProcessOptions,
   fetchSalesOrder,
   fetchSalesOrders,
   fetchMajorProcessOptions,
+  fetchSoLineHistoryHint,
+  parseSalesOrderPo,
   reverseSalesOrder,
   setSalesOrderStatus,
+  withdrawSalesOrderFinance,
   submitSalesOrderFinance,
   updateSalesOrder,
+  DEFAULT_SO_SOURCE,
   SO_SOURCE_OPTIONS,
   type MajorProcessOption,
   type ProcessOption,
@@ -1120,7 +1235,7 @@ import {
   type SalesOrderLine,
 } from '@/api/sales'
 import { apiFetch, ApiError } from '@/api/http'
-import { fetchCustomerByCode } from '@/api/master'
+import { fetchCustomerByCode, fetchStockProductByCode } from '@/api/master'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
@@ -1129,8 +1244,79 @@ function defaultSalesperson() {
   return (auth.user?.display_name || auth.user?.username || '').trim()
 }
 
+/** 新建单：交期默认今天 + 7 天 */
+function defaultDeliveryDate(days = 7): string {
+  const d = new Date()
+  d.setHours(0, 0, 0, 0)
+  d.setDate(d.getDate() + days)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
 const customerLookupLoading = ref(false)
+const poParsing = ref(false)
 let lastLookupCode = ''
+const lastMaterialLookup = new WeakMap<object, string>()
+
+async function onParsePoUpload(opt: { file: File }) {
+  const file = opt.file
+  if (!file) return
+  poParsing.value = true
+  try {
+    const res = await parseSalesOrderPo(file)
+    await applyPoParseResult(res)
+    const warns = (res.warnings || []).filter(Boolean)
+    if (warns.length) {
+      ElMessage.warning(`已预填，请核对：${warns.slice(0, 3).join('；')}`)
+    } else {
+      ElMessage.success('PDF 已识别并预填，请核对后保存')
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : 'PDF 识别失败')
+  } finally {
+    poParsing.value = false
+  }
+}
+
+async function applyPoParseResult(res: Awaited<ReturnType<typeof parseSalesOrderPo>>) {
+  const f = res.fields || {}
+  if ((f.so_no || '').trim()) form.so_no = (f.so_no || '').trim()
+  if ((f.external_po_no || '').trim()) form.external_po_no = (f.external_po_no || '').trim()
+  if ((f.customer_code || '').trim()) {
+    form.customer_code = (f.customer_code || '').trim()
+    lastLookupCode = form.customer_code
+  }
+  if ((f.customer_name || '').trim()) form.customer_name = (f.customer_name || '').trim()
+  if ((f.doc_date || '').trim()) form.doc_date = (f.doc_date || '').trim()
+  if (f.tax_rate != null && Number(f.tax_rate) > 0) form.tax_rate = Number(f.tax_rate)
+  if ((f.tax_method || '').trim()) form.tax_method = (f.tax_method || '').trim()
+  if ((f.remark || '').trim() && !(form.remark || '').trim()) form.remark = (f.remark || '').trim()
+
+  const parsedLines = f.lines || []
+  if (parsedLines.length) {
+    form.lines = parsedLines.map((ln) => {
+      const row = emptyLine()
+      row.material_code = (ln.material_code || '').trim()
+      row.material_name = (ln.material_name || '').trim()
+      row.qty = Number(ln.qty) > 0 ? Number(ln.qty) : 1
+      row.unit_price = Number(ln.unit_price) > 0 ? Number(ln.unit_price) : 0
+      row.tax_rate = form.tax_rate ?? 0
+      row.due_date = form.delivery_date || ''
+      return row
+    })
+    for (const row of form.lines) {
+      if ((row.material_code || '').trim()) {
+        try {
+          await onMaterialCodeLookup(row)
+        } catch {
+          /* 单行带出失败不阻断 */
+        }
+      }
+    }
+  }
+}
 
 async function onCustomerCodeLookup() {
   const code = (form.customer_code || '').trim()
@@ -1142,6 +1328,10 @@ async function onCustomerCodeLookup() {
     form.customer_code = (cust.code || code).trim()
     form.customer_name = (cust.name || '').trim()
     lastLookupCode = form.customer_code
+    // 同客户：第一次用过税率后，新建/改客户代码时默认带出
+    if (cust.default_tax_rate != null && Number.isFinite(Number(cust.default_tax_rate))) {
+      form.tax_rate = Number(cust.default_tax_rate)
+    }
   } catch (e) {
     lastLookupCode = ''
     const msg =
@@ -1153,6 +1343,67 @@ async function onCustomerCodeLookup() {
     ElMessage.warning(msg)
   } finally {
     customerLookupLoading.value = false
+  }
+}
+
+async function onMaterialCodeLookup(row: SalesOrderLine) {
+  const code = (row.material_code || '').trim()
+  if (!code) return
+  const baseName = stripMajorNameSuffix(row.material_name || '')
+  if (lastMaterialLookup.get(row) === code && baseName) return
+  let canon = code
+  let catalogOk = false
+  let catalogErr = ''
+  try {
+    const sp = await fetchStockProductByCode(code)
+    canon = (sp.material_code || code).trim()
+    row.material_code = canon
+    const catalogName = (sp.material_name || '').trim()
+    if (catalogName) {
+      row.material_name = catalogName
+      syncLineMaterialName(row)
+    }
+    if ((sp.spec || '').trim() && !(row.spec || '').trim()) {
+      row.spec = (sp.spec || '').trim()
+    }
+    if ((sp.unit || '').trim() && !(row.unit || '').trim()) {
+      row.unit = (sp.unit || '').trim()
+    }
+    catalogOk = true
+  } catch (e) {
+    catalogErr =
+      e instanceof ApiError
+        ? e.message
+        : e instanceof Error
+          ? e.message
+          : `未找到货品编号：${code}`
+  }
+  let hintOk = false
+  try {
+    const hint = await fetchSoLineHistoryHint(canon, (form.customer_code || '').trim())
+    const histMajors = (hint?.major_processes || []).filter(Boolean)
+    const histPrice = Number(hint?.unit_price || 0)
+    const histName = (hint?.material_name || '').trim()
+    if (hint && (histPrice > 0 || histMajors.length || histName)) {
+      hintOk = true
+      if (!(Number(row.unit_price) > 0) && histPrice > 0) {
+        row.unit_price = histPrice
+      }
+      // 商务不再带出/勾选大工序；过站由工程核对按机型确认
+      void histMajors
+      if (!stripMajorNameSuffix(row.material_name || '') && histName) {
+        row.material_name = histName
+        syncLineMaterialName(row)
+      }
+    }
+  } catch {
+    /* 历史带出失败不影响档案填充 */
+  }
+  if (catalogOk || hintOk) {
+    lastMaterialLookup.set(row, canon)
+  } else {
+    lastMaterialLookup.delete(row)
+    if (catalogErr) ElMessage.warning(catalogErr)
   }
 }
 
@@ -1179,11 +1430,11 @@ function bomKindWanted() {
 function lineBomStub(row: SalesOrderLine): BomOption | null {
   if (!row.bom_model_id) return null
   return {
-    id: row.bom_model_id,
-    purchase_no: row.bom_no || '',
-    model_code: row.material_code || '',
-    model_name: row.material_name || '',
-    bom_kind: bomKindWanted() || 'board',
+      id: row.bom_model_id,
+      purchase_no: row.bom_no || '',
+      model_code: row.material_code || '',
+      model_name: row.material_name || '',
+      bom_kind: bomKindWanted() || 'board',
   }
 }
 
@@ -1347,6 +1598,29 @@ const pageCategory = computed(() => {
   return c === 'board' || c === 'finished' || c === 'repair' || c === 'self_purchase' ? c : 'board'
 })
 const pageCategoryLabel = computed(() => CATEGORY_LABELS[pageCategory.value] || 'PCBA订单')
+const { can } = usePerms()
+const pagePermKey = computed(() => {
+  const m: Record<string, string> = {
+    board: 'sales-order-board',
+    finished: 'sales-order-finished',
+    repair: 'sales-order-repair',
+    self_purchase: 'sales-order-self',
+  }
+  return m[pageCategory.value] || 'sales-order-board'
+})
+const canAdd = computed(() => can(pagePermKey.value, 'add'))
+const canEdit = computed(() => can(pagePermKey.value, 'edit'))
+const canDeleteOrder = computed(() => can(pagePermKey.value, 'delete'))
+const canExport = computed(() => can(pagePermKey.value, 'export'))
+const canOps = computed(() => can(pagePermKey.value, 'ops'))
+const canUnaudit = computed(() => can(pagePermKey.value, 'unaudit') || can(pagePermKey.value, 'edit'))
+const soNoFieldLabel = computed(() => {
+  if (pageCategory.value === 'finished') return '成品订单号'
+  if (pageCategory.value === 'board') return 'PCBA订单号'
+  if (pageCategory.value === 'repair') return '返修订单号'
+  if (pageCategory.value === 'self_purchase') return '自购料订单号'
+  return '订单号'
+})
 
 function defaultGoodsCategory() {
   return DEFAULT_GOODS_CATEGORY[pageCategory.value] || 'PCBA'
@@ -1371,12 +1645,12 @@ type SoColDef = {
   align?: 'left' | 'center' | 'right'
 }
 
-const COL_STORAGE_KEY = 'ems.sales.order.list.columns.v2'
 const SO_COL_DEFS: SoColDef[] = [
-  { key: 'so_no', label: 'PCBA订单号', prop: 'so.so_no', width: 150 },
+  { key: 'so_no', label: '订单号', prop: 'so.so_no', width: 150 },
   { key: 'customer_name', label: '客户名称', prop: 'so.customer_name', minWidth: 130 },
   { key: 'customer_code', label: '客户代码', prop: 'so.customer_code', width: 100 },
   { key: 'salesperson', label: '业务员', prop: 'so.salesperson', width: 90 },
+  { key: 'doc_date', label: '下单日期', prop: 'so.doc_date', width: 110 },
   { key: 'delivery_date', label: '交期', prop: 'so.delivery_date', width: 110 },
   { key: 'tax_method', label: '计税方式', prop: 'so.tax_method', width: 90 },
   { key: 'tax_rate', label: '税率%', width: 72, align: 'right' },
@@ -1394,16 +1668,58 @@ const SO_COL_DEFS: SoColDef[] = [
   { key: 'unit_price', label: '成交单价', prop: 'line.unit_price', width: 90, align: 'right' },
   { key: 'engineering_fee', label: '工程费', prop: 'line.engineering_fee', width: 90, align: 'right' },
   { key: 'bom_no', label: 'BOM编号', prop: 'line.bom_no', width: 168 },
+  { key: 'process_pick', label: '工序领料', width: 90, align: 'center' },
   { key: 'remark', label: '备注', prop: 'so.remark', minWidth: 100 },
   { key: 'status', label: '状态', width: 90 },
 ]
 const colMeta = Object.fromEntries(SO_COL_DEFS.map((c) => [c.key, c])) as Record<string, SoColDef>
-const defaultColOrder = () => SO_COL_DEFS.map((c) => c.key)
-const defaultColVisible = () => Object.fromEntries(SO_COL_DEFS.map((c) => [c.key, true])) as Record<string, boolean>
+const SO_DEFAULT_ORDER = SO_COL_DEFS.map((c) => c.key)
+const SO_DEFAULT_WIDTHS = Object.fromEntries(
+  SO_COL_DEFS.map((c) => [c.key, c.width || c.minWidth || 100]),
+) as Record<string, number>
+const SO_LAYOUT_LABELS = SO_COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+/** 仅左侧关键识别列默认冻结；可在列设置按账号改 */
+const SO_DEFAULT_FROZEN: Record<string, boolean> = {
+  so_no: true,
+  customer_name: true,
+  customer_code: true,
+}
 
-const colOrder = ref<string[]>(defaultColOrder())
-const colVisible = reactive<Record<string, boolean>>(defaultColVisible())
-const headerDragKey = ref('')
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  dragKey,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  setColVisible,
+  setColWidth,
+  onHeaderDragStart,
+  onHeaderDrop,
+  resetLayout,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'sales.order.list',
+  defaultOrder: [...SO_DEFAULT_ORDER],
+  defaultWidths: { ...SO_DEFAULT_WIDTHS },
+  defaultFrozen: { ...SO_DEFAULT_FROZEN },
+  freezeKeyByLabel: Object.fromEntries(SO_LAYOUT_LABELS.map((x) => [x.label, x.key])),
+})
+const layoutDialogOpen = ref(false)
+
+function onSoHeaderDragEnd(newWidth: number, _oldWidth: number, column: { property?: string; label?: string }) {
+  const prop = String(column?.property || '').trim()
+  const label = String(column?.label || '').trim()
+  const byProp = prop ? Object.values(colMeta).find((c) => c.prop === prop) : undefined
+  const byLabel = !byProp && label ? Object.values(colMeta).find((c) => c.label === label) : undefined
+  const key = (byProp || byLabel)?.key
+  if (!key) return
+  setColWidth(key, newWidth)
+}
+
 const headerMenu = reactive({
   visible: false,
   x: 0,
@@ -1417,63 +1733,12 @@ function togglePriceReveal(key: string) {
   priceRevealed[key] = !priceRevealed[key]
 }
 
-function loadColPrefs() {
-  try {
-    const raw = localStorage.getItem(COL_STORAGE_KEY)
-    if (!raw) return
-    const parsed = JSON.parse(raw) as { order?: string[]; visible?: Record<string, boolean> }
-    const known = new Set(SO_COL_DEFS.map((c) => c.key))
-    if (Array.isArray(parsed.order)) {
-      const kept = parsed.order.filter((k) => known.has(k))
-      for (const k of defaultColOrder()) {
-        if (kept.includes(k)) continue
-        const prev = defaultColOrder()[defaultColOrder().indexOf(k) - 1]
-        const at = prev ? kept.indexOf(prev) : -1
-        if (at >= 0) kept.splice(at + 1, 0, k)
-        else kept.push(k)
-      }
-      colOrder.value = kept
-    }
-    if (parsed.visible && typeof parsed.visible === 'object') {
-      for (const k of known) {
-        if (typeof parsed.visible[k] === 'boolean') colVisible[k] = parsed.visible[k]
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-}
-
-function saveColPrefs() {
-  localStorage.setItem(
-    COL_STORAGE_KEY,
-    JSON.stringify({ order: colOrder.value, visible: { ...colVisible } }),
-  )
-}
-
 const visibleCols = computed(() =>
-  colOrder.value.map((k) => colMeta[k]).filter((c): c is SoColDef => !!c && colVisible[c.key] !== false),
+  layoutOrder.value
+    .map((k) => colMeta[k])
+    .filter((c): c is SoColDef => !!c && isColVisible(c.key))
+    .map((c) => (c.key === 'so_no' ? { ...c, label: soNoFieldLabel.value } : c)),
 )
-
-function onHeaderDragStart(key: string, e: DragEvent) {
-  headerDragKey.value = key
-  e.dataTransfer?.setData('text/plain', key)
-  if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
-}
-
-function onHeaderDrop(targetKey: string) {
-  const fromKey = headerDragKey.value
-  headerDragKey.value = ''
-  if (!fromKey || fromKey === targetKey) return
-  const from = colOrder.value.indexOf(fromKey)
-  const to = colOrder.value.indexOf(targetKey)
-  if (from < 0 || to < 0) return
-  const next = colOrder.value.slice()
-  const [item] = next.splice(from, 1)
-  next.splice(to, 0, item)
-  colOrder.value = next
-  saveColPrefs()
-}
 
 function closeHeaderMenu() {
   headerMenu.visible = false
@@ -1488,13 +1753,16 @@ function openHeaderMenu(key: string, e: MouseEvent) {
 }
 
 function hideCol(key: string) {
-  const shown = colOrder.value.filter((k) => colVisible[k] !== false)
+  if (!isColVisible(key)) {
+    closeHeaderMenu()
+    return
+  }
+  const shown = layoutOrder.value.filter((k) => isColVisible(k))
   if (shown.length <= 1 && shown[0] === key) {
     ElMessage.warning('至少保留一列')
     return
   }
-  colVisible[key] = false
-  saveColPrefs()
+  setColVisible(key, false)
   closeHeaderMenu()
 }
 
@@ -1502,12 +1770,20 @@ function onDocClick() {
   if (headerMenu.visible) closeHeaderMenu()
 }
 
-function resetCols() {
-  colOrder.value = defaultColOrder()
-  const vis = defaultColVisible()
-  for (const k of Object.keys(colVisible)) delete colVisible[k]
-  Object.assign(colVisible, vis)
-  saveColPrefs()
+/** 一次性把旧本机列偏好迁到账号布局 */
+function migrateLegacyColPrefs() {
+  try {
+    const raw = localStorage.getItem('ems.sales.order.list.columns.v2')
+    if (!raw) return
+    if (localStorage.getItem('ems_table_layout:sales.order.list')) return
+    const parsed = JSON.parse(raw) as { order?: string[]; visible?: Record<string, boolean> }
+    applyLayout({
+      order: Array.isArray(parsed.order) ? parsed.order : undefined,
+      visible: parsed.visible && typeof parsed.visible === 'object' ? parsed.visible : undefined,
+    })
+  } catch {
+    /* ignore */
+  }
 }
 
 function openBomDetail(row: FlatSoRow) {
@@ -1532,6 +1808,12 @@ function colText(row: FlatSoRow, key: string) {
       return row.so.customer_code || '—'
     case 'salesperson':
       return row.so.salesperson || '—'
+    case 'doc_date': {
+      const d = (row.so.doc_date || '').trim()
+      if (d) return d.slice(0, 10)
+      const created = (row.so.created_at || '').trim()
+      return created ? created.slice(0, 10) : '—'
+    }
     case 'delivery_date':
       return row.so.delivery_date || '—'
     case 'tax_method':
@@ -1570,7 +1852,11 @@ function colText(row: FlatSoRow, key: string) {
     case 'engineering_fee':
       return row.line.engineering_fee ?? 0
     case 'bom_no':
-      return row.line.bom_no || '—'
+      if (row.line.bom_no) return row.line.bom_no
+      if (row.line.bom_model_id) return '已绑(无编号)'
+      return '未绑定'
+    case 'process_pick':
+      return row.so.process_pick_label || '—'
     case 'remark':
       return row.so.remark || '—'
     case 'status':
@@ -1579,8 +1865,6 @@ function colText(row: FlatSoRow, key: string) {
       return '—'
   }
 }
-
-watch(colVisible, () => saveColPrefs(), { deep: true })
 
 const SO_NEXT: Record<string, string[]> = {
   draft: ['void'],
@@ -1628,6 +1912,42 @@ const saving = ref(false)
 const acting = ref('')
 const exporting = ref(false)
 const selectedRows = ref<FlatSoRow[]>([])
+const batchDeleting = ref(false)
+const soTableRef = ref<{ clearSelection?: () => void } | null>(null)
+
+/** 清空勾选：须同时清 el-table reserve-selection 内部缓存，否则筛选/翻页后按钮数仍是旧勾选 */
+function clearSoSelection() {
+  selectedRows.value = []
+  try {
+    soTableRef.value?.clearSelection?.()
+  } catch {
+    /* ignore */
+  }
+}
+
+const selectedSoIds = computed(() => {
+  const ids: number[] = []
+  const seen = new Set<number>()
+  for (const r of selectedRows.value) {
+    const id = Number(r.so?.id || 0)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  return ids
+})
+const selectedSoCount = computed(() => selectedSoIds.value.length)
+const selectedSoNos = computed(() => {
+  const nos: string[] = []
+  const seen = new Set<number>()
+  for (const r of selectedRows.value) {
+    const id = Number(r.so?.id || 0)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    nos.push((r.so.so_no || `#${id}`).trim())
+  }
+  return nos
+})
 const q = ref('')
 const status = ref('')
 const dateField = ref<'delivery' | 'doc'>('delivery')
@@ -1649,13 +1969,16 @@ const dateRange = computed({
     }
   },
 })
-const page = ref(1)
-const pageSize = ref(50)
+const { page, pageSize, applyPageSize, applyCurrentPage, resetPage } = usePersistedPager({
+  key: `sales.orders.${pageCategory.value}`,
+  defaultPageSize: 50,
+})
 const rows = ref<SalesOrder[]>([])
 const total = ref(0)
 const { listKey, refreshAfterAction } = useListRefresh({
   scope: 'sales',
   onRemote: (opts) => load(opts),
+  busy: () => salesInteractionBusy.value,
 })
 
 /** 操作成功后：本地立刻改状态/删行，再强制重挂表格并重拉列表 */
@@ -1678,18 +2001,60 @@ async function afterSoAction(opts?: {
       Object.assign(form, opts.patch)
     }
   }
-  selectedRows.value = []
+  clearSoSelection()
   await refreshAfterAction(load, { soId: id, scope: 'sales' })
+}
+
+/** 行货品类别 → 模块；成品页不展示 PCBA 行，PCBA 页不展示成品类行 */
+function lineGoodsModule(goodsCategory: string): 'board' | 'finished' | 'repair' | 'self_purchase' | '' {
+  const v = String(goodsCategory || '').trim()
+  if (!v) return ''
+  const low = v.toLowerCase()
+  if (v === 'PCBA' || v === '单板' || low === 'pcba' || low === 'board') return 'board'
+  if (v === '成品类' || v.includes('成品类') || v === '成品' || v === '组装' || v === '整机' || v === '组装成品')
+    return 'finished'
+  if (/返修|维修|返工/.test(v)) return 'repair'
+  if (v.includes('自购')) return 'self_purchase'
+  return ''
+}
+
+function lineVisibleOnPage(line: SalesOrderLine, pageCat: string): boolean {
+  const m = lineGoodsModule(line.goods_category || '')
+  if (pageCat === 'finished') {
+    // 成品订单页：禁止出现 PCBA 行（同单混料只留成品类）
+    if (m === 'board') return false
+    return m === 'finished' || m === ''
+  }
+  if (pageCat === 'board') {
+    if (m === 'finished') return false
+    return m === 'board' || m === ''
+  }
+  if (pageCat === 'repair' || pageCat === 'self_purchase') {
+    return m === pageCat || m === ''
+  }
+  return true
 }
 
 const flatRows = computed<FlatSoRow[]>(() => {
   const out: FlatSoRow[] = []
+  const pageCat = pageCategory.value
   for (const so of rows.value) {
-    const lines = so.lines?.length ? so.lines : [emptyLine()]
-    lines.forEach((line, i) => {
+    const raw = so.lines?.length ? so.lines : [emptyLine()]
+    let shown = raw.filter((line) => lineVisibleOnPage(line, pageCat))
+    if (!shown.length) {
+      if (pageCat === 'finished' || pageCat === 'board') {
+        // 同单只有对方类别行时，本页不展示该单
+        continue
+      }
+      shown = [emptyLine()]
+    }
+    shown.forEach((line, i) => {
       out.push({
-        // 带行下标，避免 line.id 缺失/重复导致展开只认第一行
-        _key: `${so.id}-${i}-${line.id ?? 'n'}`,
+        // 有 line.id 用稳定键（翻页/筛选 reserve-selection 不串）；无 id 才带下标
+        _key:
+          line.id != null && Number(line.id) > 0
+            ? `${so.id}-L${line.id}`
+            : `${so.id}-i${i}-${line.material_code || 'n'}`,
         so,
         line,
       })
@@ -1704,6 +2069,19 @@ const flowSoId = ref(0)
 const flowSoNo = ref('')
 const engConfirmOpen = ref(false)
 const engConfirmSoId = ref(0)
+
+/** 勾选 / 展开 / 抽屉打开时，远端静默刷新让路 */
+const salesInteractionBusy = computed(
+  () =>
+    selectedRows.value.length > 0 ||
+    expandedRowKeys.value.length > 0 ||
+    open.value ||
+    flowOpen.value ||
+    intelOpen.value ||
+    engConfirmOpen.value ||
+    saving.value ||
+    batchDeleting.value,
+)
 
 function soLinesOf(so: SalesOrder): SalesOrderLine[] {
   return (so.lines || []).filter((ln) => (ln.material_code || ln.material_name || ln.id))
@@ -1826,10 +2204,63 @@ const docCheckLines = computed((): DocCheckLine[] => {
   return hit.length ? hit : all
 })
 
+/** 大工序 → 细站（资料核对应与工程核对一致；对齐工艺表） */
+const DOC_MAJOR_ROUTE_NOS: Record<string, string[]> = {
+  SMT: ['smt_load', 'spi', 'smt_bind', 'smt'],
+  PREP: ['prep'],
+  DIP: [
+    'dip_load',
+    'plugin',
+    'plugin_bind',
+    'pre_oven',
+    'post_oven',
+    'ict',
+    'post_solder',
+    'post_solder_bind',
+  ],
+  ICT: ['ict'],
+  ATE: ['burn', 'ate'],
+  CONFORMAL: ['coating_load', 'coating_pre', 'coating_post', 'coating'],
+  PACK: ['qa', 'packing', 'pallet_pack'],
+  ASSY: ['assy', 'assy_aging', 'assy_pack', 'assy_pallet'],
+  FCT: ['assy_fct'],
+}
+
+function stepsFromLineMajors(majors: string[] | undefined | null): Record<string, boolean> {
+  const plants = new Set<string>()
+  for (const raw of majors || []) {
+    const code = String(raw || '')
+      .trim()
+      .toUpperCase()
+    for (const p of DOC_MAJOR_ROUTE_NOS[code] || []) plants.add(p)
+  }
+  const out: Record<string, boolean> = {}
+  for (const p of plants) out[p] = true
+  return out
+}
+
 const docProcessGroups = computed(() => {
   const eng = docCheckEng.value
   const opts = processStationList(eng?.process_options || processOptions.value)
-  const steps = eng?.process_steps || {}
+  const focus = docCheckFocusLine.value
+  // 点了某料号：只显示该行工序；未点：才显示整单并集（并注明）
+  let steps: Record<string, boolean> = {}
+  if (focus) {
+    const lid = focus.id != null ? String(Number(focus.id)) : ''
+    const linePs = lid && eng?.line_process_steps ? eng.line_process_steps[lid] : undefined
+    if (linePs && typeof linePs === 'object') {
+      steps = linePs as Record<string, boolean>
+    } else {
+      const fromEng = ((eng?.lines || []) as DocCheckLine[]).find((ln) => matchFocusLine(ln, focus))
+      const majors =
+        (fromEng as { major_processes?: string[] } | undefined)?.major_processes ||
+        (focus as { major_processes?: string[] }).major_processes ||
+        []
+      steps = stepsFromLineMajors(majors)
+    }
+  } else {
+    steps = (eng?.process_steps || {}) as Record<string, boolean>
+  }
   const groups: { type_label: string; items: Array<ProcessOption & { on: boolean }> }[] = []
   const map = new Map<string, { type_label: string; items: Array<ProcessOption & { on: boolean }> }>()
   for (const o of opts) {
@@ -1840,9 +2271,11 @@ const docProcessGroups = computed(() => {
       map.set(lab, g)
       groups.push(g)
     }
-    g.items.push({ ...o, on: steps[o.key] === true })
+    const on =
+      steps[o.key] === true ||
+      (!!o.route_no && steps[String(o.route_no).toLowerCase()] === true)
+    g.items.push({ ...o, on })
   }
-  // 只看已选时更清晰；若全未选则仍展示全部方便对照
   const anyOn = groups.some((g) => g.items.some((i) => i.on))
   if (anyOn) {
     return groups
@@ -1982,8 +2415,8 @@ function openEngConfirmById(id: number) {
     ElMessage.warning('请先保存订单')
     return
   }
-  engConfirmSoId.value = id
-  engConfirmOpen.value = true
+  // 工程模块闭环：核对主入口在工程「订单核对」，不在业务页内弹窗抢主入口
+  void router.push({ path: '/engineering/order-confirm', query: { so_id: String(id) } })
 }
 
 function openEditFromFlow() {
@@ -2053,6 +2486,8 @@ function emptyLine(): SalesOrderLine {
     bom_no: '',
     bom_model_id: undefined,
     major_processes: [],
+    customer_wo_no: '',
+    remark: '',
   }
 }
 
@@ -2060,6 +2495,14 @@ function unshippedOf(row: SalesOrderLine) {
   const q = Number(row.qty || 0)
   const s = Number(row.shipped_qty || 0)
   return Math.max(0, Math.round((q - s) * 10000) / 10000)
+}
+
+/** 与后端 _line_amount 一致：数量×单价+工程费 */
+function lineAmount(row: SalesOrderLine) {
+  const qty = Number(row.qty || 0)
+  const price = Number(row.unit_price || 0)
+  const fee = Number(row.engineering_fee || 0)
+  return Math.round((qty * price + fee) * 10000) / 10000
 }
 
 function lineSummary(row: SalesOrder) {
@@ -2082,14 +2525,14 @@ const form = reactive({
   customer_name: '',
   customer_code: '',
   external_po_no: '',
-  delivery_date: '',
-  tax_method: '',
+  delivery_date: defaultDeliveryDate(),
+  tax_method: '应税内含',
   tax_rate: 0,
-  material_source: '',
-  stencil_source: '',
-  wave_fixture_source: '',
-  test_fixture_source: '',
-  require_bom: false,
+  material_source: DEFAULT_SO_SOURCE,
+  stencil_source: DEFAULT_SO_SOURCE,
+  wave_fixture_source: DEFAULT_SO_SOURCE,
+  test_fixture_source: DEFAULT_SO_SOURCE,
+  require_bom: true,
   remark: '',
   status: 'draft',
   doc_date: '',
@@ -2106,13 +2549,16 @@ const form = reactive({
       unit: 'PCS',
       unit_price: 0,
       engineering_fee: 0,
-      due_date: '',
+      due_date: defaultDeliveryDate(),
       shipped_qty: 0,
       shipped_total: 0,
       return_qty: 0,
       tax_rate: 0,
       bom_no: '',
       bom_model_id: undefined,
+      major_processes: [],
+      customer_wo_no: '',
+      remark: '',
     },
   ] as SalesOrderLine[],
 })
@@ -2127,6 +2573,7 @@ const majorProcessOptions = ref<MajorProcessOption[]>([
   { code: 'CONFORMAL', label: '三防涂覆' },
   { code: 'ASSY', label: '组装' },
   { code: 'FCT', label: '整机测试' },
+  { code: 'PACK', label: '包装' },
 ])
 const MAJOR_SOURCE: Record<string, 'smt' | 'wave' | 'test' | ''> = {
   SMT: 'smt',
@@ -2136,9 +2583,10 @@ const MAJOR_SOURCE: Record<string, 'smt' | 'wave' | 'test' | ''> = {
   CONFORMAL: '',
   ASSY: '',
   FCT: 'test',
+  PACK: '',
 }
 
-/** 货品名称后缀用短名，贴近现场习惯：SMT-DIP-测试-三防 */
+/** 货品名称后缀用短名，贴近现场习惯：SMT-DIP-测试-三防-包装 */
 const MAJOR_NAME_SHORT: Record<string, string> = {
   SMT: 'SMT',
   DIP: 'DIP',
@@ -2147,6 +2595,7 @@ const MAJOR_NAME_SHORT: Record<string, string> = {
   CONFORMAL: '三防',
   ASSY: '组装',
   FCT: '测试',
+  PACK: '包装',
 }
 
 /** 强制依赖明细大工序变化（el-table 行内改数组时保障刷新） */
@@ -2177,6 +2626,11 @@ function orderedMajorCodes(raws: string[] | undefined | null): string[] {
     seen.add(c)
     codes.push(c)
   }
+  // 每款必有包装
+  if (codes.length && !seen.has('PACK')) {
+    codes.push('PACK')
+    seen.add('PACK')
+  }
   codes.sort((a, b) => (order.get(a) ?? 99) - (order.get(b) ?? 99))
   return codes
 }
@@ -2202,9 +2656,8 @@ function stripMajorNameSuffix(name: string): string {
 }
 
 function syncLineMaterialName(row: SalesOrderLine) {
-  const base = stripMajorNameSuffix(row.material_name || '')
-  const parts = majorNameSuffixParts(row.major_processes)
-  row.material_name = parts.length ? `${base}（${parts.join('-')}）` : base
+  // 不再把大工序后缀写进品名；展示以细工序勾选为准
+  row.material_name = stripMajorNameSuffix(row.material_name || '')
 }
 
 function onLineMajorsChange(row: SalesOrderLine, codes: string[]) {
@@ -2247,7 +2700,9 @@ function processStationList(opts: ProcessOptions): ProcessOption[] {
   return [...(opts.normal || []), ...(opts.special || [])]
 }
 
-const showProcessPicker = computed(() => {
+/** 商务不再勾大工序；仅提示由工程核对按机型确认 */
+const showProcessPicker = computed(() => false)
+const showEngProcessTip = computed(() => {
   const cat = (form.order_category || pageCategory.value || '').trim()
   return cat === 'board' || cat === 'finished'
 })
@@ -2269,35 +2724,8 @@ const processGroups = computed(() => {
 })
 
 const sourceNeeds = computed(() => {
-  if (!showProcessPicker.value) {
+  // 商务不勾大工序：钢网/波峰治具/测试工装仍显示，默认客供
     return { material: true, stencil: true, wave: true, test: true }
-  }
-  void lineMajorsSignature.value
-  let needSmt = false
-  let needWave = false
-  let needTest = false
-  for (const ln of form.lines || []) {
-    for (const raw of ln.major_processes || []) {
-      const src = majorSourceOf(raw)
-      if (src === 'smt') needSmt = true
-      if (src === 'wave') needWave = true
-      if (src === 'test') needTest = true
-    }
-  }
-  // 兼容旧单：无大工序时仍按细站勾选推断
-  if (!needSmt && !needWave && !needTest) {
-    for (const o of processStationList(processOptions.value)) {
-      if (!processSteps[o.key]) continue
-      const routeNo = String(o.route_no || o.key || '').toUpperCase()
-      const typ = String(o.type || '').toUpperCase()
-      const label = String(o.label || '')
-      const isTest = typ === 'ATE' || TEST_ROUTE_NOS.has(routeNo) || label.includes('测试')
-      if (typ === 'SMT' || SMT_ROUTE_NOS.has(routeNo)) needSmt = true
-      if (typ === 'DIP' && !isTest) needWave = true
-      if (isTest) needTest = true
-    }
-  }
-  return { material: true, stencil: needSmt, wave: needWave, test: needTest }
 })
 
 const needStencilSource = computed(() => sourceNeeds.value.stencil)
@@ -2332,9 +2760,13 @@ function lineHasMajor(ln: SalesOrderLine) {
 watch(
   () => [needStencilSource.value, needWaveSource.value, needTestSource.value] as const,
   ([stencil, wave, test]) => {
+    // 不需要的工序来源清空；需要时若空则默认客供
     if (!stencil) form.stencil_source = ''
+    else if (!form.stencil_source) form.stencil_source = DEFAULT_SO_SOURCE
     if (!wave) form.wave_fixture_source = ''
+    else if (!form.wave_fixture_source) form.wave_fixture_source = DEFAULT_SO_SOURCE
     if (!test) form.test_fixture_source = ''
+    else if (!form.test_fixture_source) form.test_fixture_source = DEFAULT_SO_SOURCE
   },
 )
 
@@ -2362,7 +2794,8 @@ const dialogTitle = computed(() => {
   return `${CATEGORY_LABELS[form.order_category] || '销售订单'} ${form.so_no || ''} · ${statusLabel(form.status)}`
 })
 
-const editable = computed(() => !form.id || form.status === 'draft')
+const canSave = computed(() => (form.id ? canEdit.value : canAdd.value))
+const editable = computed(() => (!form.id || form.status === 'draft') && canSave.value)
 
 function nextStatuses(s: string) {
   return SO_NEXT[s] || []
@@ -2382,11 +2815,20 @@ async function load(opts?: { quiet?: boolean }) {
       page: page.value,
       page_size: pageSize.value,
     })
-    rows.value = res.items || []
+    const next = res.items || []
+    // quiet：按订单 id 合并，保留勾选；主动刷新才清空勾选（含表格 reserve-selection）
+    rows.value = quiet ? mergeListByKey(rows.value, next, (r) => r.id) : next
     total.value = res.total ?? rows.value.length
-    selectedRows.value = []
-    // quiet 重拉跳过智能分析 POST，避免多余请求与界面抖动
-    if (!quiet) void loadIntelForRows(rows.value.slice(0, 20))
+    if (!quiet) {
+      expandedRowKeys.value = []
+      clearSoSelection()
+      await nextTick()
+      clearSoSelection()
+      void loadIntelForRows(rows.value.slice(0, 20))
+    } else if (selectedRows.value.length) {
+      const keep = new Set(selectedRows.value.map((r) => r._key))
+      selectedRows.value = flatRows.value.filter((r) => keep.has(r._key))
+    }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
@@ -2459,12 +2901,17 @@ async function openIntel(row: SalesOrder) {
 }
 
 function onSearch() {
-  page.value = 1
+  resetPage()
   load()
 }
 
-function onPageSizeChange() {
-  page.value = 1
+function onPageChange(p: number) {
+  if (!applyCurrentPage(p)) return
+  load()
+}
+
+function onPageSizeChange(size: number) {
+  if (!applyPageSize(size)) return
   load()
 }
 
@@ -2473,6 +2920,7 @@ async function openEdit(row?: SalesOrder, tab: string = 'info') {
   detailTab.value = tab
   await ensureProcessOptions()
   if (!row) {
+    const due = defaultDeliveryDate()
     Object.assign(form, {
       id: 0,
       so_no: '',
@@ -2480,21 +2928,24 @@ async function openEdit(row?: SalesOrder, tab: string = 'info') {
       customer_name: '',
       customer_code: '',
       external_po_no: '',
-      delivery_date: '',
-      tax_method: '',
+      delivery_date: due,
+      tax_method: '应税内含',
       tax_rate: 0,
-      material_source: '',
-      stencil_source: '',
-      wave_fixture_source: '',
-      test_fixture_source: '',
-      require_bom: false,
+      material_source: DEFAULT_SO_SOURCE,
+      stencil_source: DEFAULT_SO_SOURCE,
+      wave_fixture_source: DEFAULT_SO_SOURCE,
+      test_fixture_source: DEFAULT_SO_SOURCE,
+      require_bom: true,
       remark: '',
       status: 'draft',
-      doc_date: '',
+      doc_date: new Date().toISOString().slice(0, 10),
       salesperson: defaultSalesperson(),
       status_name: '',
       total_amount: 0,
       lines: [emptyLine()],
+    })
+    form.lines.forEach((l) => {
+      if (!(l.due_date || '').trim()) l.due_date = due
     })
     resetProcessSteps(null, false)
     open.value = true
@@ -2513,14 +2964,14 @@ async function openEdit(row?: SalesOrder, tab: string = 'info') {
       delivery_date: d.delivery_date || (d.lines || []).find((l) => l.due_date)?.due_date || '',
       tax_method: d.tax_method || '',
       tax_rate: d.tax_rate || (d.lines || []).find((l) => Number(l.tax_rate) > 0)?.tax_rate || 0,
-      material_source: d.material_source || '',
-      stencil_source: d.stencil_source || '',
-      wave_fixture_source: d.wave_fixture_source || '',
-      test_fixture_source: d.test_fixture_source || '',
+      material_source: d.material_source || DEFAULT_SO_SOURCE,
+      stencil_source: d.stencil_source || DEFAULT_SO_SOURCE,
+      wave_fixture_source: d.wave_fixture_source || DEFAULT_SO_SOURCE,
+      test_fixture_source: d.test_fixture_source || DEFAULT_SO_SOURCE,
       require_bom: !!d.require_bom,
       remark: d.remark || '',
       status: d.status,
-      doc_date: d.doc_date || '',
+      doc_date: (d.doc_date || '').trim() || String(d.created_at || '').slice(0, 10),
       salesperson: d.salesperson || '',
       status_name: d.status_name || '',
       total_amount: d.total_amount || 0,
@@ -2553,7 +3004,7 @@ async function onSave() {
   }
   const soNo = (form.so_no || '').trim()
   if (isNew && !soNo) {
-    ElMessage.warning('请填写PCBA订单号')
+    ElMessage.warning(`请填写${soNoFieldLabel.value}`)
     return
   }
   if (!form.customer_name?.trim()) {
@@ -2564,72 +3015,56 @@ async function onSave() {
     ElMessage.warning('请填写业务员')
     return
   }
-  if (showProcessPicker.value) {
-    if (!hasPassStationSelected()) {
-      ElMessage.warning('请为型号勾选大工序（如 SMT、DIP、ICT测试）')
-      return
-    }
-    const miss = (form.lines || []).find((ln) => !lineHasMajor(ln))
-    if (miss) {
-      const name = (miss.material_name || miss.material_code || '明细行').trim()
-      ElMessage.warning(`请为型号「${name}」勾选大工序`)
-      return
-    }
-  }
   if (!form.material_source) {
     ElMessage.warning('请确认物料来源（客供 / 采购 / 部分采购）')
     return
   }
   if (needStencilSource.value && !form.stencil_source) {
-    ElMessage.warning('已勾 SMT 工序，请确认钢网来源（客供 / 采购 / 部分采购）')
+    ElMessage.warning('请确认钢网来源（客供 / 采购 / 部分采购）')
     return
   }
   if (needWaveSource.value && !form.wave_fixture_source) {
-    ElMessage.warning('已勾 DIP 工序，请确认波峰治具来源（客供 / 采购 / 部分采购）')
+    ElMessage.warning('请确认波峰治具来源（客供 / 采购 / 部分采购）')
     return
   }
   if (needTestSource.value && !form.test_fixture_source) {
-    ElMessage.warning('已勾测试工序，请确认测试工装来源（客供 / 采购 / 部分采购）')
+    ElMessage.warning('请确认测试工装来源（客供 / 采购 / 部分采购）')
     return
   }
   saving.value = true
   try {
     for (const ln of form.lines || []) syncLineMaterialName(ln)
-    const body = {
-      order_category: saveCategory,
-      so_no: soNo,
-      customer_name: form.customer_name,
-      customer_code: form.customer_code,
-      external_po_no: soNo || form.external_po_no,
-      delivery_date: form.delivery_date,
-      salesperson: form.salesperson.trim(),
-      tax_method: form.tax_method,
-      tax_rate: form.tax_rate,
-      material_source: form.material_source,
-      stencil_source: needStencilSource.value ? form.stencil_source : '',
-      wave_fixture_source: needWaveSource.value ? form.wave_fixture_source : '',
-      test_fixture_source: needTestSource.value ? form.test_fixture_source : '',
-      require_bom: form.require_bom,
-      remark: form.remark,
-      process_steps: { ...processSteps },
-      lines: form.lines.map((l) => ({
-        ...l,
-        major_processes: [...(l.major_processes || [])],
-        shipped_total: l.shipped_total ?? l.shipped_qty ?? 0,
-        tax_rate: form.tax_rate ?? 0,
-        due_date: form.delivery_date || l.due_date || '',
-      })),
-    }
-    if (form.id) await updateSalesOrder(form.id, body)
-    else await createSalesOrder(body)
+    const body = buildSoSaveBody(saveCategory, soNo)
+    const saved = form.id
+      ? await updateSalesOrder(form.id, body)
+      : await createSalesOrder(body)
+    form.id = saved.id
     form.order_category = saveCategory
+    form.status = saved.status
+
+    // 草稿保存后直接交财务，不再停留「请提交财务审核」
+    let finalStatus = saved.status
+    if ((saved.status || '').trim() === 'draft') {
+      const submitted = await submitSalesOrderFinance(saved.id)
+      form.status = submitted.status
+      finalStatus = submitted.status
+    }
+
+    const catLabel = CATEGORY_LABELS[saveCategory] || saveCategory
+    const toFinance = finalStatus === 'pending_finance'
+    const soId = form.id
+    const savedSoNo = String(form.so_no || soNo || '').trim()
     ElMessage.success(
       isNew
-        ? `已保存为草稿并归入「${CATEGORY_LABELS[saveCategory] || saveCategory}」，请提交财务审核`
+        ? toFinance
+          ? `已保存并提交财务（「${catLabel}」）`
+          : `已保存并归入「${catLabel}」`
         : saveCategory !== pageCategory.value
-          ? `已保存，订单已归入「${CATEGORY_LABELS[saveCategory] || saveCategory}」`
-          : form.status === 'draft'
-            ? '已保存为草稿，请提交财务审核'
+          ? toFinance
+            ? `已保存并提交财务，订单已归入「${catLabel}」`
+            : `已保存，订单已归入「${catLabel}」`
+          : toFinance
+            ? '已保存并提交财务'
             : '已保存',
     )
     open.value = false
@@ -2637,6 +3072,12 @@ async function onSave() {
       await router.push(pathForCategory(saveCategory))
     } else {
       await refreshAfterAction(load)
+    }
+    if (toFinance && soId) {
+      await offerNextStep(
+        router,
+        NextStepPresets.afterSalesSubmitFinance({ so_id: soId, q: savedSoNo }),
+      )
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '保存失败')
@@ -2662,27 +3103,57 @@ async function onStatus(row: SalesOrder, next: string) {
   }
 }
 
-async function onSubmitFinance() {
+function buildSoSaveBody(saveCategory: string, soNo: string) {
+  return {
+    order_category: saveCategory,
+    so_no: soNo,
+    customer_name: form.customer_name,
+    customer_code: form.customer_code,
+    external_po_no: soNo || form.external_po_no,
+    delivery_date: form.delivery_date,
+    doc_date: form.doc_date || new Date().toISOString().slice(0, 10),
+    salesperson: form.salesperson.trim(),
+    tax_method: form.tax_method,
+    tax_rate: form.tax_rate,
+    material_source: form.material_source,
+    stencil_source: needStencilSource.value ? form.stencil_source : '',
+    wave_fixture_source: needWaveSource.value ? form.wave_fixture_source : '',
+    test_fixture_source: needTestSource.value ? form.test_fixture_source : '',
+    require_bom: form.require_bom,
+    remark: form.remark,
+    process_steps: { ...processSteps },
+    lines: form.lines.map((l) => ({
+      ...l,
+      major_processes: [...(l.major_processes || [])],
+      shipped_total: l.shipped_total ?? l.shipped_qty ?? 0,
+      tax_rate: form.tax_rate ?? 0,
+      due_date: form.delivery_date || l.due_date || '',
+    })),
+  }
+}
+
+async function onWithdrawFinance() {
   if (!form.id) return
   try {
-    await ElMessageBox.confirm(`提交 ${form.so_no} 给财务审核？`, '提交财务审核', {
-      type: 'info',
-      confirmButtonText: '提交',
-    })
+    await ElMessageBox.confirm(
+      `撤回 ${form.so_no} 的财务提审？\n\n将回到草稿，改完点「保存」会再次直接提交财务。`,
+      '撤回提审',
+      { type: 'warning', confirmButtonText: '撤回' },
+    )
   } catch {
     return
   }
-  acting.value = `${form.id}:submit`
+  acting.value = `${form.id}:withdraw`
   try {
-    const d = await submitSalesOrderFinance(form.id)
-    ElMessage.success('已提交财务审核')
+    const d = await withdrawSalesOrderFinance(form.id, '业务撤回提审')
+    ElMessage.success('已撤回提审，现为草稿；改完保存将直接再交财务')
     form.status = d.status
     await afterSoAction({
       id: form.id,
       patch: { status: d.status, status_name: d.status_name || statusLabel(d.status) },
     })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '提交失败')
+    ElMessage.error(e instanceof Error ? e.message : '撤回失败')
   } finally {
     acting.value = ''
   }
@@ -2690,45 +3161,46 @@ async function onSubmitFinance() {
 
 async function onReverseSo() {
   if (!form.id) return
+  const fromEng = form.status === 'pending_eng'
+  const title = fromEng ? '退回改单' : '反审'
+  const tip = fromEng
+    ? `退回 ${form.so_no} 到草稿？\n\n可改单价/数量等；改完点「保存」会再交财务，通过后重新工程核对。`
+    : `反审销售订单 ${form.so_no}？\n\n将回到草稿；改完点「保存」会直接再交财务，财务通过后工程核对。\n若已有采购/排产计划或加工单，须先反审或作废下游。`
   try {
-    await ElMessageBox.confirm(
-      `反审销售订单 ${form.so_no}？\n\n将回到草稿，可改来源后保存，再提交财务审核 → 工程核对。\n若已有采购/生产计划或加工单，须先反审或作废下游。`,
-      '反审',
-      { type: 'warning', distinguishCancelAndClose: true },
-    )
+    await ElMessageBox.confirm(tip, title, { type: 'warning', distinguishCancelAndClose: true })
   } catch {
     return
   }
   acting.value = `${form.id}:reverse`
   try {
     const d = await reverseSalesOrder(form.id)
-    ElMessage.success('已反审回草稿，可改来源后保存，再请工程核对')
+    ElMessage.success(fromEng ? '已退回草稿；改完保存将再交财务' : '已反审回草稿；改完保存将直接再交财务')
+    form.status = d.status
     await afterSoAction({
       id: form.id,
       patch: { status: d.status, status_name: d.status_name || statusLabel(d.status) },
     })
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '反审失败')
+    ElMessage.error(e instanceof Error ? e.message : fromEng ? '退回失败' : '反审失败')
   } finally {
     acting.value = ''
   }
 }
 
-function canDelete(row: SalesOrder) {
-  const s = row.status || ''
-  return s === 'draft' || s === 'void' || (SO_NEXT[s] || []).includes('void')
+function canDelete(_row: SalesOrder) {
+  return canDeleteOrder.value
 }
 
 async function onDelete(row: SalesOrder) {
-  const hard = row.status === 'draft' || row.status === 'void'
-  const tip = hard
-    ? `确认删除销售订单 ${row.so_no}？删除后不可恢复。`
-    : `确认作废销售订单 ${row.so_no}？执行中及之后的订单不可删除。`
+  const tip =
+    `确认彻底删除销售订单 ${row.so_no}？\n\n` +
+    `将清除本单及系统内全部关联（明细、审核痕迹、计划、加工单、过站/过板、领料入库等），不可恢复。`
   try {
-    await ElMessageBox.confirm(tip, '删除销售订单', {
+    await ElMessageBox.confirm(tip, '彻底删除订单', {
       type: 'warning',
-      confirmButtonText: hard ? '删除' : '作废',
+      confirmButtonText: '彻底删除',
       cancelButtonText: '取消',
+      distinguishCancelAndClose: true,
     })
   } catch {
     return
@@ -2736,13 +3208,52 @@ async function onDelete(row: SalesOrder) {
   acting.value = `${row.id}:delete`
   try {
     const r = await deleteSalesOrder(row.id)
-    ElMessage.success(r.message || '已处理')
-    // 硬删或作废：列表立刻去掉该单，再重拉；弹窗同步关掉
+    ElMessage.success(r.message || '已彻底删除')
     await afterSoAction({ id: row.id, remove: true, closeDialog: true })
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '删除失败')
   } finally {
     acting.value = ''
+  }
+}
+
+async function onBatchDelete() {
+  const ids = selectedSoIds.value
+  if (!ids.length) {
+    ElMessage.warning('请先勾选要删除的订单')
+    return
+  }
+  const nos = selectedSoNos.value
+  const preview = nos.slice(0, 8).join('、') + (nos.length > 8 ? ` 等 ${nos.length} 单` : '')
+  try {
+    await ElMessageBox.confirm(
+      `确认彻底删除勾选的 ${ids.length} 张订单？\n${preview}\n\n` +
+        `将清除各单及系统内全部关联数据，不可恢复。`,
+      '彻底删除勾选订单',
+      {
+        type: 'warning',
+        confirmButtonText: '彻底删除',
+        cancelButtonText: '取消',
+        distinguishCancelAndClose: true,
+      },
+    )
+  } catch {
+    return
+  }
+  batchDeleting.value = true
+  try {
+    const r = await batchDeleteSalesOrders(ids)
+    if (r.failed_count > 0) {
+      ElMessage.warning(r.message || `已删除 ${r.deleted_count}，失败 ${r.failed_count}`)
+    } else {
+      ElMessage.success(r.message || `已彻底删除 ${r.deleted_count} 单`)
+    }
+    clearSoSelection()
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '批量删除失败')
+  } finally {
+    batchDeleting.value = false
   }
 }
 
@@ -2757,19 +3268,12 @@ async function onBindBom(row: SalesOrderLine) {
 }
 
 onMounted(async () => {
-  loadColPrefs()
+  migrateLegacyColPrefs()
   document.addEventListener('click', onDocClick)
   void searchBoms('')
   void ensureProcessOptions()
   await load()
   await openFromQuery()
-  soListPrimed = true
-})
-
-let soListPrimed = false
-onActivated(() => {
-  if (!soListPrimed) return
-  void load({ quiet: true })
 })
 
 watch(
@@ -2784,7 +3288,10 @@ async function openFromQuery() {
   if (!(hid > 0)) return
   const wantEng = String(route.query.eng_confirm || '') === '1'
   if (wantEng) {
-    openEngConfirmById(hid)
+    await router.replace({
+      path: '/engineering/order-confirm',
+      query: { so_id: String(hid) },
+    })
     return
   }
   await openEdit({ id: hid } as SalesOrder)
@@ -2809,7 +3316,7 @@ async function openFromQuery() {
 watch(
   () => pageCategory.value,
   () => {
-    page.value = 1
+    resetPage()
     void load()
   },
 )
@@ -2820,6 +3327,20 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.so-date-range-wrap {
+  display: inline-flex;
+  flex: 0 0 220px;
+  width: 220px;
+  max-width: 220px;
+}
+.so-date-range-wrap :deep(.el-date-editor),
+.so-date-range-wrap :deep(.el-range-editor),
+.so-date-range-wrap :deep(.el-input__wrapper) {
+  width: 220px !important;
+  max-width: 220px !important;
+  flex: none !important;
+  --el-date-editor-daterange-width: 220px;
+}
 .so-flow-drawer {
   display: flex;
   flex-direction: column;
@@ -2921,6 +3442,17 @@ onUnmounted(() => {
   color: var(--erp-text-muted);
   line-height: 1.3;
 }
+.so-pdf-import-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.so-pdf-import-tip {
+  font-size: 12px;
+  color: var(--erp-text-muted);
+}
 .so-col-header {
   display: inline-block;
   width: 100%;
@@ -2939,7 +3471,7 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: calc(100vh - 200px);
+  max-height: min(70vh, calc(var(--ems-content-h) - 80px));
   overflow: auto;
 }
 .col-setting-row {

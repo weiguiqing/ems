@@ -10,7 +10,14 @@
         </div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
           <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
-          <el-input v-model="q" clearable placeholder="单号/客户" style="width: 180px" @keyup.enter="load" />
+          <el-input
+            v-model="q"
+            clearable
+            placeholder="单号/客户"
+            style="width: 180px"
+            @keyup.enter="onSearch"
+            @clear="onClearSearch"
+          />
           <el-select v-model="owner" clearable placeholder="责任岗" style="width: 140px" @change="load">
             <el-option label="全部" value="" />
             <el-option label="销售" value="sales" />
@@ -23,7 +30,11 @@
             <el-option label="财务（人工）" value="finance" />
             <el-option label="人工" value="human" />
           </el-select>
-          <el-button type="primary" :loading="loading" @click="load">刷新</el-button>
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
+          <el-button type="primary" :loading="loading" @click="onSearch">查询</el-button>
+          <el-button :loading="loading" @click="load">刷新</el-button>
         </div>
       </div>
 
@@ -46,21 +57,31 @@
           border
           stripe
           size="small"
-          max-height="calc(100vh - 260px)"
+          height="100%"
         >
-          <el-table-column prop="so_no" label="销售单号" width="140" show-overflow-tooltip />
-          <el-table-column prop="customer_name" label="客户" width="120" show-overflow-tooltip />
-          <el-table-column prop="status_name" label="状态" width="90" />
-          <el-table-column label="当前责任" width="120">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :min-width="col.minWidth"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <el-tag :type="ownerTag(row.current_owner_agent)" size="small" effect="plain">
+              <el-tag
+                v-if="col.key === 'current_owner'"
+                :type="ownerTag(row.current_owner_agent)"
+                size="small"
+                effect="plain"
+              >
                 {{ row.current_owner_label }}
               </el-tag>
+              <span v-else>{{ col.prop ? (row as any)[col.prop] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="stop_reason" label="停因 / 待办" min-width="200" show-overflow-tooltip />
-          <el-table-column prop="suggested_action" label="建议动作" width="160" show-overflow-tooltip />
-          <el-table-column label="操作" width="300" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="300" fixed="right">
             <template #default="{ row }">
               <el-button
                 v-if="row.navigate"
@@ -138,14 +159,28 @@
             </template>
           </el-table-column>
         </el-table>
+        <TableLayoutDialog
+          v-model="layoutDialogOpen"
+          :order="layoutOrder"
+          :widths="layoutWidths"
+          :visible="layoutVisible"
+          :frozen="layoutFrozen"
+          :order-labels="ORDER_LABELS"
+          :default-order="DEFAULT_ORDER"
+          :default-widths="DEFAULT_WIDTHS"
+          @apply="applyLayout"
+        />
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -155,37 +190,66 @@ import {
   type OrchestratorItem } from '@/api/orchestrator'
 import { useTabsStore } from '@/stores/tabs'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+const { canOps } = usePagePerms('plan-pmc-schedule')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  minWidth?: number
+  tooltip?: boolean
+}
+const COL_DEFS: ColDef[] = [
+  { key: 'so_no', label: '销售单号', prop: 'so_no', width: 140, tooltip: true },
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 120, tooltip: true },
+  { key: 'status_name', label: '状态', prop: 'status_name', width: 90 },
+  { key: 'current_owner', label: '当前责任', width: 120 },
+  { key: 'stop_reason', label: '停因 / 待办', prop: 'stop_reason', width: 200, minWidth: 200, tooltip: true },
+  { key: 'suggested_action', label: '建议动作', prop: 'suggested_action', width: 160, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'pmc.orchestrator',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
 const tabs = useTabsStore()
 const loading = ref(false)
 const acting = ref<number | null>(null)
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id'],
+    seedFromSoId: true,
+  })
 const owner = ref(String(route.query.owner || ''))
 const board = ref<OrchestratorBoard | null>(null)
 const routeSoId = computed(() => {
   const n = Number(route.query.so_id || 0)
   return n > 0 ? n : 0
 })
-
-async function syncQFromRoute() {
-  const qq = String(route.query.q || '').trim()
-  if (qq) {
-    if (qq !== q.value) q.value = qq
-    return
-  }
-  const sid = Number(route.query.so_id || 0)
-  if (!(sid > 0)) return
-  try {
-    const { fetchSalesOrder } = await import('@/api/sales')
-    const so = await fetchSalesOrder(sid)
-    const no = (so.external_po_no || so.so_no || '').trim()
-    if (no && no !== q.value) q.value = no
-  } catch {
-    /* ignore */
-  }
-}
 
 function ownerTag(code: string) {
   if (code === 'pmc') return 'warning'
@@ -257,10 +321,22 @@ function goQuality(row?: OrchestratorItem) {
   router.push(path)
 }
 
-async function load() {
-  loading.value = true
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
-    await syncQFromRoute()
     board.value = await fetchOrchestratorBoard({
       q: q.value || undefined,
       owner: owner.value || undefined,
@@ -268,7 +344,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -318,18 +394,13 @@ async function onDispatchPmc(row: OrchestratorItem) {
 
 watch(
   () => [route.query.q, route.query.so_id, route.query.owner],
-  ([qv, , ov]) => {
-    let changed = false
-    if (qv != null && String(qv) !== q.value) {
-      q.value = String(qv)
-      changed = true
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
+    if (route.query.owner != null && String(route.query.owner) !== owner.value) {
+      owner.value = String(route.query.owner)
     }
-    if (ov != null && String(ov) !== owner.value) {
-      owner.value = String(ov)
-      changed = true
-    }
-    // so_id-only 深链：始终走 syncQFromRoute
-    if (changed || Number(route.query.so_id || 0) > 0) void load()
+    void load()
   },
 )
 

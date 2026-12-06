@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>出货标签 80×80</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: "SimHei", "Heiti SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+      font-weight: 700;
+      margin: 12px;
+      color: #111;
+      background: #f1f5f9;
+    }
+    .no-print {
+      margin-bottom: 12px;
+      font-family: "Microsoft YaHei", sans-serif;
+      font-weight: 400;
+    }
+    .no-print .size-tip { margin-left: 10px; color: #64748b; font-size: 13px; }
+    .err { color: #b91c1c; }
+
+    .label {
+      width: 80mm;
+      height: 80mm;
+      background: #fff;
+      border: 1.1px solid #111;
+      display: grid;
+      grid-template-columns: 7.5mm 1fr;
+      overflow: hidden;
+      font-family: "SimHei", "Heiti SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+      font-weight: 700;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .side {
+      writing-mode: vertical-rl;
+      text-orientation: upright;
+      letter-spacing: 0.3em;
+      font-size: 12pt;
+      font-weight: 900;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-right: 1.1px solid #111;
+      background: #fff;
+    }
+    .main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+    }
+    .head {
+      display: flex;
+      align-items: stretch;
+      border-bottom: 1.1px solid #111;
+      min-height: 22mm;
+    }
+    .co {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.2mm 0.8mm;
+      font-size: 12pt;
+      font-weight: 900;
+      letter-spacing: 0;
+      text-align: center;
+      line-height: 1.1;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+    .qr-cell {
+      width: 22mm;
+      border-left: 1.1px solid #111;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 1mm 0.8mm 0.6mm;
+      flex-shrink: 0;
+    }
+    .qr {
+      width: 16.5mm;
+      height: 16.5mm;
+      object-fit: contain;
+    }
+    .qr-text {
+      margin-top: 0.4mm;
+      font-size: 5.5pt;
+      font-weight: 700;
+      line-height: 1.05;
+      text-align: center;
+      word-break: break-all;
+      max-width: 20mm;
+    }
+    table.grid {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      flex: 1;
+    }
+    table.grid td {
+      border-bottom: 1.1px solid #111;
+      border-right: 1.1px solid #111;
+      padding: 0.8mm 1.2mm;
+      vertical-align: middle;
+      font-size: 9.5pt;
+      font-weight: 700;
+      line-height: 1.2;
+    }
+    table.grid tr:last-child td { border-bottom: 0; }
+    table.grid td:last-child { border-right: 0; }
+    .k {
+      width: 17mm;
+      text-align: center;
+      font-weight: 900;
+      white-space: nowrap;
+      background: #fff;
+    }
+    .v {
+      word-break: break-word;
+      overflow: hidden;
+      font-weight: 700;
+    }
+    .v.spec {
+      font-size: 8.5pt;
+      line-height: 1.15;
+      max-height: 12mm;
+    }
+    .v.remark {
+      min-height: 6mm;
+    }
+
+    @page {
+      size: 80mm 80mm;
+      margin: 0;
+    }
+    @media print {
+      html, body {
+        margin: 0 !important;
+        padding: 0 !important;
+        background: #fff !important;
+        width: 80mm;
+        height: 80mm;
+        font-family: "SimHei", "Heiti SC", "Microsoft YaHei", sans-serif !important;
+        font-weight: 700 !important;
+      }
+      .no-print { display: none !important; }
+      .label {
+        margin: 0;
+        page-break-inside: avoid;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="no-print">
+    <button onclick="window.print()">打印</button>
+    <button onclick="window.close()">关闭</button>
+    <span class="size-tip">纸张：80×80 mm · 出货标签</span>
+    <span id="msg" style="margin-left:10px"></span>
+  </div>
+  <div class="label">
+    <div class="side">出货标签</div>
+    <div class="main">
+      <div class="head">
+        <div class="co" id="supplier">惠州市景立创科技有限公司</div>
+        <div class="qr-cell">
+          <img class="qr" id="qr" alt="箱号二维码" />
+          <div class="qr-text" id="box_no">—</div>
+        </div>
+      </div>
+      <table class="grid">
+        <tr>
+          <td class="k">客户代码</td>
+          <td class="v" id="customer_code">—</td>
+        </tr>
+        <tr>
+          <td class="k">采购订单</td>
+          <td class="v" id="purchase_no">—</td>
+        </tr>
+        <tr>
+          <td class="k">产品料号</td>
+          <td class="v" id="goods_no">—</td>
+        </tr>
+        <tr>
+          <td class="k">产品规格</td>
+          <td class="v spec" id="spec">—</td>
+        </tr>
+        <tr>
+          <td class="k">数量</td>
+          <td class="v" id="qty">—</td>
+        </tr>
+        <tr>
+          <td class="k">日期</td>
+          <td class="v" id="label_date">—</td>
+        </tr>
+        <tr>
+          <td class="k">备注</td>
+          <td class="v remark" id="remark"></td>
+        </tr>
+      </table>
+    </div>
+  </div>
+  <script>
+    const token = localStorage.getItem('ems_auth_token') || '';
+    const params = new URLSearchParams(location.search);
+    const boxNo = (params.get('box_no') || params.get('no') || '').trim();
+    const msg = document.getElementById('msg');
+    function set(id, v, empty = '—') {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const t = (v == null ? '' : String(v)).trim();
+      el.textContent = t || empty;
+    }
+    function fmtQty(qty, unit) {
+      const n = qty == null || qty === '' ? '' : String(qty).trim();
+      if (!n) return '';
+      const u = (unit || 'PCS').trim() || 'PCS';
+      return /\bPCS\b/i.test(n) ? n : `${n} ${u}`;
+    }
+    function todayStr() {
+      const d = new Date();
+      return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+    }
+    function fmtDate(v) {
+      const s = (v || '').trim();
+      if (!s || s === '—') return todayStr();
+      const m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+      if (m) return `${Number(m[1])}/${Number(m[2])}/${Number(m[3])}`;
+      return todayStr();
+    }
+    function fmtCustomerCode(...cands) {
+      for (const raw of cands) {
+        let s = (raw == null ? '' : String(raw)).trim();
+        if (!s) continue;
+        if (/[\u4e00-\u9fff]/.test(s)) continue;
+        if (s.includes(':')) s = s.split(':').pop().trim();
+        if (!s || /[\u4e00-\u9fff]/.test(s)) continue;
+        if (/^[A-Za-z0-9][A-Za-z0-9._\-]{0,31}$/.test(s)) return s.toUpperCase();
+      }
+      return '';
+    }
+
+    const autoPrint = params.get('autoprint') === '1';
+    let printNotified = false;
+
+    function postToHost(type) {
+      const payload = { type, box_no: boxNo };
+      try {
+        if (window.opener) window.opener.postMessage(payload, '*');
+      } catch (_) { /* ignore */ }
+      try {
+        if (window.parent && window.parent !== window) window.parent.postMessage(payload, '*');
+      } catch (_) { /* ignore */ }
+    }
+
+    function notifyPrinted() {
+      if (printNotified) return;
+      printNotified = true;
+      postToHost('ems-box-label-printed');
+      postToHost('ems-box-label-print-done');
+    }
+
+    async function markPrinted() {
+      if (!boxNo) {
+        notifyPrinted();
+        return;
+      }
+      try {
+        await fetch(`/api/packing/box-label/${encodeURIComponent(boxNo)}/printed`, {
+          method: 'POST',
+          headers: token ? { 'X-Auth-Token': token } : {},
+        });
+      } catch (_) { /* ignore */ }
+      notifyPrinted();
+      try {
+        if (autoPrint && window.name === 'ems_box_label_print') window.close();
+      } catch (_) { /* ignore */ }
+    }
+
+    function triggerAutoPrint() {
+      const qr = document.getElementById('qr');
+      let started = false;
+      const go = () => {
+        if (started) return;
+        started = true;
+        // 等一帧，确保二维码/排版进布局后再打
+        window.requestAnimationFrame(() => {
+          window.setTimeout(() => {
+            const finish = () => { markPrinted(); };
+            window.addEventListener('afterprint', finish, { once: true });
+            if (window.matchMedia) {
+              try {
+                const mq = window.matchMedia('print');
+                const onChange = (e) => {
+                  if (!e.matches) {
+                    try { mq.removeEventListener('change', onChange); } catch (_) {}
+                    finish();
+                  }
+                };
+                mq.addEventListener('change', onChange);
+              } catch (_) { /* ignore */ }
+            }
+            postToHost('ems-box-label-print-started');
+            try { window.focus(); } catch (_) { /* ignore */ }
+            window.print();
+            // 部分浏览器不触发 afterprint：超时也收尾，避免卡死下一箱
+            window.setTimeout(finish, 4000);
+          }, 350);
+        });
+      };
+      if (qr && qr.getAttribute('src') && !qr.complete) {
+        qr.addEventListener('load', go, { once: true });
+        qr.addEventListener('error', go, { once: true });
+        window.setTimeout(go, 1500);
+      } else {
+        go();
+      }
+    }
+
+    function fillLabel(label, fallbackNo) {
+      set('supplier', label.supplier || '惠州市景立创科技有限公司');
+      set('box_no', label.box_no || fallbackNo);
+      set('customer_code', fmtCustomerCode(label.customer_code, label.customer_id));
+      set('purchase_no', label.purchase_no);
+      set('goods_no', label.goods_no || label.product_goods_no);
+      set('spec', label.spec || label.product_spec || label.goods_name);
+      set('qty', fmtQty(label.qty, label.unit));
+      set('label_date', fmtDate(label.label_date || label.ship_date || label.created_at));
+      const qr = label.qr_box_png || label.qr_barcode_png || '';
+      if (qr) document.getElementById('qr').src = qr;
+    }
+
+    async function load() {
+      if (!boxNo) {
+        msg.className = 'err';
+        msg.textContent = '缺少箱号';
+        return;
+      }
+      try {
+        const res = await fetch(`/api/packing/box-label/${encodeURIComponent(boxNo)}`, {
+          headers: token ? { 'X-Auth-Token': token } : {},
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(typeof data.detail === 'string' ? data.detail : '加载标签失败');
+        }
+        const label = (data.labels && data.labels[0]) || data.label || data;
+        fillLabel(label, boxNo);
+        if (autoPrint) {
+          msg.textContent = '正在打印…';
+          triggerAutoPrint();
+        } else {
+          msg.textContent = '可打印（支持重复打印）· 纸张选 80×80mm；扫码=箱号';
+          window.addEventListener('afterprint', markPrinted, { once: true });
+        }
+      } catch (e) {
+        msg.className = 'err';
+        msg.textContent = e.message || String(e);
+        if (autoPrint) notifyPrinted();
+      }
+    }
+
+    load();
+  </script>
+</body>
+</html>

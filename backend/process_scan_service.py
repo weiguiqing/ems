@@ -16,6 +16,7 @@ from board_gate import (
     STATION_ICT,
     STATION_LABELS,
     STATION_PLUGIN,
+    STATION_POST_OVEN,
     STATION_POST_SOLDER,
     STATION_PRE_OVEN,
     STATION_PREP,
@@ -23,6 +24,7 @@ from board_gate import (
     VALID_STATIONS,
     check_aoi_pass,
     check_ict_effective_pass,
+    check_post_oven_pass,
     check_pre_oven_aoi_pass,
     existing_scan,
     has_station,
@@ -36,16 +38,177 @@ from models import ErpSalesOrder, ProcessScanRecord, ProductionOrder, SrmOrder
 from pcba_barcode import is_enjiu_barcode, parse_pcba_barcode
 from process_route_service import resolve_scan_gate_steps
 from barcode_print_index import PrintHit, iter_print_batches, lookup_print_barcode, parse_print_barcode
+from timeutil import now_shanghai
 
 
 def _normalize_process_barcode(raw: str) -> str:
-    """规范工序条码；恩玖常见缺前导 0 的 15 位残码自动补全。"""
+    """规范工序条码；恩玖常见缺前导 0 的 15 位残码自动补全。
+
+    注意：本厂板码也常为 15 位纯数字（如 000040004940113）。
+    一律「补 0 变 16 位」会误伤板码，导致对不上条码打印登记。
+    仅当 15 位残码本身不以 0 开头（像扫枪丢掉恩玖 16 位前的 0）时才补。
+    """
     code = norm_barcode(raw)
-    if code.isdigit() and len(code) == 15:
+    if code.isdigit() and len(code) == 15 and not code.startswith("0"):
         padded = "0" + code
         if is_enjiu_barcode(padded):
             return padded
     return code
+
+
+def _same_so_family(a: str, b: str) -> bool:
+    """同系列分单（如 100CGDD…19562-1 / -2）视为同一板流转族。"""
+    try:
+        from aoi_match_service import same_po_family
+
+        return same_po_family(a, b)
+    except Exception:
+        x, y = (a or "").strip(), (b or "").strip()
+        return bool(x and y and x == y)
+
+
+def _load_so_mrs_route(
+    db: Session, so_no: str, material_code: str = ""
+) -> Optional[dict[str, Any]]:
+    """闸门路线：只认机型工艺流程图（so_no 仅用于解析客户内部码）。"""
+    n = (so_no or "").strip()
+    mc = (material_code or "").strip()
+    if not mc:
+        return None
+    try:
+        from model_process_flow_service import resolve_flow_mrs_route
+        from mrs_route_exec import enabled_steps
+
+        mrs = resolve_flow_mrs_route(db, model_code=mc, so_no=n)
+        if mrs and enabled_steps(mrs):
+            return mrs
+    except Exception:
+        return None
+    return None
+
+
+def _family_so_nos(db: Session, so_no: str) -> list[str]:
+    start = (so_no or "").strip()
+    if not start:
+        return []
+    try:
+        from aoi_match_service import po_family
+
+        base = po_family(start) or start
+    except Exception:
+        base = start.rsplit("-", 1)[0] if "-" in start else start
+    rows = (
+        db.query(ErpSalesOrder.so_no)
+        .filter(
+            or_(
+                ErpSalesOrder.so_no == base,
+                ErpSalesOrder.so_no == start,
+                ErpSalesOrder.so_no.like(base + "-%"),
+            )
+        )
+        .all()
+    )
+    nos = sorted(
+        {(r[0] or "").strip() for r in rows if (r[0] or "").strip()},
+        key=lambda x: (len(x), x),
+    )
+    return nos or [start]
+
+
+def _route_covers_station(route: Optional[dict[str, Any]], station: str) -> bool:
+    from mrs_route_exec import enabled_steps, normalize_station_code
+    from plant_station import to_plant_station
+
+    if not route:
+        return False
+    cur = to_plant_station(station) or normalize_station_code(station)
+    for s in enabled_steps(route):
+        rn = to_plant_station(str(s.get("route_no") or "")) or normalize_station_code(
+            str(s.get("route_no") or "")
+        )
+        if rn == cur or (rn or "").upper() == (cur or "").upper():
+            return True
+    return False
+
+
+def _ordered_enabled_route(route: dict[str, Any]) -> dict[str, Any]:
+    """保留本单已勾选站及工程 seq（只卡上一道）；不增不减勾选项。
+
+    组装单上的「包装」常在组装后（成品包装），不得排到组装前误卡。
+    """
+    from mrs_route_exec import enabled_steps
+    from plant_station import PLANT_STATION_LABELS, to_plant_station
+
+    # 按本单 seq 排序，避免全局序把「组装后包装」提到组装前
+    raw = []
+    for s in route.get("steps") or []:
+        if not isinstance(s, dict) or s.get("enabled") is False:
+            continue
+        rn = to_plant_station(str(s.get("route_no") or "")) or str(s.get("route_no") or "")
+        if not rn:
+            continue
+        raw.append(s)
+    raw.sort(key=lambda s: int(s.get("seq") or 0))
+    steps: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for s in raw:
+        rn = to_plant_station(str(s.get("route_no") or "")) or str(s.get("route_no") or "")
+        if rn in seen:
+            continue
+        seen.add(rn)
+        row = dict(s)
+        row["route_no"] = rn
+        row["route_name"] = (s.get("route_name") or "").strip() or PLANT_STATION_LABELS.get(
+            rn, rn
+        )
+        row["enabled"] = True
+        steps.append(row)
+    for i, s in enumerate(steps, start=1):
+        s["seq"] = i
+    if not steps:
+        # 兜底：仍用 enabled_steps（含全局序）
+        for s in enabled_steps(route):
+            rn = to_plant_station(str(s.get("route_no") or "")) or str(s.get("route_no") or "")
+            if not rn or rn in seen:
+                continue
+            seen.add(rn)
+            row = dict(s)
+            row["route_no"] = rn
+            row["enabled"] = True
+            steps.append(row)
+        for i, s in enumerate(steps, start=1):
+            s["seq"] = i
+    return {"version": 1, "source": "so_enabled", "steps": steps}
+
+
+def _merge_family_route(
+    db: Session, so_no: str, station: str, material_code: str = ""
+) -> tuple[Optional[dict[str, Any]], str]:
+    """取「含当前站」的那张销售单工序卡（同系列分单里找），按料号行工序卡控。
+
+    未勾包装就不卡包装；未勾 ATE 就不卡 ATE。不把兄弟单其它工序并进来强卡。
+    """
+    start = (so_no or "").strip()
+    if not start:
+        return None, ""
+    mc = (material_code or "").strip()
+
+    # 本单含当前站 → 用本单（按料号）
+    own = _load_so_mrs_route(db, start, mc)
+    if _route_covers_station(own, station) and own is not None:
+        return _ordered_enabled_route(own), start
+
+    # 否则在同系列分单中找含当前站的卡（仍只用那一张单该料号的勾选）
+    for n in _family_so_nos(db, start):
+        if n == start:
+            continue
+        route = _load_so_mrs_route(db, n, mc)
+        if _route_covers_station(route, station) and route is not None:
+            return _ordered_enabled_route(route), n
+
+    if own is not None:
+        return _ordered_enabled_route(own), start
+    return None, ""
 
 
 def _is_plausible_process_barcode(code: str, *, enjiu_ctx: bool) -> bool:
@@ -67,16 +230,239 @@ def _is_plausible_process_barcode(code: str, *, enjiu_ctx: bool) -> bool:
 
 
 def _looks_like_board_print_code(code: str) -> bool:
-    """是否像「条码打印登记」板码（含多扫/少扫一位的变形）。"""
+    """是否像「条码打印登记」板码（含截断/粘连/缺前缀残码）。
+
+    真码例：GL-2611180189-00026-A10；旧规则不认中间连字符，导致残码绕过「未登记」拦截。
+    """
     import re
 
     if parse_print_barcode(code):
         return True
     t = re.sub(r"\s+", "", (code or "").strip().upper())
-    if len(t) < 16:
+    if not t:
         return False
-    # 字母开头 + 足够长数字尾（标准约 PCBA+日6+流水4；多一位仍落此形态）
-    return bool(re.fullmatch(r"[A-Z][A-Z0-9]*\d{10,18}(?:-[A-Z0-9]+)?", t))
+    # 双码粘连（扫枪连扫未切）
+    if len(t) >= 30 and re.search(r"[A-Z]{1,4}-?\d{6,}.*[A-Z]{1,4}-?\d{6,}", t):
+        return True
+    # 标准/近标准：前缀 + 日流水 + 可选料号后缀
+    if re.fullmatch(r"[A-Z]{1,4}-?\d{6,12}(?:-[A-Z0-9]+){0,3}", t) and len(t) >= 12:
+        return True
+    # 缺前缀残段但仍带料号尾（如 2611180796-00026-A10、L-261118…）
+    if re.fullmatch(r"[A-Z]?-?\d{6,12}(?:-[A-Z0-9]+){1,3}", t) and len(t) >= 14:
+        return True
+    # 明显残段：以料号尾结尾但过短，或 GL- 未扫全
+    if re.search(r"-000\d{2}-A\d+$", t) and len(t) < 22:
+        return True
+    if t.startswith("GL-") and len(t) < 20:
+        return True
+    return False
+
+
+def _order_has_print_ranges(db: Session, purchase_no: str) -> bool:
+    pn = (purchase_no or "").strip()
+    if not pn:
+        return False
+    try:
+        from barcode_print_service import load_bind_ranges_by_purchase
+
+        return bool(load_bind_ranges_by_purchase(db, [pn]).get(pn) or [])
+    except Exception:
+        return False
+
+
+def resolve_required_scan_mode(
+    db: Session,
+    *,
+    purchase_no: str = "",
+    model_code: str = "",
+    station: str = "",
+) -> str | None:
+    """机型工艺流程图设定的单码/绑料强制：single/bind；未维护则 None（可自由切）。"""
+    plant_in = (station or "").strip()
+    mk = (model_code or "").strip()
+    if not plant_in or not mk:
+        return None
+    try:
+        from model_process_flow_service import resolve_flow_scan_mode
+
+        mode = resolve_flow_scan_mode(
+            db,
+            model_code=mk,
+            station=plant_in,
+            so_no=(purchase_no or "").strip(),
+        )
+        if mode:
+            return mode
+    except Exception:
+        return None
+    return None
+
+
+def _order_qty_for_scan(
+    db: Session,
+    purchase_no: str,
+    model_code: str = "",
+    *,
+    line_key: str = "",
+    batch_pur_qty: float | None = None,
+) -> int:
+    """本单本料号应扫上限：本行数量（line_key/打印数量）> 销售行 > 加工单 > 打印区间。"""
+    pn = (purchase_no or "").strip()
+    if not pn:
+        return 0
+    mk = (model_code or "").strip()
+    lk = (line_key or "").strip()
+    # 同料多行：优先本行数量，禁止拿整料号合计当上限
+    if lk or (batch_pur_qty is not None and float(batch_pur_qty) > 1e-9):
+        try:
+            from engineering_service import normalize_code
+            from models import SrmOrder
+
+            want = normalize_code(mk) if mk else ""
+            q = db.query(SrmOrder).filter(SrmOrder.purchase_no == pn)
+            if lk:
+                row = q.filter(SrmOrder.line_key == lk).first()
+                if row:
+                    return int(round(float(row.batch_pur_qty or 0)))
+            if batch_pur_qty is not None and float(batch_pur_qty) > 1e-9:
+                return int(round(float(batch_pur_qty)))
+            if want:
+                rows = [
+                    o
+                    for o in q.all()
+                    if normalize_code(o.product_goods_no or "") == want
+                ]
+                if len(rows) == 1:
+                    return int(round(float(rows[0].batch_pur_qty or 0)))
+        except Exception:
+            pass
+    try:
+        from models import ErpSalesOrderLine
+
+        so = (
+            db.query(ErpSalesOrder)
+            .filter(ErpSalesOrder.so_no == pn)
+            .order_by(ErpSalesOrder.id.desc())
+            .first()
+        )
+        if so:
+            q = db.query(ErpSalesOrderLine).filter(ErpSalesOrderLine.so_id == so.id)
+            if mk:
+                from engineering_service import normalize_code
+
+                want = normalize_code(mk)
+                lines = [
+                    ln
+                    for ln in q.all()
+                    if normalize_code(ln.material_code or "") == want
+                ]
+            else:
+                lines = q.all()
+            # 同料多销售行：取最大单行，禁止两行相加
+            if lines:
+                return int(max(float(ln.qty or 0) for ln in lines))
+    except Exception:
+        pass
+    try:
+        mq = db.query(ProductionOrder).filter(ProductionOrder.source_so_no == pn)
+        if mk:
+            from engineering_service import normalize_code
+
+            want = normalize_code(mk)
+            mos = [
+                m
+                for m in mq.all()
+                if normalize_code(getattr(m, "material_code", None) or "") == want
+            ]
+        else:
+            mos = mq.all()
+        total = int(sum(float(m.qty or 0) for m in mos))
+        if total > 0:
+            # 同料号多张加工单时取最大单张数量，避免把两张 2000 加成 4000
+            if mk and mos:
+                return int(max(float(m.qty or 0) for m in mos))
+            return total
+    except Exception:
+        pass
+    try:
+        from barcode_print_service import expand_bind_range_codes, load_bind_ranges_by_purchase
+
+        ranges = load_bind_ranges_by_purchase(db, [pn]).get(pn) or []
+        if ranges:
+            return len(expand_bind_range_codes(ranges, model_code=mk, limit=100000))
+    except Exception:
+        pass
+    return 0
+
+
+def _station_done_distinct(
+    db: Session,
+    purchase_no: str,
+    station: str,
+    model_code: str = "",
+    *,
+    line_key: str = "",
+    batch_pur_qty: float | None = None,
+) -> int:
+    """本单本站已扫板码去重数（与右上角「本站已扫」一致）。
+
+    同料多行时按打印区间批次过滤，与订单进度列表同一口径。
+    """
+    from engineering_service import normalize_code
+    from mrs_route_exec import normalize_station_code, station_scan_aliases
+
+    pn = (purchase_no or "").strip()
+    st = normalize_station_code(station)
+    if not pn or not st:
+        return 0
+    aliases = list(station_scan_aliases(st) or [st])
+    q = db.query(ProcessScanRecord.barcode).filter(
+        ProcessScanRecord.station.in_(aliases),
+    )
+    mk = (model_code or "").strip()
+    if mk:
+        want = normalize_code(mk)
+        q = q.filter(
+            or_(
+                ProcessScanRecord.model_code == mk,
+                ProcessScanRecord.model_code == want,
+                ProcessScanRecord.model_code.ilike(want),
+            )
+        )
+    batch_ids = None
+    if (line_key or "").strip() or (
+        batch_pur_qty is not None and float(batch_pur_qty) > 1e-9
+    ):
+        try:
+            from device_board_archive import resolve_line_laser_batch_ids
+
+            batch_ids = resolve_line_laser_batch_ids(
+                db,
+                purchase_no=pn,
+                model_code=mk,
+                line_key=line_key,
+                batch_pur_qty=batch_pur_qty,
+            )
+        except Exception:
+            batch_ids = None
+    if batch_ids is not None:
+        if not batch_ids:
+            return 0
+        q = q.filter(ProcessScanRecord.laser_batch_id.in_(batch_ids))
+    else:
+        try:
+            from device_board_archive import _purchase_family_keys
+
+            fam = list(_purchase_family_keys(pn) or [pn])
+        except Exception:
+            fam = [pn]
+        q = q.filter(
+            or_(
+                ProcessScanRecord.purchase_no.in_(fam),
+                ProcessScanRecord.purchase_no.like(f"{pn}-%"),
+            )
+        )
+    return int(q.distinct().count() or 0)
 
 
 def _order_key_for_work_order(db: Session, work_order: str) -> str:
@@ -127,17 +513,16 @@ def _order_key_for_work_order(db: Session, work_order: str) -> str:
 
 
 def _apply_print_hit(db: Session, hit: PrintHit) -> tuple[str, str, str]:
-    pn = _order_key_for_work_order(db, hit.work_order)
+    """打印命中 → (认单单号, 料号, 客户)。只跟打印工单映射，禁止按料号兜底挂到别的未结案单。"""
     wo = (hit.work_order or "").strip()
-    # 打印表里的工单号对不上销售单时，料号只对应一张未结案订单就记到那张单
-    if not pn or pn.upper() == wo.upper():
-        alt = _unique_open_purchase_for_pcba(db, hit.pcba)
-        if alt:
-            pn = alt
+    pn = (_order_key_for_work_order(db, wo) or "").strip() if wo else ""
+    if not pn:
+        pn = wo
     return pn, hit.pcba, hit.customer
 
 
 def _unique_open_purchase_for_pcba(db: Session, pcba: str) -> str:
+    """仅用于「本单打印批次列表」展示兜底；过站认单禁止走这条。"""
     from engineering_service import normalize_code
 
     code = normalize_code(pcba)
@@ -154,6 +539,34 @@ def _unique_open_purchase_for_pcba(db: Session, pcba: str) -> str:
     if len(found) == 1:
         return found[0]
     return ""
+
+
+def _selected_matches_print(
+    db: Session,
+    selected_pn: str,
+    print_pn: str,
+    print_order_no: str = "",
+) -> bool:
+    """当前选中订单是否与打印登记单号一致（含工单↔采购单映射、同族分单）。"""
+    sel = (selected_pn or "").strip()
+    if not sel:
+        return True
+    cands = {(print_pn or "").strip(), (print_order_no or "").strip()}
+    cands.discard("")
+    if not cands:
+        return False
+    if sel in cands:
+        return True
+    sel_mapped = (_order_key_for_work_order(db, sel) or "").strip()
+    for c in list(cands):
+        if _same_so_family(sel, c):
+            return True
+        mapped = (_order_key_for_work_order(db, c) or "").strip()
+        if mapped and (mapped == sel or _same_so_family(sel, mapped)):
+            return True
+        if sel_mapped and (sel_mapped == c or sel_mapped == mapped or _same_so_family(sel_mapped, c)):
+            return True
+    return False
 
 
 def _print_code(pcba: str, day: str, seq: int, suffix: str) -> str:
@@ -439,13 +852,14 @@ def expand_mo_rule_codes(db: Session, mo_id: int, *, q: str = "", limit: int = 2
         STATION_SMT: 2,
         STATION_PLUGIN: 3,
         STATION_PRE_OVEN: 4,
-        STATION_POST_SOLDER: 5,
-        STATION_ICT: 6,
-        STATION_BURN: 7,
-        STATION_ATE: 8,
-        STATION_COATING: 9,
-        STATION_ASSY: 10,
-        STATION_ASSY_FCT: 11,
+        STATION_POST_OVEN: 5,
+        STATION_POST_SOLDER: 6,
+        STATION_ICT: 7,
+        STATION_BURN: 8,
+        STATION_ATE: 9,
+        STATION_COATING: 10,
+        STATION_ASSY: 11,
+        STATION_ASSY_FCT: 12,
     }
     pos_by_code: dict[str, tuple[int, str]] = {}
     if order_no:
@@ -527,7 +941,51 @@ def _station_label(station: str) -> str:
         return STATION_LABELS.get(station, station)
 
 
-def _payload(row: ProcessScanRecord, *, status: str, message: str) -> dict[str, Any]:
+def _operator_label_map(db: Session, operators: list[str]) -> dict[str, str]:
+    """账号 → 中文名（users.display_name / 人事花名册）；找不到则原样。"""
+    from models import HrEmployee, User
+
+    codes = sorted({(o or "").strip() for o in operators if (o or "").strip()})
+    if not codes:
+        return {}
+    out: dict[str, str] = {c: c for c in codes}
+    lower_map = {c.lower(): c for c in codes}
+    for u in db.query(User).filter(User.username.in_(codes)).all():
+        name = (u.display_name or "").strip()
+        if name:
+            out[u.username] = name
+    missing = [c for c in codes if out.get(c) == c]
+    if missing:
+        for u in (
+            db.query(User)
+            .filter(func.lower(User.username).in_([m.lower() for m in missing]))
+            .all()
+        ):
+            name = (u.display_name or "").strip()
+            if name:
+                raw = lower_map.get((u.username or "").lower())
+                if raw:
+                    out[raw] = name
+    still = [c for c in codes if out.get(c) == c]
+    if still:
+        for emp in db.query(HrEmployee).filter(HrEmployee.employee_no.in_(still)).all():
+            name = (emp.name or "").strip()
+            if name:
+                out[emp.employee_no] = name
+    return out
+
+
+def resolve_operator_label(db: Session, operator: str) -> str:
+    raw = (operator or "").strip()
+    if not raw:
+        return ""
+    return _operator_label_map(db, [raw]).get(raw, raw)
+
+
+def _payload(row: ProcessScanRecord, *, status: str, message: str, db: Session | None = None) -> dict[str, Any]:
+    op = row.operator or ""
+    if db is not None and op:
+        op = resolve_operator_label(db, op)
     return {
         "status": status,
         "message": message,
@@ -537,7 +995,7 @@ def _payload(row: ProcessScanRecord, *, status: str, message: str) -> dict[str, 
         "purchase_no": row.purchase_no,
         "model_code": row.model_code,
         "scanned_at": row.scanned_at.isoformat(sep=" ", timespec="seconds") if row.scanned_at else None,
-        "operator": row.operator,
+        "operator": op,
         "id": row.id,
     }
 
@@ -553,6 +1011,9 @@ def _attach_handoff(
     kind: str = "pass",
     fail_station: str = "",
     repair_id: int | None = None,
+    model_code: str = "",
+    line_key: str = "",
+    batch_pur_qty: float | None = None,
 ) -> dict[str, Any]:
     """过站结果附带下一步：维修 / 下一站 / 成品入库。"""
     from urllib.parse import quote
@@ -563,6 +1024,8 @@ def _attach_handoff(
     pn = (purchase_no or out.get("purchase_no") or "").strip()
     q = quote(pn) if pn else quote((barcode or "").strip())
     q_suffix = f"&q={q}" if q else ""
+    if pn:
+        q_suffix += f"&purchase_no={q}"
     so_id = getattr(mo, "source_so_id", None) if mo is not None else None
     if not so_id and pn:
         try:
@@ -574,6 +1037,42 @@ def _attach_handoff(
         except Exception:
             so_id = None
     so_suffix = f"&so_id={int(so_id)}" if so_id else ""
+    # 本行绑定：下一站跳转必须锁料号/数量/行键，禁止同料串行
+    model = (
+        (model_code or "").strip()
+        or (out.get("model_code") or "").strip()
+        or (getattr(mo, "material_code", None) or "").strip()
+    )
+    line_bind = ""
+    if model:
+        line_bind += f"&model={quote(model)}"
+    lk = (line_key or "").strip() or (out.get("line_key") or "").strip()
+    mq = batch_pur_qty
+    if mq is None or float(mq or 0) <= 1e-9:
+        try:
+            mq = float(getattr(mo, "qty", None) or 0) or None
+        except Exception:
+            mq = None
+    if mq is not None and float(mq) > 1e-9:
+        qn = str(int(round(float(mq)))) if abs(float(mq) - round(float(mq))) < 1e-6 else str(mq)
+        line_bind += f"&qty={quote(qn)}&batch_pur_qty={quote(qn)}"
+        if not lk and pn and model:
+            try:
+                from engineering_service import normalize_code
+                from models import SrmOrder
+
+                mk = normalize_code(model)
+                for r in db.query(SrmOrder).filter(SrmOrder.purchase_no == pn).all():
+                    if mk and normalize_code(r.product_goods_no or "") != mk:
+                        continue
+                    if abs(float(r.batch_pur_qty or 0) - float(mq)) < 0.51:
+                        lk = (r.line_key or "").strip()
+                        break
+            except Exception:
+                pass
+    if lk:
+        line_bind += f"&line_key={quote(lk)}"
+    bind_suffix = so_suffix + line_bind
     out["mo_no"] = (getattr(mo, "mo_no", None) or out.get("mo_no") or "") or ""
     out["next_station"] = ""
     out["next_path"] = ""
@@ -583,12 +1082,15 @@ def _attach_handoff(
     if repair_id:
         out["repair_id"] = repair_id
 
+    from plant_station import to_plant_station
+
+    plant = to_plant_station(station) or (station or "").strip().lower()
     st = (station or "").upper()
     if kind == "fail":
-        out["fail_station"] = st
-        out["fail_station_label"] = _station_label(st)
-        out["next_station"] = "W40"
-        out["next_path"] = f"/production/stations?station=W40{q_suffix}{so_suffix}"
+        out["fail_station"] = plant or st
+        out["fail_station_label"] = _station_label(out["fail_station"])
+        out["next_station"] = "repair"
+        out["next_path"] = f"/production/stations?station=repair{q_suffix}{bind_suffix}"
         if repair_id:
             bc = quote((barcode or "").strip()) if (barcode or "").strip() else ""
             out["repair_path"] = (
@@ -597,30 +1099,35 @@ def _attach_handoff(
                 + so_suffix
             )
         return out
-    if kind == "repair_w40" or st == "W40":
-        out["next_station"] = "W41"
-        out["next_path"] = f"/production/stations?station=W41{q_suffix}{so_suffix}"
+    if kind == "repair_w40" or plant == "repair" or st == "W40":
+        out["next_station"] = "repair_qa"
+        out["next_path"] = f"/production/stations?station=repair_qa{q_suffix}{bind_suffix}"
         return out
-    if kind == "repair_w41" or st == "W41":
-        fs = out["fail_station"]
+    if kind == "repair_w41" or plant == "repair_qa" or st == "W41":
+        fs = to_plant_station(out["fail_station"]) or out["fail_station"]
         if fs:
             out["next_station"] = fs
-            out["next_path"] = f"/production/stations?station={fs}{q_suffix}{so_suffix}"
+            out["next_path"] = f"/production/stations?station={fs}{q_suffix}{bind_suffix}"
         return out
 
     if not mo:
         return out
     route = ensure_mo_route_steps(mo)
     steps = enabled_steps(route)
-    cur = canonical_w(station).upper()
-    idxs = [i for i, s in enumerate(steps) if str(s.get("route_no") or "").upper() == cur]
+    cur = plant
+    idxs = [
+        i
+        for i, s in enumerate(steps)
+        if to_plant_station(str(s.get("route_no") or "")) == cur
+        or str(s.get("route_no") or "").upper() == cur.upper()
+    ]
     if not idxs:
         return out
     i = idxs[0]
     if i + 1 < len(steps):
         nxt = steps[i + 1]["route_no"]
         out["next_station"] = nxt
-        out["next_path"] = f"/production/stations?station={nxt}{q_suffix}{so_suffix}"
+        out["next_path"] = f"/production/stations?station={nxt}{q_suffix}{bind_suffix}"
     else:
         out["ready_for_fg"] = True
         mo_no = out["mo_no"] or (mo.mo_no or "")
@@ -634,25 +1141,286 @@ def _attach_handoff(
 
 
 def _existing_scan_compat(db: Session, barcode: str, station: str) -> Optional[ProcessScanRecord]:
-    """已扫判定：W 站与旧站码互认（W10 ↔ plugin）。"""
-    from mrs_route_exec import canonical_w, legacy_aliases_for_w, normalize_station_code
+    """已扫判定：W 站与旧站码互认（W10 ↔ plugin；W14 ↔ W44 后焊）。"""
+    from mrs_route_exec import normalize_station_code, station_scan_aliases
 
     code = (barcode or "").strip()
     st = normalize_station_code(station)
     if not code or not st:
         return None
-    w = canonical_w(st)
-    aliases = {st, st.lower(), st.upper()}
-    if str(w).upper().startswith("W"):
-        aliases.add(w)
-        aliases.add(w.lower())
-        aliases.update(legacy_aliases_for_w(w))
+    aliases = station_scan_aliases(st)
+    if not aliases:
+        return None
     return (
         db.query(ProcessScanRecord)
-        .filter(ProcessScanRecord.barcode == code, ProcessScanRecord.station.in_(list(aliases)))
+        .filter(ProcessScanRecord.barcode == code, ProcessScanRecord.station.in_(aliases))
         .order_by(ProcessScanRecord.id.desc())
         .first()
     )
+
+
+def _print_bind_for_barcode(db: Session, barcode: str):
+    """命中条码打印登记区间则返回区间行，否则 None。"""
+    code = (barcode or "").strip()
+    if not code:
+        return None
+    try:
+        from barcode_print_service import find_bind_range_for_barcode
+
+        return find_bind_range_for_barcode(db, code)
+    except Exception:
+        return None
+
+
+def _is_print_registered_board(db: Session, barcode: str) -> bool:
+    """是否命中条码打印登记区间（激光板码/PCBA）。"""
+    return _print_bind_for_barcode(db, barcode) is not None
+
+
+def _purchase_family_match(want: str, got: str) -> bool:
+    """订单号家族互认：母单/子单（PO… 与 PO…-2）。"""
+    a = (want or "").strip()
+    b = (got or "").strip()
+    if not a or not b:
+        return True
+    if a == b:
+        return True
+    try:
+        from device_board_archive import _purchase_family_keys
+
+        fam = set(_purchase_family_keys(a) or [a])
+        return b in fam or any(b.startswith(f"{x}-") or x.startswith(f"{b}-") for x in fam)
+    except Exception:
+        return a == b or b.startswith(f"{a}-") or a.startswith(f"{b}-")
+
+
+def _assy_main_sub_role_error(
+    db: Session,
+    *,
+    station: str,
+    main_barcode: str = "",
+    sub_barcode: str = "",
+    purchase_no: str = "",
+) -> Optional[str]:
+    """组装绑料：主码须为条码打印登记内板码（有订单时还须挂在该单）；副码只按关键字符，不卡打印登记。
+
+    插件/后焊不套此规则。
+    """
+    from mrs_route_exec import normalize_station_code
+    from plant_station import to_plant_station
+
+    st = normalize_station_code(station) or (station or "").strip()
+    if to_plant_station(st) != "assy":
+        return None
+    main = (main_barcode or "").strip()
+    pn = (purchase_no or "").strip()
+    if main:
+        br = _print_bind_for_barcode(db, main)
+        if br is None:
+            return "主码须为条码打印登记内的板码"
+        bind_pn = (getattr(br, "purchase_no", None) or getattr(br, "order_no", None) or "").strip()
+        if pn and bind_pn and not _purchase_family_match(pn, bind_pn):
+            return f"主码不属于本单打印登记（登记单 {bind_pn}）"
+    # 副码：仅关键字符校验（check_bind_sub / record_bind），此处不卡打印登记
+    _ = (sub_barcode or "").strip()
+    return None
+
+
+def check_bind_main_barcode(
+    db: Session,
+    *,
+    station: str,
+    barcode: str,
+    purchase_no: str = "",
+) -> dict[str, Any]:
+    """绑料锁主码：只查本站不重码，不做三防/ATE 等工序卡控（卡控在齐套过站时）。"""
+    code = (barcode or "").strip()
+    st = (station or "").strip()
+    if not code:
+        return {
+            "status": "blocked",
+            "message": "请扫主码",
+            "barcode": code,
+            "station": st,
+            "station_label": _station_label(st),
+        }
+    if len(code) < 4:
+        return {
+            "status": "blocked",
+            "message": "主码过短",
+            "barcode": code,
+            "station": st,
+            "station_label": _station_label(st),
+        }
+    role_err = _assy_main_sub_role_error(
+        db, station=st, main_barcode=code, purchase_no=purchase_no
+    )
+    if role_err:
+        return {
+            "status": "blocked",
+            "message": role_err,
+            "barcode": code,
+            "station": st,
+            "station_label": _station_label(st),
+        }
+    existing = _existing_scan_compat(db, code, st)
+    if existing:
+        return {
+            "status": "already_scanned",
+            "message": "该主码本站已扫过，不能再绑",
+            "barcode": code,
+            "station": st,
+            "station_label": _station_label(st),
+            "purchase_no": (existing.purchase_no or purchase_no or "").strip() or None,
+            "model_code": (existing.model_code or "").strip() or None,
+        }
+    return {
+        "status": "ok",
+        "message": "可以绑定",
+        "barcode": code,
+        "station": st,
+        "station_label": _station_label(st),
+        "purchase_no": (purchase_no or "").strip() or None,
+    }
+
+
+def _assert_prev_for_barcode(
+    db: Session,
+    *,
+    barcode: str,
+    station: str,
+    purchase_no_hint: str = "",
+) -> Optional[str]:
+    """按条码自身认单/分单合并路线，只卡上一道启用站。None=放行。"""
+    from mrs_route_exec import assert_route_order, ensure_mo_route_steps, resolve_mo_for_barcode
+
+    code = (barcode or "").strip()
+    if not code:
+        return "副码不能为空"
+    pn = ""
+    mc = ""
+    try:
+        from barcode_print_service import lookup_barcode
+
+        pr = lookup_barcode(db, code)
+        if pr.get("ok"):
+            pn = (pr.get("purchase_no") or pr.get("order_no") or "").strip()
+            mc = (pr.get("pcba_code") or pr.get("model_code") or "").strip()
+    except Exception:
+        pass
+    if not pn:
+        pn = (purchase_no_hint or "").strip()
+    route = None
+    account = pn
+    # 优先加工单/料号行工序，避免整单并集误卡
+    mo = resolve_mo_for_barcode(db, barcode=code, purchase_no=pn, material_code=mc)
+    if mo:
+        route = ensure_mo_route_steps(mo)
+    if route is None and pn:
+        fam_route, fam_so = _merge_family_route(db, pn, station, material_code=mc)
+        if fam_route is not None:
+            route = fam_route
+            account = fam_so or pn
+        else:
+            route = _load_so_mrs_route(db, pn, mc)
+    if route is None:
+        return None
+    return assert_route_order(
+        db,
+        barcode=code,
+        station=station,
+        route=route,
+        purchase_no=account or pn,
+        model_code=mc,
+    )
+
+
+def check_bind_sub_barcode(
+    db: Session,
+    *,
+    station: str,
+    barcode: str,
+    rule: str = "",
+    purchase_no: str = "",
+    main_barcode: str = "",
+) -> dict[str, Any]:
+    """绑料扫副码：关键字符校验；工序卡控仅插件/后焊。
+
+    组装绑料：只做绑定动作，不卡副码上一道是否已过。
+    """
+    from mrs_route_exec import normalize_station_code
+    from plant_station import to_plant_station
+
+    code = (barcode or "").strip()
+    st = normalize_station_code(station) or (station or "").strip()
+    key = (rule or "").strip()
+    main = (main_barcode or "").strip()
+    if not code:
+        return {
+            "status": "blocked",
+            "message": "请扫副码",
+            "barcode": code,
+            "station": st,
+            "station_label": _station_label(st),
+        }
+    if key:
+        if " " in key or "\t" in key:
+            return {
+                "status": "blocked",
+                "message": "关键字符不能含空格",
+                "barcode": code,
+                "station": st,
+                "station_label": _station_label(st),
+            }
+        if key not in code:
+            return {
+                "status": "blocked",
+                "message": "不一致",
+                "barcode": code,
+                "station": st,
+                "station_label": _station_label(st),
+            }
+    if main and code == main:
+        return {
+            "status": "blocked",
+            "message": "副码不能与主码相同",
+            "barcode": code,
+            "station": st,
+            "station_label": _station_label(st),
+        }
+    # 组装绑料：不卡副码工序顺序，只做绑定
+    if to_plant_station(st) == "assy":
+        return {
+            "status": "ok",
+            "message": "pass",
+            "barcode": code,
+            "station": st,
+            "station_label": _station_label(st),
+            "purchase_no": (purchase_no or "").strip() or None,
+        }
+    # 插件/后焊：副码仍卡上一道
+    order_err = _assert_prev_for_barcode(
+        db,
+        barcode=code,
+        station=st,
+        purchase_no_hint=purchase_no,
+    )
+    if order_err:
+        return {
+            "status": "blocked",
+            "message": order_err,
+            "barcode": code,
+            "station": st,
+            "station_label": _station_label(st),
+        }
+    return {
+        "status": "ok",
+        "message": "pass",
+        "barcode": code,
+        "station": st,
+        "station_label": _station_label(st),
+        "purchase_no": (purchase_no or "").strip() or None,
+    }
 
 
 def _unique_order_model(db: Session, purchase_no: str) -> str | None:
@@ -730,6 +1498,20 @@ def _infer_model_on_purchase(db: Session, purchase_no: str, barcode: str) -> str
 
 
 
+def _infer_model_from_board_barcode(code: str) -> str | None:
+    """资材板码「B14140405 2611110128-J」→ 成品编码 B14140405。
+
+    贴码未挂上时若机型也解析不出，会掉进最严默认并误报「未测插件AOI」。
+    """
+    text = (code or "").strip()
+    if not text:
+        return None
+    head = text.split()[0].strip()
+    if len(head) >= 8 and head[0].upper() == "B" and head[1:].isdigit():
+        return head.upper()
+    return None
+
+
 def _resolve_model_for_gate(
     db: Session,
     *,
@@ -738,12 +1520,15 @@ def _resolve_model_for_gate(
     model_code: str,
     batch,
     prior_pn: str | None,
+    print_pn: str = "",
+    print_model: str = "",
 ) -> tuple[str | None, str | None, str | None]:
     """返回 (model_code, purchase_no_hint, customer_id) 供工序对照卡控。"""
     selected_pn = (purchase_no or "").strip() or None
     laser_pn = (batch.purchase_no if batch else None) or None
-    pn = prior_pn or laser_pn or selected_pn
-    hint = (model_code or "").strip() or None
+    # 打印登记单号必须参与：否则无手选订单时落到最严默认（误开三防）
+    pn = prior_pn or laser_pn or selected_pn or ((print_pn or "").strip() or None)
+    hint = (model_code or "").strip() or (print_model or "").strip() or None
     resolved = hint
     if not resolved and pn:
         resolved = _unique_order_model(db, pn)
@@ -751,6 +1536,8 @@ def _resolve_model_for_gate(
         resolved = _infer_model_on_purchase(db, pn, code)
     if not resolved and batch and (batch.model_code or "").strip():
         resolved = (batch.model_code or "").strip()
+    if not resolved:
+        resolved = _infer_model_from_board_barcode(code)
     cid = None
     if batch and (batch.customer_id or "").strip():
         cid = (batch.customer_id or "").strip()
@@ -764,6 +1551,7 @@ def _resolve_model_for_gate(
 
 
 def _ate_passed(db: Session, barcode: str) -> bool:
+    from ate_sync import _norm_aging_phase
     from models import AteBoardResult
 
     code = norm_barcode(barcode) or (barcode or "").strip()
@@ -771,16 +1559,22 @@ def _ate_passed(db: Session, barcode: str) -> bool:
         return False
     if has_station(db, code, STATION_ATE):
         return True
-    row = db.query(AteBoardResult).filter(AteBoardResult.barcode == code).first()
-    return bool(row and is_pass(row.result))
+    # 板级 ATE 闸：不计组装「老化前/老化后」行
+    for row in db.query(AteBoardResult).filter(AteBoardResult.barcode == code).all():
+        if _norm_aging_phase(row.program_name):
+            continue
+        if is_pass(row.result):
+            return True
+    return False
 
 
 # 扫码路线顺序（与待做列表一致）。中间没勾的工序跳过，只卡上一道已勾的。
 _SCAN_ROUTE_CHAIN = (
-    "prep",
     "smt",
+    "prep",
     "insert",
     "pre_oven_aoi",
+    "post_oven",
     "post_solder",
     "test",
     "burn",
@@ -795,6 +1589,7 @@ _STATION_ROUTE_KEY = {
     STATION_SMT: "smt",
     STATION_PLUGIN: "insert",
     STATION_PRE_OVEN: "pre_oven_aoi",
+    STATION_POST_OVEN: "post_oven",
     STATION_POST_SOLDER: "post_solder",
     STATION_ICT: "test",
     STATION_BURN: "burn",
@@ -804,19 +1599,27 @@ _STATION_ROUTE_KEY = {
     STATION_ASSY_FCT: "assy_fct",
 }
 
-_ROUTE_KEY_LABEL = {
-    "prep": "预加工",
-    "smt": "SMT-AOI",
-    "insert": "插件",
-    "pre_oven_aoi": "炉前AOI",
-    "post_solder": "后焊",
-    "test": "ICT",
-    "burn": "烧录",
-    "ate": "ATE",
-    "conformal": "三防",
-    "assy": "组装",
-    "assy_fct": "整机测试",
-}
+def _route_key_label_map() -> dict[str, str]:
+    """旧菜单链键 → 中文；本厂站名跟 plant_station，避免再抄一份。"""
+    from plant_station import PLANT_STATION_LABELS
+
+    return {
+        "prep": PLANT_STATION_LABELS.get("prep", "成型"),
+        "smt": PLANT_STATION_LABELS.get("smt", "SMT AOI"),
+        "insert": PLANT_STATION_LABELS.get("plugin", "插件"),
+        "pre_oven_aoi": PLANT_STATION_LABELS.get("pre_oven", "插件AOI"),
+        "post_oven": PLANT_STATION_LABELS.get("post_oven", "炉后AOI"),
+        "post_solder": PLANT_STATION_LABELS.get("post_solder", "后焊"),
+        "test": PLANT_STATION_LABELS.get("ict", "ICT"),
+        "burn": PLANT_STATION_LABELS.get("burn", "烧录"),
+        "ate": PLANT_STATION_LABELS.get("ate", "ATE"),
+        "conformal": PLANT_STATION_LABELS.get("coating", "涂覆"),
+        "assy": PLANT_STATION_LABELS.get("assy", "组装"),
+        "assy_fct": PLANT_STATION_LABELS.get("assy_fct", "整测"),
+    }
+
+
+_ROUTE_KEY_LABEL = _route_key_label_map()
 
 
 def _previous_route_key(steps: dict, menu_key: str) -> str | None:
@@ -828,13 +1631,31 @@ def _previous_route_key(steps: dict, menu_key: str) -> str | None:
     return earlier[-1] if earlier else None
 
 
-def _route_step_gate(db: Session, barcode: str, route_key: str) -> dict[str, Any]:
+def _route_step_gate(
+    db: Session,
+    barcode: str,
+    route_key: str,
+    *,
+    purchase_no: str = "",
+    model_code: str = "",
+) -> dict[str, Any]:
     """上一道是否已合格。ok=False 时 message 可直接播报。"""
     label = _ROUTE_KEY_LABEL.get(route_key, route_key)
     if route_key == "prep":
-        if has_station(db, barcode, STATION_PREP):
-            return {"ok": True}
-        return {"ok": False, "message": f"{label}还没扫"}
+        try:
+            from station_manual_confirm_service import is_prep_done_for_barcode
+
+            if is_prep_done_for_barcode(
+                db,
+                barcode,
+                purchase_no=purchase_no,
+                model_code=model_code,
+            ):
+                return {"ok": True}
+        except Exception:
+            if has_station(db, barcode, STATION_PREP):
+                return {"ok": True}
+        return {"ok": False, "message": f"{label}还未确认完成"}
     if route_key == "smt":
         aoi = check_aoi_pass(db, barcode)
         if aoi["ok"]:
@@ -862,6 +1683,15 @@ def _route_step_gate(db: Session, barcode: str, route_key: str) -> dict[str, Any
             out["pre_oven_fail_reason"] = pre.get("pre_oven_fail_reason") or ""
             out["pre_oven_fail_items"] = pre.get("pre_oven_fail_items") or []
         return out
+    if route_key == "post_oven":
+        po = check_post_oven_pass(db, barcode)
+        if po.get("ok"):
+            return {"ok": True, "post_oven_aoi_result": po.get("post_oven_aoi_result")}
+        return {
+            "ok": False,
+            "message": po.get("message") or f"{label}还没合格",
+            "post_oven_aoi_result": po.get("post_oven_aoi_result"),
+        }
     if route_key == "post_solder":
         if has_station(db, barcode, STATION_POST_SOLDER):
             return {"ok": True}
@@ -891,7 +1721,12 @@ def _route_step_gate(db: Session, barcode: str, route_key: str) -> dict[str, Any
         if has_station(db, barcode, STATION_ASSY):
             return {"ok": True}
         return {"ok": False, "message": f"{label}还没扫"}
-    return {"ok": True}
+    if route_key == "assy_fct":
+        if has_station(db, barcode, STATION_ASSY_FCT):
+            return {"ok": True}
+        return {"ok": False, "message": f"{label}还没扫"}
+    # 未知站不得默认放行（曾导致 post_oven 漏卡）
+    return {"ok": False, "message": f"未识别工序「{label}」，请联系工程"}
 
 
 def scan_process(
@@ -907,10 +1742,14 @@ def scan_process(
     material_lots: list[str] | None = None,
     material_lot_rules: list[str] | None = None,
     result: str = "pass",
+    line_key: str = "",
+    batch_pur_qty: float | None = None,
 ) -> dict[str, Any]:
     from mrs_route_exec import (
         assert_route_order,
+        canonical_store_station,
         canonical_w,
+        enabled_steps,
         ensure_mo_route_steps,
         is_mrs_route_station,
         normalize_station_code,
@@ -923,12 +1762,13 @@ def scan_process(
         station_needs_bind,
         touch_repair_on_station,
     )
+    from plant_station import is_process_scan_station, to_plant_station
 
     station = normalize_station_code(station)
     is_w = is_mrs_route_station(station)
     is_repair = station_is_repair(station)
-    # 写库统一 canonical W（旧站码仍参与下方闸门判断）
-    store_station = canonical_w(station) or station
+    # 写库：本厂站码；SMT 面别保留 smt_t/smt_b（闸门仍折 smt）
+    store_station = canonical_store_station(station) or station
     result_norm = (result or "pass").strip().lower()
     if result_norm in ("ok", "pass", "合格"):
         result_norm = "pass"
@@ -937,7 +1777,17 @@ def scan_process(
     else:
         result_norm = "pass"
 
-    if station not in VALID_STATIONS and not is_w and not is_repair:
+    # 成型改为订单行人工确认，禁止扫码过站
+    if to_plant_station(station) == STATION_PREP or store_station == STATION_PREP:
+        return {
+            "status": "blocked",
+            "message": "成型不支持扫码，请在订单进度列人工确认完成/未完成",
+            "barcode": (barcode or "").strip(),
+            "station": station,
+            "station_label": _station_label(station),
+        }
+
+    if not is_process_scan_station(station) and not is_w and not is_repair:
         return {
             "status": "blocked",
             "message": f"未知工位：{station}",
@@ -956,33 +1806,63 @@ def scan_process(
             "station_label": _station_label(station),
         }
 
-    # 认单：EMS「条码打印登记」库表优先于共享盘 Excel 索引（页面删除/补录即时生效）
+    # 认单：一切以「条码打印登记」为准；对不上一律拒扫（与是否选中订单无关）
     print_hit = lookup_print_barcode(code)
     print_pn = ""
+    print_order_no = ""
     print_model = ""
     print_customer = ""
+    print_found = False
     from barcode_print_service import lookup_barcode as lookup_db_print
 
+    selected_pn = (purchase_no or "").strip() or None
     db_print = lookup_db_print(db, code)
     if db_print.get("ok"):
-        print_pn = (db_print.get("purchase_no") or db_print.get("order_no") or "").strip()
+        print_found = True
+        print_order_no = (db_print.get("order_no") or "").strip()
+        print_pn = (db_print.get("purchase_no") or "").strip() or print_order_no
+        if print_pn and print_pn == print_order_no and print_order_no:
+            mapped = (_order_key_for_work_order(db, print_order_no) or "").strip()
+            if mapped:
+                print_pn = mapped
         print_model = (db_print.get("pcba_code") or db_print.get("model_code") or "").strip()
         print_customer = (db_print.get("machine_code") or "").strip()
     elif print_hit:
+        print_found = True
         code = print_hit.barcode
+        print_order_no = (print_hit.work_order or "").strip()
         print_pn, print_model, print_customer = _apply_print_hit(db, print_hit)
-    elif _looks_like_board_print_code(code) and not parse_pcba_barcode(code):
-        # 含多扫/少扫一位：形似板码但不在打印登记区间 → 拒绝（以前仅无订单时才拦）
+
+    board_like = _looks_like_board_print_code(code) and not parse_pcba_barcode(code)
+    # 形似板码但打印库无登记 → 拒（多扫/少扫/未打印）
+    if not print_found and board_like:
         return {
             "status": "blocked",
-            "message": "条码不在打印登记范围内，请核对是否多扫或少扫",
+            "message": "条码不在打印登记范围内，请核对是否多扫、少扫或未打印",
             "barcode": code,
             "station": station,
             "station_label": _station_label(station),
         }
+    # 选中本单且本单有打印登记：非恩玖/非可解析客码也必须命中打印
+    if (
+        not print_found
+        and selected_pn
+        and not is_repair
+        and not parse_pcba_barcode(code)
+        and not is_enjiu_barcode(code)
+        and _order_has_print_ranges(db, selected_pn)
+    ):
+        return {
+            "status": "blocked",
+            "message": "条码不在本单打印登记范围内，请核对是否多扫、少扫或扫错单",
+            "barcode": code,
+            "station": station,
+            "station_label": _station_label(station),
+            "purchase_no": selected_pn,
+        }
 
     enjiu_ctx = is_enjiu_context(db, barcode=code, purchase_no=purchase_no or print_pn)
-    if not print_hit and not _is_plausible_process_barcode(code, enjiu_ctx=enjiu_ctx):
+    if not print_found and not _is_plausible_process_barcode(code, enjiu_ctx=enjiu_ctx):
         return {
             "status": "blocked",
             "message": "条码过短或不完整，请重新扫描完整条码",
@@ -993,20 +1873,24 @@ def scan_process(
 
     # 机型/订单硬卡必须先于「已扫过」：错机型再扫时要提示串机型，而不是已扫过
     batch = find_laser_batch_for_barcode(db, code)
-    selected_pn = (purchase_no or "").strip() or None
     laser_pn = (batch.purchase_no if batch else None) or None
-    if print_pn and selected_pn and selected_pn != print_pn:
+
+    # 打印登记单号 ≠ 当前选中 → 硬拒（同料号不同 PO 不得串扫）
+    if print_found and selected_pn and not _selected_matches_print(
+        db, selected_pn, print_pn, print_order_no
+    ):
+        show = print_pn or print_order_no or "?"
         return {
             "status": "blocked",
-            "message": f"该板属于订单 {print_pn}，当前选中 {selected_pn}",
+            "message": f"该板打印登记属于订单 {show}，当前选中 {selected_pn}，不能扫入",
             "barcode": code,
             "station": station,
             "station_label": _station_label(station),
-            "purchase_no": print_pn,
+            "purchase_no": print_pn or print_order_no or None,
             "model_code": print_model or None,
         }
 
-    # 已有上游工序挂单时：禁止扫到别的订单（同料号多 PO 时易串单）
+    # 已有上游工序挂单时：禁止扫到别的订单；打印为准时可在正确单上继续过站
     prior = (
         db.query(ProcessScanRecord)
         .filter(
@@ -1018,17 +1902,18 @@ def scan_process(
         .first()
     )
     prior_pn = (prior.purchase_no or "").strip() if prior else None
-    if print_pn and prior_pn and print_pn != prior_pn:
-        return {
-            "status": "blocked",
-            "message": f"该板打印记录属于订单 {print_pn}，之前记在 {prior_pn}",
-            "barcode": code,
-            "station": station,
-            "station_label": _station_label(station),
-            "purchase_no": print_pn,
-            "model_code": print_model or None,
-        }
-    if selected_pn and prior_pn and selected_pn != prior_pn:
+    print_ok_for_selected = bool(
+        print_found
+        and selected_pn
+        and _selected_matches_print(db, selected_pn, print_pn, print_order_no)
+    )
+    if (
+        selected_pn
+        and prior_pn
+        and selected_pn != prior_pn
+        and not _same_so_family(selected_pn, prior_pn)
+        and not print_ok_for_selected
+    ):
         return {
             "status": "blocked",
             "message": f"该板属于订单 {prior_pn}，当前选中 {selected_pn}，请切换到正确订单再扫",
@@ -1037,7 +1922,14 @@ def scan_process(
             "station_label": _station_label(station),
             "purchase_no": prior_pn,
         }
-    if selected_pn and laser_pn and selected_pn != laser_pn and not prior_pn:
+    if (
+        selected_pn
+        and laser_pn
+        and selected_pn != laser_pn
+        and not _same_so_family(selected_pn, str(laser_pn))
+        and not prior_pn
+        and not print_ok_for_selected
+    ):
         return {
             "status": "blocked",
             "message": f"该板镭雕登记为 {laser_pn}，当前选中 {selected_pn}，请切换到正确订单再扫",
@@ -1098,17 +1990,47 @@ def scan_process(
             }
         return _payload(existing, status="already_scanned", message="已扫过")
 
-    # MRS 工艺路线顺序卡控（有加工单路线时强制）；维修站走维修单约束
+    # 本站已扫满订单数量：禁止再过新板（已扫过仍走上方 already_scanned）
+    if selected_pn and not is_repair and result_norm == "pass":
+        cap_model = (sel_model or print_model or "").strip()
+        cap = _order_qty_for_scan(
+            db,
+            selected_pn,
+            cap_model,
+            line_key=line_key,
+            batch_pur_qty=batch_pur_qty,
+        )
+        if cap > 0:
+            done_n = _station_done_distinct(
+                db,
+                selected_pn,
+                station,
+                cap_model,
+                line_key=line_key,
+                batch_pur_qty=batch_pur_qty,
+            )
+            if done_n >= cap:
+                return {
+                    "status": "blocked",
+                    "message": f"本站已扫满 {done_n}/{cap}，不能再过站",
+                    "barcode": code,
+                    "station": station,
+                    "station_label": _station_label(station),
+                    "purchase_no": selected_pn,
+                    "model_code": cap_model or None,
+                }
+
+    # 机型工艺流程图顺序卡控（已维护才强制）；维修站走维修单约束；挂单以打印为准
     mo = resolve_mo_for_barcode(
         db,
         barcode=code,
-        purchase_no=(selected_pn or prior_pn or laser_pn or print_pn or ""),
+        purchase_no=(print_pn or prior_pn or laser_pn or selected_pn or ""),
         material_code=(sel_model or print_model or ""),
     )
 
     # 不良：开维修单，不过站（不写 pass 记录）；先解析 MO 以便维修深链带 so_id
     if result_norm == "fail" and not is_repair:
-        fail_pn = selected_pn or prior_pn or laser_pn or print_pn or ""
+        fail_pn = print_pn or prior_pn or laser_pn or selected_pn or ""
         ticket = open_repair_ticket(
             db,
             barcode=code,
@@ -1136,10 +2058,62 @@ def scan_process(
             mo=mo,
             kind="fail",
             repair_id=ticket.id,
+            model_code=(sel_model or print_model or model_code or ""),
+            line_key=line_key,
+            batch_pur_qty=batch_pur_qty,
         )
-    if mo or is_repair:
-        route = ensure_mo_route_steps(mo) if mo else None
-        order_err = assert_route_order(db, barcode=code, station=station, route=route)
+    # 认路：只认机型工艺流程图（SO/MO 仅用来解析客户内部码+料号）
+    gate_pn = (print_pn or prior_pn or laser_pn or selected_pn or "").strip()
+    gate_mc = (sel_model or print_model or "").strip()
+    if mo and not gate_mc:
+        gate_mc = (getattr(mo, "material_code", None) or "").strip()
+    route = None
+    if mo is not None:
+        route = ensure_mo_route_steps(mo)
+    # ensure 未拿到启用站时，再用订单号+料号直接查流程图（避免无 MO / 内部码歧义放行）
+    if not enabled_steps(route) and gate_mc:
+        try:
+            from model_process_flow_service import resolve_flow_mrs_route
+
+            route = resolve_flow_mrs_route(
+                db,
+                model_code=gate_mc,
+                so_no=gate_pn or (selected_pn or ""),
+            ) or route
+        except Exception:
+            pass
+    if not enabled_steps(route) and gate_pn and gate_mc:
+        route = _load_so_mrs_route(db, gate_pn, gate_mc) or route
+    if not enabled_steps(route) and not is_repair and gate_pn and gate_mc:
+        fam_route, fam_so = _merge_family_route(db, gate_pn, station, material_code=gate_mc)
+        if fam_route is not None and enabled_steps(fam_route):
+            route = fam_route
+            if fam_so:
+                gate_pn = fam_so
+
+    try:
+        from plant_station import to_plant_station as _to_plant
+
+        _plant_st = _to_plant(station)
+    except Exception:
+        _plant_st = (station or "").strip().lower()
+    _main_sub_bind = _plant_st in ("assy", "plugin", "post_solder")
+    _st_label = _station_label(station)
+    _bind_lots_preview = [(x or "").strip() for x in (material_lots or []) if (x or "").strip()]
+
+    # 主码工序闸门：无论单码/绑料都要卡（图里没有后焊就不能过后焊）
+    if (mo is not None or is_repair or enabled_steps(route)) and not (
+        _main_sub_bind and _bind_lots_preview and _plant_st == "assy" and not is_repair
+    ):
+        # 组装绑料：主码不卡工序顺序，只做绑定；其它站（含后焊）一律卡
+        order_err = assert_route_order(
+            db,
+            barcode=code,
+            station=station,
+            route=route,
+            purchase_no=gate_pn,
+            model_code=gate_mc,
+        )
         if order_err:
             return {
                 "status": "blocked",
@@ -1147,10 +2121,70 @@ def scan_process(
                 "barcode": code,
                 "station": station,
                 "station_label": _station_label(station),
-                "purchase_no": selected_pn or prior_pn or laser_pn or print_pn,
+                "purchase_no": gate_pn or None,
+                "model_code": gate_mc or None,
             }
 
-    # 绑料：强制绑料站必须有批次；插件等站可主动传多条物料序列号（一物料一关键字）
+    # 绑料过站：插件/后焊再按副码卡上一道
+    if _main_sub_bind and _bind_lots_preview and not is_repair and _plant_st != "assy":
+        for i, lot in enumerate(_bind_lots_preview):
+            order_err = _assert_prev_for_barcode(
+                db,
+                barcode=lot,
+                station=station,
+                purchase_no_hint=gate_pn or (selected_pn or ""),
+            )
+            if order_err:
+                return {
+                    "status": "blocked",
+                    "message": f"副码 {i + 1}：{order_err}",
+                    "barcode": code,
+                    "station": station,
+                    "station_label": _st_label,
+                    "purchase_no": gate_pn or None,
+                    "model_code": gate_mc or None,
+                    "need_bind": True,
+                }
+
+    # 绑料：强制绑料站必须有批次
+    # 组装 / 插件 / 后焊：工程可强制单码或绑料；未设定时仍可选单码或传副码绑料
+
+    _eng_scan_mode = None
+    if _main_sub_bind and not is_repair:
+        _eng_scan_mode = resolve_required_scan_mode(
+            db,
+            purchase_no=gate_pn or (selected_pn or ""),
+            model_code=gate_mc or (sel_model or print_model or ""),
+            station=station,
+        )
+        _has_lots = bool(
+            [(x or "").strip() for x in (material_lots or []) if (x or "").strip()]
+            or (material_lot or "").strip()
+        )
+        if _eng_scan_mode == "bind" and not _has_lots:
+            return {
+                "status": "blocked",
+                "message": f"工程设定本站须绑料过站，请扫主码+副码（{_st_label}）",
+                "barcode": code,
+                "station": station,
+                "station_label": _st_label,
+                "purchase_no": gate_pn or None,
+                "model_code": gate_mc or None,
+                "need_bind": True,
+                "required_scan_mode": "bind",
+            }
+        if _eng_scan_mode == "single" and _has_lots:
+            return {
+                "status": "blocked",
+                "message": f"工程设定本站须单码过站，请勿扫副码（{_st_label}）",
+                "barcode": code,
+                "station": station,
+                "station_label": _st_label,
+                "purchase_no": gate_pn or None,
+                "model_code": gate_mc or None,
+                "required_scan_mode": "single",
+            }
+
     bind_pairs: list[tuple[str, str]] = []
     multi_bind = bool(material_lots)
     if multi_bind:
@@ -1159,37 +2193,58 @@ def scan_process(
         if not lots_in or any(not x for x in lots_in):
             return {
                 "status": "blocked",
-                "message": "绑定模式请扫齐全部物料序列号",
+                "message": (
+                    f"{_st_label}请扫齐全部副码"
+                    if _main_sub_bind
+                    else "绑定模式请扫齐全部物料序列号"
+                ),
                 "barcode": code,
                 "station": station,
-                "station_label": _station_label(station),
+                "station_label": _st_label,
                 "need_bind": True,
             }
         if len(rules_in) != len(lots_in):
             return {
                 "status": "blocked",
-                "message": f"物料数与关键字数不一致（物料 {len(lots_in)} / 关键字 {len(rules_in)}）",
+                "message": (
+                    f"副码数与关键字符数不一致（副码 {len(lots_in)} / 关键字符 {len(rules_in)}）"
+                    if _main_sub_bind
+                    else f"物料数与关键字数不一致（物料 {len(lots_in)} / 关键字 {len(rules_in)}）"
+                ),
                 "barcode": code,
                 "station": station,
-                "station_label": _station_label(station),
+                "station_label": _st_label,
                 "need_bind": True,
             }
         if any(not r for r in rules_in):
             return {
                 "status": "blocked",
-                "message": "每个物料都必须手输各自的校验关键字",
+                "message": (
+                    "每个副码都必须手输关键字符"
+                    if _main_sub_bind
+                    else "每个物料都必须手输各自的校验关键字"
+                ),
                 "barcode": code,
                 "station": station,
-                "station_label": _station_label(station),
+                "station_label": _st_label,
+                "need_bind": True,
+            }
+        if any((" " in r or "\t" in r) for r in rules_in):
+            return {
+                "status": "blocked",
+                "message": "关键字符不能含空格" if _main_sub_bind else "校验关键字不能含空格",
+                "barcode": code,
+                "station": station,
+                "station_label": _st_label,
                 "need_bind": True,
             }
         if len(set(lots_in)) != len(lots_in):
             return {
                 "status": "blocked",
-                "message": "本批物料序列号不能重复",
+                "message": "本批副码不能重复" if _main_sub_bind else "本批物料序列号不能重复",
                 "barcode": code,
                 "station": station,
-                "station_label": _station_label(station),
+                "station_label": _st_label,
                 "need_bind": True,
             }
         bind_pairs = list(zip(lots_in, rules_in))
@@ -1206,15 +2261,28 @@ def scan_process(
                 "message": "绑料站请先扫物料批次，再扫板码",
                 "barcode": code,
                 "station": station,
-                "station_label": _station_label(station),
+                "station_label": _st_label,
                 "need_bind": True,
             }
-        bind_pn = selected_pn or prior_pn or laser_pn or print_pn or ""
+        bind_pn = print_pn or prior_pn or laser_pn or selected_pn or ""
         bind_model = sel_model or print_model or ""
         bind_mo = mo.mo_no if mo else ""
         bind_op = (operator or "").strip()
         bind_code = (material_code or "").strip()
-        # 插件绑定：每条序列号对应该条关键字（须包含）+ 全局唯一；SMT 批次可复用
+        # 组装：主码须属本单打印登记；副码只按关键字符
+        role_err = _assy_main_sub_role_error(
+            db, station=station, main_barcode=code, purchase_no=bind_pn
+        )
+        if role_err:
+            return {
+                "status": "blocked",
+                "message": role_err,
+                "barcode": code,
+                "station": station,
+                "station_label": _st_label,
+                "need_bind": True,
+            }
+        # 主码+副码：每条副码对应关键字符（须包含）+ 全局唯一
         for i, (lot, rule) in enumerate(bind_pairs):
             try:
                 record_bind(
@@ -1233,13 +2301,20 @@ def scan_process(
             except ValueError as e:
                 msg = str(e)
                 if multi_bind:
-                    msg = f"物料 {i + 1}：{msg}"
+                    if _main_sub_bind and "未包含校验关键字" in msg:
+                        msg = "不一致"
+                    elif _main_sub_bind and "已绑定过" in msg:
+                        msg = msg.replace("物料序列号", "副码")
+                        msg = f"副码 {i + 1}：{msg}"
+                    else:
+                        prefix = "副码" if _main_sub_bind else "物料"
+                        msg = f"{prefix} {i + 1}：{msg}"
                 return {
                     "status": "blocked",
                     "message": msg,
                     "barcode": code,
                     "station": station,
-                    "station_label": _station_label(station),
+                    "station_label": _st_label,
                     "need_bind": True,
                 }
 
@@ -1256,117 +2331,24 @@ def scan_process(
                 "barcode": code,
                 "station": station,
                 "station_label": _station_label(station),
-                "purchase_no": selected_pn or prior_pn or laser_pn or print_pn,
+                "purchase_no": print_pn or prior_pn or laser_pn or selected_pn,
             }
 
-    gate_model, _, gate_cid = _resolve_model_for_gate(
+    gate_model, gate_pn_hint, gate_cid = _resolve_model_for_gate(
         db,
         code=code,
         purchase_no=purchase_no,
         model_code=model_code,
         batch=batch,
         prior_pn=prior_pn,
+        print_pn=print_pn,
+        print_model=print_model,
     )
-    gate = resolve_scan_gate_steps(
-        db,
-        model_code=gate_model or "",
-        customer_id=gate_cid or "",
-        so_no=(purchase_no or prior_pn or laser_pn or "").strip(),
-    )
-    steps = gate.get("steps") or {}
-    require_post_solder = bool(steps.get("post_solder")) or bool(steps.get("post_oven_label"))
-    require_plugin = bool(steps.get("insert"))
-    require_ict = bool(steps.get("test"))
-    menu_key = _STATION_ROUTE_KEY.get(station, "")
+    # —— 卡控 ——
+    # 顺序只信上方 assert_route_order（机型工艺流程图）。
+    # 不再跑旧菜单链（订单工艺 / 工序对照 / 最严默认）。
 
-    # —— 卡控：按路线只卡上一道已勾工序（预加工/SMT/炉前/ICT/ATE 与插件后焊同一套）——
-    # W 站已由加工单 route_steps 卡控，跳过旧菜单链。
-    # 三防 / 组装 / 整机另有特殊规则，不走「上一道=ATE」这种待做链推断。
-    if (not is_w) and menu_key and station not in (STATION_COATING, STATION_ASSY, STATION_ASSY_FCT):
-        prev = _previous_route_key(steps, menu_key)
-        if prev:
-            prev_gate = _route_step_gate(db, code, prev)
-            if not prev_gate.get("ok"):
-                blocked: dict[str, Any] = {
-                    "status": "blocked",
-                    "message": prev_gate.get("message")
-                    or f"{_ROUTE_KEY_LABEL.get(prev, prev)}还没过",
-                    "barcode": code,
-                    "station": station,
-                    "station_label": _station_label(station),
-                }
-                for key in (
-                    "aoi_result",
-                    "pre_oven_aoi_result",
-                    "ict_result",
-                    "pre_oven_confirm_required",
-                    "pre_oven_fail_reason",
-                    "pre_oven_fail_items",
-                ):
-                    if key in prev_gate:
-                        blocked[key] = prev_gate[key]
-                return blocked
-
-    if (not is_w) and station == STATION_COATING:
-        # 按工序对照卡前置：勾了后焊才卡后焊；未勾后焊但勾了插件则卡插件
-        if require_post_solder:
-            if not has_station(db, code, STATION_POST_SOLDER):
-                return {
-                    "status": "blocked",
-                    "message": "未过后焊工序",
-                    "barcode": code,
-                    "station": station,
-                    "station_label": STATION_LABELS[station],
-                }
-        elif require_plugin:
-            if not has_station(db, code, STATION_PLUGIN):
-                return {
-                    "status": "blocked",
-                    "message": "未过插件工序",
-                    "barcode": code,
-                    "station": station,
-                    "station_label": STATION_LABELS[station],
-                }
-        if require_ict:
-            ict = check_ict_effective_pass(db, code)
-            if not ict["ok"] and ict.get("reason") == "no_ict":
-                from ict_sync import try_sync_ict_for_barcode
-
-                sync = try_sync_ict_for_barcode(db, code, timeout_sec=8.0)
-                if sync.get("synced"):
-                    db.flush()
-                    ict = check_ict_effective_pass(db, code)
-            if not ict["ok"]:
-                return {
-                    "status": "blocked",
-                    "message": ict["message"],
-                    "barcode": code,
-                    "station": station,
-                    "station_label": STATION_LABELS[station],
-                    "ict_result": ict.get("ict_result"),
-                }
-
-    elif station == STATION_ASSY:
-        conf = steps.get("conformal") or {}
-        if conf.get("enabled"):
-            if not has_station(db, code, STATION_COATING):
-                return {
-                    "status": "blocked",
-                    "message": "三防还没扫，不能组装",
-                    "barcode": code,
-                    "station": station,
-                    "station_label": STATION_LABELS[station],
-                }
-        elif not _ate_passed(db, code):
-            return {
-                "status": "blocked",
-                "message": "ATE还没合格，不能组装",
-                "barcode": code,
-                "station": station,
-                "station_label": STATION_LABELS[station],
-            }
-
-    elif station == STATION_ASSY_FCT:
+    if station == STATION_ASSY_FCT:
         if not has_station(db, code, STATION_ASSY):
             return {
                 "status": "blocked",
@@ -1376,8 +2358,8 @@ def scan_process(
                 "station_label": STATION_LABELS[station],
             }
 
-    # 打印记录认单优先；没有记录时才跟上游工序、镭雕或手选订单
-    pn = print_pn or prior_pn or laser_pn or selected_pn
+    # 分单站用兄弟单号记账（组装记 -2）；否则打印/上游优先
+    pn = gate_pn or print_pn or prior_pn or laser_pn or selected_pn
     cid = batch.customer_id if batch else None
     laser_batch_id = batch.id if batch else None
 
@@ -1400,28 +2382,11 @@ def scan_process(
     if not cid and print_customer:
         cid = print_customer
 
-    now = datetime.utcnow()
+    # 过站时间 = 扫码当下北京时间（只记编码在本工序被扫到的时刻）
+    now = now_shanghai()
     op = (operator or "").strip() or None
+    # 旧菜单链 steps / 静默补插件过站已废弃；顺序只认上方机型流程图闸门。
     plugin_backfilled = False
-    if (
-        station == STATION_POST_SOLDER
-        and bool(steps.get("post_oven_label"))
-        and not has_station(db, code, STATION_PLUGIN)
-    ):
-        db.add(
-            ProcessScanRecord(
-                barcode=code,
-                station=canonical_w(STATION_PLUGIN) or STATION_PLUGIN,
-                purchase_no=pn,
-                customer_id=cid,
-                laser_batch_id=laser_batch_id,
-                model_code=resolved_model,
-                operator=op,
-                scanned_at=now,
-            )
-        )
-        db.flush()
-        plugin_backfilled = True
 
     row = ProcessScanRecord(
         barcode=code,
@@ -1433,15 +2398,38 @@ def scan_process(
         operator=op,
         scanned_at=now,
     )
+    try:
+        from order_barcode_lookup import enrich_row_sales_line
+
+        line_hit = enrich_row_sales_line(db, row, code)
+        if line_hit.get("line_resolved") and (line_hit.get("purchase_no") or "").strip():
+            # 销售行解析成功时以打印号段归类为准（同料多行）
+            pn = (row.purchase_no or pn or "").strip() or pn
+            if row.laser_batch_id and not laser_batch_id:
+                laser_batch_id = row.laser_batch_id
+            if (row.model_code or "").strip() and not (resolved_model or "").strip():
+                resolved_model = (row.model_code or "").strip()
+                row.model_code = resolved_model
+    except Exception:
+        pass
     if is_repair:
         existing_repair = _existing_scan_compat(db, code, station)
         if existing_repair:
+            from plant_station import to_plant_station as _tp
+
+            plant_r = _tp(station)
             msg = f"{_station_label(station)}已记录"
-            if station.upper() == "W41":
-                msg = "维修QA完成，可回原工序重测"
-            elif station.upper() == "W40":
+            if plant_r == "repair_qa":
+                msg = "维修QA完成，请回SMT AOI复测"
+            elif plant_r == "repair":
                 msg = "已进入维修，修完请扫维修QA"
-            kind = "repair_w41" if station.upper() == "W41" else "repair_w40" if station.upper() == "W40" else "pass"
+            kind = (
+                "repair_w41"
+                if plant_r == "repair_qa"
+                else "repair_w40"
+                if plant_r == "repair"
+                else "pass"
+            )
             fail_st = (repair_ticket.fail_station if repair_ticket else "") or ""
             return _attach_handoff(
                 _payload(existing_repair, status="ok", message=msg),
@@ -1452,18 +2440,39 @@ def scan_process(
                 mo=mo,
                 kind=kind,
                 fail_station=fail_st,
+                model_code=(model_code or sel_model or print_model or ""),
+                line_key=line_key,
+                batch_pur_qty=batch_pur_qty,
             )
     db.add(row)
     db.flush()
+    # 人工过 AOI(smt)：同步解除 AOI 待修（机台结果可能仍是旧 FAIL）
+    try:
+        from plant_station import to_plant_station
+        from mrs_shopfloor_service import clear_aoi_fail_after_release
+
+        if to_plant_station(station) == "smt" and not is_repair:
+            clear_aoi_fail_after_release(db, code, reason="smt_pass")
+    except Exception:
+        pass
     msg = f"{_station_label(station)}扫码成功"
     if bind_lots:
-        if len(bind_lots) == 1:
+        if _main_sub_bind:
+            msg = (
+                f"{msg}（已绑副码 {bind_lots[0]}）"
+                if len(bind_lots) == 1
+                else f"{msg}（已绑 {len(bind_lots)} 个副码）"
+            )
+        elif len(bind_lots) == 1:
             msg = f"{msg}（已绑料 {bind_lots[0]}）"
         else:
             msg = f"{msg}（已绑料 {len(bind_lots)} 条）"
-    if is_repair and station.upper() == "W41":
-        msg = "维修QA完成，可回原工序重测"
-    elif is_repair and station.upper() == "W40":
+    from plant_station import to_plant_station as _to_plant
+
+    plant_now = _to_plant(station)
+    if is_repair and plant_now == "repair_qa":
+        msg = "维修QA完成，请回SMT AOI复测"
+    elif is_repair and plant_now == "repair":
         msg = "已进入维修，修完请扫维修QA"
     if pn:
         msg = f"{msg}，订单 {pn}"
@@ -1471,11 +2480,22 @@ def scan_process(
         msg = "后焊扫码成功（已补记插件）" + (f"，订单 {pn}" if pn else "")
     kind = "pass"
     fail_st = ""
-    if is_repair and station.upper() == "W41":
+    if is_repair and plant_now == "repair_qa":
         kind = "repair_w41"
         fail_st = (repair_ticket.fail_station if repair_ticket else "") or ""
-    elif is_repair and station.upper() == "W40":
+    elif is_repair and plant_now == "repair":
         kind = "repair_w40"
+    try:
+        from stuck_snapshot_service import safe_touch_stuck
+
+        safe_touch_stuck(
+            db,
+            mo=mo,
+            purchase_no=pn or "",
+            model_code=(getattr(mo, "material_code", None) or model_code or ""),
+        )
+    except Exception:
+        pass
     return _attach_handoff(
         _payload(row, status="ok", message=msg),
         db,
@@ -1485,42 +2505,92 @@ def scan_process(
         mo=mo,
         kind=kind,
         fail_station=fail_st,
+        model_code=(model_code or getattr(row, "model_code", None) or ""),
+        line_key=line_key,
+        batch_pur_qty=batch_pur_qty,
     )
 
 
-def rematch_process_scans_to_laser(db: Session, limit: int = 20000) -> dict[str, int]:
-    """按条码重挂工序扫码的采购单/机型（纠正历史「同 PO 首行料号」误写）。"""
-    rows = (
-        db.query(ProcessScanRecord)
-        .order_by(ProcessScanRecord.id.desc())
-        .limit(limit)
-        .all()
+def rematch_process_scans_to_laser(
+    db: Session,
+    limit: int = 20000,
+    *,
+    after_id: int = 0,
+) -> dict[str, int]:
+    """按条码打印区间重挂工序扫码（订单号/料号/批次）。
+
+    口径：条码落在哪段打印登记 → 该段的 purchase_no + laser_batch_id + 料号。
+    同料多行靠不同打印数量/区间区分，禁止整单首行料号误写。
+    """
+    from barcode_print_service import (
+        find_bind_range_for_barcode,
+        find_laser_batch_via_print_bind,
     )
+
+    q = db.query(ProcessScanRecord).order_by(ProcessScanRecord.id.asc())
+    if after_id > 0:
+        q = q.filter(ProcessScanRecord.id > int(after_id))
+    rows = q.limit(limit).all()
     fixed = 0
     scanned = 0
+    last_id = int(after_id or 0)
     for row in rows:
         scanned += 1
-        batch = find_laser_batch_for_barcode(db, row.barcode)
-        if not batch:
+        last_id = int(row.id or last_id)
+        code = (row.barcode or "").strip()
+        if not code:
+            continue
+        br = None
+        try:
+            br = find_bind_range_for_barcode(db, code)
+        except Exception:
+            br = None
+        batch = None
+        pn = ""
+        model = ""
+        if br is not None:
+            pn = (br.purchase_no or br.order_no or "").strip()
+            model = (br.pcba_code or br.model_code or "").strip()
+            if br.laser_batch_id:
+                from models import LaserBatch
+
+                batch = (
+                    db.query(LaserBatch)
+                    .filter(LaserBatch.id == int(br.laser_batch_id))
+                    .first()
+                )
+            if batch is None:
+                try:
+                    batch = find_laser_batch_via_print_bind(db, code)
+                except Exception:
+                    batch = None
+        if batch is None and br is None:
+            batch = find_laser_batch_for_barcode(db, code)
+        if not batch and not br:
             continue
         changed = False
-        if row.purchase_no != batch.purchase_no:
-            row.purchase_no = batch.purchase_no
+        want_pn = pn or (batch.purchase_no if batch else "") or ""
+        want_pn = (want_pn or "").strip()
+        if want_pn and (row.purchase_no or "").strip() != want_pn:
+            row.purchase_no = want_pn
             changed = True
-        if row.customer_id != batch.customer_id:
-            row.customer_id = batch.customer_id
-            changed = True
-        if row.laser_batch_id != batch.id:
-            row.laser_batch_id = batch.id
-            changed = True
-        if batch.model_code and row.model_code != batch.model_code:
-            row.model_code = batch.model_code
+        if batch is not None:
+            if row.laser_batch_id != batch.id:
+                row.laser_batch_id = batch.id
+                changed = True
+            if batch.customer_id and row.customer_id != batch.customer_id:
+                row.customer_id = batch.customer_id
+                changed = True
+            if not model:
+                model = (batch.model_code or "").strip()
+        if model and (row.model_code or "").strip() != model:
+            row.model_code = model
             changed = True
         if changed:
             fixed += 1
     if fixed:
         db.flush()
-    return {"scanned": scanned, "fixed": fixed}
+    return {"scanned": scanned, "fixed": fixed, "last_id": last_id}
 
 
 def backfill_process_scan_model_codes(
@@ -1600,36 +2670,164 @@ _SCAN_COUNT_KEYS = (
     STATION_SMT,
     STATION_PLUGIN,
     STATION_PRE_OVEN,
+    STATION_POST_OVEN,
     STATION_POST_SOLDER,
     STATION_ICT,
     STATION_BURN,
     STATION_ATE,
+    "coating_load",
     STATION_COATING,
+    "qa",
+    "packing",
     STATION_ASSY,
     STATION_ASSY_FCT,
+    "assy_aging",
+)
+
+# 不良维修单只并入人工工序列；SMT/炉前/ICT/ATE 已有设备数，且订单 AOI 会再叠 smt，避免把 W07 不良算进 AOI
+_FAIL_COUNT_STATIONS = frozenset(
+    {
+        STATION_PREP,
+        STATION_PLUGIN,
+        STATION_POST_SOLDER,
+        STATION_BURN,
+        "coating_load",
+        STATION_COATING,
+        "qa",
+        "packing",
+        STATION_ASSY,
+        STATION_ASSY_FCT,
+        "assy_aging",
+    }
 )
 
 
 def _count_station_key(station: str) -> str:
-    """计数桶键：W 站映射回旧站码（W10→plugin），订单进度 plugin_qty 等才能对上。"""
-    from mrs_route_exec import canonical_w, legacy_aliases_for_w, normalize_station_code
+    """计数桶键：归一本厂码（W10/plugin→plugin），订单进度 plugin_qty 等才能对上。
 
-    st = normalize_station_code(station)
-    if not st:
+    smt_t / smt_b 保留面别，供 AOI-T / AOI-B 人工补差。
+    """
+    from plant_station import normalize_station_code, to_plant_station
+
+    raw = normalize_station_code(station)
+    if raw in ("smt_t", "smt_b"):
+        return raw
+    plant = to_plant_station(station)
+    if not plant:
         return ""
-    if st in _SCAN_COUNT_KEYS:
-        return st
-    w = canonical_w(st)
-    for leg in legacy_aliases_for_w(w):
-        if leg in _SCAN_COUNT_KEYS:
-            return leg
-    return st
+    # 整机/栈板包装并入 packing 桶 → 订单进度「整机包装」列（包装扫码入箱另计）
+    if plant in ("assy_pack", "assy_pallet", "pallet_pack"):
+        return "packing"
+    if plant in _SCAN_COUNT_KEYS:
+        return plant
+    # 闸门旧键 insert/test/conformal 等已在 to_plant 处理；兜底
+    aliases = {
+        "insert": "plugin",
+        "test": "ict",
+        "conformal": "coating",
+        "pre_oven_aoi": "pre_oven",
+    }
+    return aliases.get(plant, plant)
+
+
+def _add_fail_ticket_counts_by_purchase(
+    db: Session,
+    purchase_nos: list[str],
+    out: dict[str, dict[str, int]],
+) -> None:
+    """把工序判不良（维修单）并入整单计数；同板已有合格过站则不再加，避免修完重过双计。"""
+    from models import BoardRepairTicket
+
+    if not purchase_nos:
+        return
+    passed: set[tuple[str, str, str]] = set()
+    for pn, station, barcode in (
+        db.query(ProcessScanRecord.purchase_no, ProcessScanRecord.station, ProcessScanRecord.barcode)
+        .filter(ProcessScanRecord.purchase_no.in_(purchase_nos))
+        .all()
+    ):
+        pk = (pn or "").strip()
+        code = (barcode or "").strip()
+        sk = _count_station_key(station)
+        if pk and code and sk in _SCAN_COUNT_KEYS:
+            passed.add((pk, sk, code))
+    seen_fail: set[tuple[str, str, str]] = set()
+    for pn, fail_station, barcode in (
+        db.query(BoardRepairTicket.purchase_no, BoardRepairTicket.fail_station, BoardRepairTicket.barcode)
+        .filter(BoardRepairTicket.purchase_no.in_(purchase_nos))
+        .all()
+    ):
+        pk = (pn or "").strip()
+        code = (barcode or "").strip()
+        sk = _count_station_key(fail_station or "")
+        if not pk or not code or sk not in _FAIL_COUNT_STATIONS:
+            continue
+        key = (pk, sk, code)
+        if key in passed or key in seen_fail:
+            continue
+        seen_fail.add(key)
+        bucket = out.setdefault(pk, {k: 0 for k in _SCAN_COUNT_KEYS})
+        bucket[sk] = int(bucket.get(sk, 0) or 0) + 1
+
+
+def _add_fail_ticket_counts_by_purchase_model(
+    db: Session,
+    purchase_nos: list[str],
+    out: dict[tuple[str, str], dict[str, int]],
+) -> None:
+    """把工序判不良并入 (采购单, 机型) 计数；同板已合格过站不加。"""
+    from engineering_service import normalize_code
+    from models import BoardRepairTicket
+
+    if not purchase_nos:
+        return
+    empty = {k: 0 for k in _SCAN_COUNT_KEYS}
+    passed: set[tuple[str, str, str, str]] = set()
+    for pn, model_code, station, barcode in (
+        db.query(
+            ProcessScanRecord.purchase_no,
+            ProcessScanRecord.model_code,
+            ProcessScanRecord.station,
+            ProcessScanRecord.barcode,
+        )
+        .filter(ProcessScanRecord.purchase_no.in_(purchase_nos))
+        .all()
+    ):
+        pk = (pn or "").strip()
+        mk = normalize_code(model_code)
+        code = (barcode or "").strip()
+        sk = _count_station_key(station)
+        if pk and mk and code and sk in _SCAN_COUNT_KEYS:
+            passed.add((pk, mk, sk, code))
+    seen_fail: set[tuple[str, str, str, str]] = set()
+    for pn, model_code, fail_station, barcode in (
+        db.query(
+            BoardRepairTicket.purchase_no,
+            BoardRepairTicket.model_code,
+            BoardRepairTicket.fail_station,
+            BoardRepairTicket.barcode,
+        )
+        .filter(BoardRepairTicket.purchase_no.in_(purchase_nos))
+        .all()
+    ):
+        pk = (pn or "").strip()
+        mk = normalize_code(model_code)
+        code = (barcode or "").strip()
+        sk = _count_station_key(fail_station or "")
+        if not pk or not mk or not code or sk not in _FAIL_COUNT_STATIONS:
+            continue
+        key = (pk, mk, sk, code)
+        if key in passed or key in seen_fail:
+            continue
+        seen_fail.add(key)
+        bucket = out.setdefault((pk, mk), dict(empty))
+        bucket[sk] = int(bucket.get(sk, 0) or 0) + 1
 
 
 def counts_by_purchase(db: Session, purchase_nos: list[str]) -> dict[str, dict[str, int]]:
     """purchase_no -> {plugin, post_solder, coating}（整单合计，勿用于多机型行展示）。
 
-    仅真实扫码条数；不再用交货/收货虚加。W 站与旧站码合并计数。
+    合格过站 + 本站判不良（维修单）；同板不双计。W 站与旧站码合并计数。
     """
     out: dict[str, dict[str, int]] = {}
     if not purchase_nos:
@@ -1648,6 +2846,7 @@ def counts_by_purchase(db: Session, purchase_nos: list[str]) -> dict[str, dict[s
         sk = _count_station_key(station)
         if sk in bucket:
             bucket[sk] = int(bucket.get(sk, 0) or 0) + int(n or 0)
+    _add_fail_ticket_counts_by_purchase(db, purchase_nos, out)
     return out
 
 
@@ -1696,7 +2895,7 @@ def counts_by_purchase_model(
 ) -> dict[tuple[str, str], dict[str, int]]:
     """(purchase_no, model_norm) -> {plugin, post_solder, coating}
 
-    仅真实工序扫码条数；不再用交货/收货虚加。W 站与旧站码合并（W10 计入 plugin）。
+    合格过站 + 本站判不良（维修单）；同板不双计。W 站与旧站码合并（W10 计入 plugin）。
     """
     from engineering_service import normalize_code
 
@@ -1724,6 +2923,39 @@ def counts_by_purchase_model(
         sk = _count_station_key(station)
         if sk in bucket:
             bucket[sk] = int(bucket.get(sk, 0) or 0) + int(n or 0)
+    # 后焊手工数：扣掉历史「机台炉后→后焊」写入，避免与炉后AOI 双计
+    try:
+        from sqlalchemy import or_
+
+        machine_rows = (
+            db.query(
+                ProcessScanRecord.purchase_no,
+                ProcessScanRecord.model_code,
+                func.count(ProcessScanRecord.id),
+            )
+            .filter(
+                ProcessScanRecord.purchase_no.in_(purchase_nos),
+                ProcessScanRecord.station.in_((STATION_POST_SOLDER, "W14", "W44")),
+                or_(
+                    ProcessScanRecord.operator.like("post-oven-aoi:%"),
+                    ProcessScanRecord.operator.like("post-oven:%"),
+                ),
+            )
+            .group_by(ProcessScanRecord.purchase_no, ProcessScanRecord.model_code)
+            .all()
+        )
+        for pn, model_code, n in machine_rows:
+            pk = (pn or "").strip()
+            mk = normalize_code(model_code)
+            if not pk or not mk:
+                continue
+            bucket = out.setdefault((pk, mk), dict(empty))
+            bucket[STATION_POST_SOLDER] = max(
+                0, int(bucket.get(STATION_POST_SOLDER, 0) or 0) - int(n or 0)
+            )
+    except Exception:
+        pass
+    _add_fail_ticket_counts_by_purchase_model(db, purchase_nos, out)
     return out
 
 
@@ -1733,22 +2965,147 @@ def list_scans_for_purchase(
     *,
     station: str = "",
     keyword: str = "",
+    model_code: str = "",
+    line_key: str = "",
+    batch_pur_qty: float | None = None,
     limit: int = 3000,
 ) -> dict[str, Any]:
+    from engineering_service import normalize_code
+    from mrs_route_exec import normalize_station_code, station_scan_aliases
+
+    from sqlalchemy import or_
+
     pn = (purchase_no or "").strip()
-    q = db.query(ProcessScanRecord).filter(ProcessScanRecord.purchase_no == pn)
-    st = (station or "").strip().lower()
-    if st in VALID_STATIONS:
-        q = q.filter(ProcessScanRecord.station == st)
+    q = db.query(ProcessScanRecord)
+    st = normalize_station_code(station)
+    if st:
+        aliases = station_scan_aliases(st)
+        if aliases:
+            q = q.filter(ProcessScanRecord.station.in_(list(aliases)))
+    # 机型过滤（本站已扫按料号计数）；勿把料号塞进 keyword（keyword 仅搜板码）
+    mk = normalize_code(model_code or "")
+    if mk:
+        q = q.filter(
+            or_(
+                ProcessScanRecord.model_code == mk,
+                ProcessScanRecord.model_code == (model_code or "").strip(),
+                ProcessScanRecord.model_code.ilike(mk),
+            )
+        )
+    # 同料多行：按打印区间批次对齐订单进度列，禁止整单合计串行
+    batch_ids = None
+    lk = (line_key or "").strip()
+    if lk or (batch_pur_qty is not None and float(batch_pur_qty) > 1e-9):
+        try:
+            from device_board_archive import resolve_line_laser_batch_ids
+
+            batch_ids = resolve_line_laser_batch_ids(
+                db,
+                purchase_no=pn,
+                model_code=mk or (model_code or ""),
+                line_key=lk,
+                batch_pur_qty=batch_pur_qty,
+            )
+        except Exception:
+            batch_ids = None
+    if batch_ids is not None:
+        if not batch_ids:
+            return {
+                "purchase_no": pn,
+                "station": st,
+                "model_code": mk or (model_code or ""),
+                "line_key": lk,
+                "batch_pur_qty": batch_pur_qty,
+                "total": 0,
+                "total_distinct": 0,
+                "items": [],
+            }
+        # 批次已锁本行；扫码可能挂在母/子单号（PO…-1），不再按精确 purchase_no 过滤
+        q = q.filter(ProcessScanRecord.laser_batch_id.in_(batch_ids))
+    else:
+        # 未拆行：母单与子单互认，避免 PO…-1 扫码被母单列表漏掉
+        try:
+            from device_board_archive import _purchase_family_keys
+
+            fam = list(_purchase_family_keys(pn) or [pn])
+        except Exception:
+            fam = [pn]
+        q = q.filter(
+            or_(
+                ProcessScanRecord.purchase_no.in_(fam),
+                ProcessScanRecord.purchase_no.like(f"{pn}-%"),
+            )
+        )
+        # 同料多行 / 一单多机型却没带行参：禁止整单或整料号合计
+        try:
+            from models import SrmOrder
+
+            po_rows = db.query(SrmOrder).filter(SrmOrder.purchase_no == pn).all()
+            if not mk:
+                model_keys = {
+                    normalize_code(o.product_goods_no or "")
+                    for o in po_rows
+                    if normalize_code(o.product_goods_no or "")
+                }
+                if len(model_keys) > 1:
+                    return {
+                        "purchase_no": pn,
+                        "station": st,
+                        "model_code": "",
+                        "line_key": lk,
+                        "batch_pur_qty": batch_pur_qty,
+                        "total": 0,
+                        "total_distinct": 0,
+                        "items": [],
+                        "need_line": True,
+                        "message": "一单多机型请带 model_code，同料多行再带 line_key 或 batch_pur_qty",
+                    }
+            else:
+                same = [
+                    o
+                    for o in po_rows
+                    if normalize_code(o.product_goods_no or "") == mk
+                ]
+                qty_set = {
+                    int(round(float(o.batch_pur_qty or 0)))
+                    for o in same
+                    if float(o.batch_pur_qty or 0) > 1e-9
+                }
+                if len(same) > 1 or len(qty_set) > 1:
+                    return {
+                        "purchase_no": pn,
+                        "station": st,
+                        "model_code": mk,
+                        "line_key": lk,
+                        "batch_pur_qty": batch_pur_qty,
+                        "total": 0,
+                        "total_distinct": 0,
+                        "items": [],
+                        "need_line": True,
+                        "message": "同料多行请带 line_key 或 batch_pur_qty",
+                    }
+        except Exception:
+            pass
     kw = (keyword or "").strip().upper()
     if kw:
         q = q.filter(ProcessScanRecord.barcode.like(f"%{kw}%"))
     total = q.count()
+    # 右上角「本站已扫」按板码去重，避免同板重复记录把套数撑爆
+    total_distinct = (
+        q.with_entities(ProcessScanRecord.barcode).distinct().count()
+        if total
+        else 0
+    )
     rows = q.order_by(ProcessScanRecord.scanned_at.desc(), ProcessScanRecord.id.desc()).limit(limit).all()
+    op_map = _operator_label_map(db, [r.operator or "" for r in rows])
     return {
         "purchase_no": pn,
         "station": st,
+        "model_code": mk or (model_code or ""),
+        "line_key": lk,
+        "batch_pur_qty": batch_pur_qty,
         "total": total,
+        "total_distinct": total_distinct,
         "items": [
             {
                 "id": r.id,
@@ -1756,8 +3113,11 @@ def list_scans_for_purchase(
                 "station": r.station,
                 "station_label": _station_label(r.station),
                 "model_code": r.model_code,
-                "operator": r.operator,
+                "operator": op_map.get((r.operator or "").strip(), r.operator or ""),
                 "scanned_at": r.scanned_at.isoformat(sep=" ", timespec="seconds") if r.scanned_at else None,
+                "ori_result": (getattr(r, "ori_result", None) or None),
+                "manual_result": (getattr(r, "manual_result", None) or None),
+                "final_result": (getattr(r, "final_result", None) or None),
             }
             for r in rows
         ],
@@ -1766,18 +3126,16 @@ def list_scans_for_purchase(
 
 def list_recent_scans(db: Session, station: str, limit: int = 200) -> list[dict]:
     """本站最近记录：合格过站 + 本站判不良送修（维修单）。"""
-    from mrs_route_exec import canonical_w, is_mrs_route_station, legacy_aliases_for_w, normalize_station_code
+    from mrs_route_exec import is_mrs_route_station, normalize_station_code, station_scan_aliases
     from models import BoardRepairTicket
+    from plant_station import is_process_scan_station
 
     st = normalize_station_code(station)
-    if st not in VALID_STATIONS and not is_mrs_route_station(st):
+    if not is_process_scan_station(st) and not is_mrs_route_station(st):
         return []
-    w = canonical_w(st)
-    aliases = {st, st.lower(), st.upper()}
-    if str(w).upper().startswith("W"):
-        aliases.add(w)
-        aliases.add(w.lower())
-        aliases.update(legacy_aliases_for_w(w))
+    aliases = station_scan_aliases(st)
+    if not aliases:
+        return []
     rows = (
         db.query(ProcessScanRecord)
         .filter(ProcessScanRecord.station.in_(list(aliases)))
@@ -1785,12 +3143,13 @@ def list_recent_scans(db: Session, station: str, limit: int = 200) -> list[dict]
         .limit(limit)
         .all()
     )
+    op_map = _operator_label_map(db, [r.operator or "" for r in rows])
     items: list[dict] = [
         {
             "barcode": r.barcode,
             "purchase_no": r.purchase_no or "",
             "model_code": r.model_code or "",
-            "operator": r.operator or "",
+            "operator": op_map.get((r.operator or "").strip(), r.operator or ""),
             "scanned_at": r.scanned_at.isoformat(sep=" ", timespec="seconds") if r.scanned_at else "",
             "result": "pass",
             "result_label": "合格",
@@ -1808,6 +3167,7 @@ def list_recent_scans(db: Session, station: str, limit: int = 200) -> list[dict]
         .limit(limit)
         .all()
     )
+    ticket_ops = _operator_label_map(db, [t.opened_by or "" for t in tickets])
     for t in tickets:
         st_status = (t.status or "").strip()
         if st_status == "closed":
@@ -1816,12 +3176,13 @@ def list_recent_scans(db: Session, station: str, limit: int = 200) -> list[dict]
             label = "不良(维修中)"
         else:
             label = "不良→维修"
+        opened = (t.opened_by or "").strip()
         items.append(
             {
                 "barcode": t.barcode or "",
                 "purchase_no": t.purchase_no or "",
                 "model_code": t.model_code or "",
-                "operator": t.opened_by or "",
+                "operator": ticket_ops.get(opened, opened),
                 "scanned_at": t.opened_at.isoformat(sep=" ", timespec="seconds") if t.opened_at else "",
                 "result": "fail",
                 "result_label": label,
@@ -1897,6 +3258,7 @@ def list_waiting_boards(db: Session, station: str, limit: int = 200) -> list[dic
         "smt": "smt",
         "plugin": "insert",
         "pre_oven": "pre_oven_aoi",
+        "post_oven": "post_oven",
         "post_solder": "post_solder",
         "ict": "test",
         "burn": "burn",
@@ -1910,6 +3272,7 @@ def list_waiting_boards(db: Session, station: str, limit: int = 200) -> list[dic
         "smt",
         "insert",
         "pre_oven_aoi",
+        "post_oven",
         "post_solder",
         "test",
         "burn",
@@ -1946,22 +3309,75 @@ def list_waiting_boards(db: Session, station: str, limit: int = 200) -> list[dic
             seen.add(code)
             out.append(item)
     _append_issued_first(db, menu_key, chain, out, limit)
+    _enrich_waiting_with_mo(db, out)
     return out
 
 
-def _append_issued_first(db: Session, menu_key: str, chain: tuple, out: list[dict], limit: int) -> None:
-    """已领料的加工单：上一道合格数还没在这一道做完的，列在待做。第一道以上一环节的已领套数为准。"""
+def _enrich_waiting_with_mo(db: Session, items: list[dict]) -> None:
+    """待做板码行补加工单号：按订单(+料号)批量反查在制加工单，不改扫码路径。"""
     from engineering_service import normalize_code
     from models import ProductionOrder
 
-    from board_progress import _counts, _order_context
+    need = [
+        it
+        for it in items
+        if isinstance(it, dict)
+        and not (it.get("mo_no") or "").strip()
+        and (it.get("purchase_no") or "").strip()
+    ]
+    if not need:
+        return
+    pns = sorted({(it.get("purchase_no") or "").strip() for it in need})
+    mos = (
+        db.query(ProductionOrder)
+        .filter(ProductionOrder.source_so_no.in_(pns))
+        .filter(~ProductionOrder.status.in_(["void", "draft", "closed", "fg_done"]))
+        .order_by(ProductionOrder.id.desc())
+        .all()
+    )
+    by_pn: dict[str, list] = {}
+    for mo in mos:
+        pn = (mo.source_so_no or "").strip()
+        if pn:
+            by_pn.setdefault(pn, []).append(mo)
+    for it in need:
+        pn = (it.get("purchase_no") or "").strip()
+        cands = by_pn.get(pn) or []
+        if not cands:
+            continue
+        mk = normalize_code(it.get("model_code") or "")
+        hit = None
+        if mk:
+            for mo in cands:
+                if normalize_code(mo.material_code or "") == mk:
+                    hit = mo
+                    break
+        hit = hit or cands[0]
+        it["mo_no"] = (hit.mo_no or "").strip()
+        if getattr(hit, "source_so_id", None) and not it.get("so_id"):
+            try:
+                it["so_id"] = int(hit.source_so_id)
+            except (TypeError, ValueError):
+                pass
 
+
+def _append_issued_first(db: Session, menu_key: str, chain: tuple, out: list[dict], limit: int) -> None:
+    """已领料的加工单：上一道合格数还没在这一道做完的，列在待做。第一道以上一环节的已领套数为准。
+
+    计数必须批量 load_device_count_maps：逐单 _counts 会把后焊待做拖到数秒，卡住产线连扫。
+    """
+    from engineering_service import normalize_code
+    from models import ProductionOrder
+
+    from board_progress import _order_context, counts_for_line, load_device_count_maps
+
+    # 面板只需几十行；扫太多加工单只会拖慢 /waiting（批量计数后冷启动约亚秒～2s）
     mos = (
         db.query(ProductionOrder)
         .filter(~ProductionOrder.status.in_(["void", "draft", "closed", "fg_done"]))
         .filter(ProductionOrder.issued_sets > 0)
         .order_by(ProductionOrder.id.desc())
-        .limit(200)
+        .limit(48)
         .all()
     )
     count_of = {
@@ -1969,6 +3385,7 @@ def _append_issued_first(db: Session, menu_key: str, chain: tuple, out: list[dic
         "smt": "aoi",
         "insert": "plugin",
         "pre_oven_aoi": "pre_oven",
+        "post_oven": "post_oven",
         "post_solder": "post_solder",
         "test": "ict",
         "burn": "burn",
@@ -1977,17 +3394,29 @@ def _append_issued_first(db: Session, menu_key: str, chain: tuple, out: list[dic
         "assy": "assy",
         "assy_fct": "assy_fct",
     }
+    contexts: list[tuple[Any, str, str, str, str]] = []
     for mo in mos:
+        purchase_no, model, category, customer_id = _order_context(db, mo)
+        contexts.append((mo, purchase_no, model, category, customer_id))
+    maps = load_device_count_maps(db, [pn for _, pn, *_ in contexts if (pn or "").strip()])
+    gate_cache: dict[tuple[str, str, str], dict] = {}
+    for mo, purchase_no, model, category, customer_id in contexts:
         if len(out) >= limit:
             return
-        purchase_no, model, category, customer_id = _order_context(db, mo)
-        gate = resolve_scan_gate_steps(
-            db,
-            model_code=model,
-            customer_id=customer_id,
-            so_id=getattr(mo, "source_so_id", None),
-            so_no=purchase_no or getattr(mo, "source_so_no", "") or "",
+        gate_key = (
+            (model or "").strip(),
+            (customer_id or "").strip(),
+            (purchase_no or getattr(mo, "source_so_no", "") or "").strip(),
         )
+        if gate_key not in gate_cache:
+            gate_cache[gate_key] = resolve_scan_gate_steps(
+                db,
+                model_code=model,
+                customer_id=customer_id,
+                so_id=getattr(mo, "source_so_id", None),
+                so_no=purchase_no or getattr(mo, "source_so_no", "") or "",
+            )
+        gate = gate_cache[gate_key]
         steps = dict(gate.get("steps") or {})
         if category == "finished":
             steps["assy"] = True
@@ -1997,7 +3426,7 @@ def _append_issued_first(db: Session, menu_key: str, chain: tuple, out: list[dic
             continue
         pn = (purchase_no or "").strip()
         mk = normalize_code(model)
-        counts = _counts(db, pn, model)
+        counts = counts_for_line(pn, model, maps)
         upstream = min(float(mo.issued_sets or 0), float(mo.qty or 0))
         for key in enabled:
             done = int(counts.get(count_of.get(key, key), 0) or 0)
@@ -2035,9 +3464,14 @@ def _append_issued_first(db: Session, menu_key: str, chain: tuple, out: list[dic
 
 def _route_on(steps: dict, key: str) -> bool:
     if key == "ate":
-        return bool(steps.get("test"))
+        # ATE 与 ICT(test) 分离；烧录常与 ATE 同段，有其一即算本环开启
+        return bool(steps.get("ate") or steps.get("burn"))
     if key == "conformal":
         return bool((steps.get("conformal") or {}).get("enabled"))
+    if key == "pre_oven_aoi":
+        return bool(steps.get("pre_oven_aoi") or steps.get("pre_oven"))
+    if key == "post_oven":
+        return bool(steps.get("post_oven") or steps.get("post_oven_aoi"))
     if key == "post_solder":
         return bool(steps.get("post_solder") or steps.get("post_oven_label"))
     return bool(steps.get(key))
@@ -2049,6 +3483,7 @@ def _passed_boards(db: Session, key: str, limit: int = 800) -> list[dict]:
         "smt": STATION_SMT,
         "insert": STATION_PLUGIN,
         "pre_oven_aoi": STATION_PRE_OVEN,
+        "post_oven": STATION_POST_OVEN,
         "post_solder": STATION_POST_SOLDER,
         "test": STATION_ICT,
         "burn": STATION_BURN,
@@ -2103,3 +3538,219 @@ def _passed_boards(db: Session, key: str, limit: int = 800) -> list[dict]:
                 "model_code": getattr(row, "model_code", "") or getattr(row, "part_no", "") or "",
             }
     return list(found.values())
+
+
+def list_pending_station_barcodes(
+    db: Session,
+    station: str,
+    *,
+    purchase_no: str = "",
+    model_code: str = "",
+    line_key: str = "",
+    batch_pur_qty: float | None = None,
+    limit: int = 5000,
+) -> dict[str, Any]:
+    """本站尚未过站的板码（按订单展开，供过站页展示/导出）。
+
+    不进连扫热路径：仅在选单/导出时调用。
+    候选来源：贴码打印区间；若无区间则用本单任意工序已出现过的板码。
+    同料多行：line_key / batch_pur_qty 锁本行打印段，禁止 234/729 混列。
+    """
+    from engineering_service import normalize_code
+    from mrs_route_exec import normalize_station_code, station_scan_aliases
+
+    st = normalize_station_code(station)
+    pn = (purchase_no or "").strip()
+    mk = normalize_code(model_code or "")
+    lk = (line_key or "").strip()
+    lim = max(1, min(int(limit or 5000), 20000))
+    if not pn:
+        # 无订单：退回待做里已有板码的行（轻量）
+        rows = [it for it in list_waiting_boards(db, st, limit=min(lim, 500)) if (it.get("barcode") or "").strip()]
+        return {
+            "purchase_no": "",
+            "station": st,
+            "model_code": mk,
+            "total": len(rows),
+            "done_count": 0,
+            "items": rows[:lim],
+        }
+
+    line_batch_ids: list[int] | None = None
+    if lk or (batch_pur_qty is not None and float(batch_pur_qty) > 1e-9):
+        try:
+            from device_board_archive import resolve_line_laser_batch_ids
+
+            line_batch_ids = resolve_line_laser_batch_ids(
+                db,
+                purchase_no=pn,
+                model_code=mk or (model_code or ""),
+                line_key=lk,
+                batch_pur_qty=batch_pur_qty,
+            )
+        except Exception:
+            line_batch_ids = None
+
+    aliases = station_scan_aliases(st) or [st]
+    done_q = db.query(
+        ProcessScanRecord.barcode,
+        ProcessScanRecord.model_code,
+        ProcessScanRecord.laser_batch_id,
+    ).filter(
+        ProcessScanRecord.station.in_(list(aliases)),
+    )
+    if line_batch_ids is not None:
+        if not line_batch_ids:
+            return {
+                "purchase_no": pn,
+                "station": st,
+                "model_code": mk,
+                "line_key": lk,
+                "batch_pur_qty": batch_pur_qty,
+                "total": 0,
+                "done_count": 0,
+                "items": [],
+            }
+        done_q = done_q.filter(ProcessScanRecord.laser_batch_id.in_(line_batch_ids))
+    else:
+        done_q = done_q.filter(ProcessScanRecord.purchase_no == pn)
+    done: set[str] = set()
+    for bc, mc, _bid in done_q.all():
+        code = (bc or "").strip()
+        if not code:
+            continue
+        if mk and normalize_code(mc or "") and normalize_code(mc or "") != mk:
+            continue
+        done.add(code)
+    done_count = len(done)
+
+    candidates: list[str] = []
+    try:
+        from barcode_print_service import expand_bind_range_codes, load_bind_ranges_by_purchase
+
+        ranges = load_bind_ranges_by_purchase(db, [pn]).get(pn) or []
+        if line_batch_ids is not None and ranges:
+            id_set = {int(x) for x in line_batch_ids}
+            ranges = [
+                r
+                for r in ranges
+                if int(getattr(r, "laser_batch_id", 0) or 0) in id_set
+            ]
+        if ranges:
+            candidates = expand_bind_range_codes(
+                ranges, model_code=mk or model_code or "", limit=20000
+            )
+    except Exception:
+        candidates = []
+
+    if not candidates:
+        # 无打印区间：用本单其它工序已扫板码作候选（上站过了本站没过的）
+        other = (
+            db.query(ProcessScanRecord.barcode, ProcessScanRecord.model_code)
+            .filter(ProcessScanRecord.purchase_no == pn)
+            .order_by(ProcessScanRecord.id.desc())
+            .limit(20000)
+            .all()
+        )
+        seen: set[str] = set()
+        for bc, mc in other:
+            code = (bc or "").strip()
+            if not code or code in seen:
+                continue
+            if mk and normalize_code(mc or "") and normalize_code(mc or "") != mk:
+                continue
+            seen.add(code)
+            candidates.append(code)
+
+    # 加工单号：按订单(+料号)反查
+    mo_no = ""
+    so_id = None
+    model_out = (model_code or "").strip()
+    try:
+        from models import ProductionOrder
+
+        mos = (
+            db.query(ProductionOrder)
+            .filter(ProductionOrder.source_so_no == pn)
+            .filter(~ProductionOrder.status.in_(["void", "draft"]))
+            .order_by(ProductionOrder.id.desc())
+            .all()
+        )
+        hit = None
+        want_qty = (
+            float(batch_pur_qty)
+            if batch_pur_qty is not None and float(batch_pur_qty) > 1e-9
+            else None
+        )
+        if want_qty is not None:
+            for mo in mos:
+                if mk and normalize_code(mo.material_code or "") != mk:
+                    continue
+                if abs(float(mo.qty or 0) - want_qty) < 0.51:
+                    hit = mo
+                    break
+        if hit is None and mk:
+            for mo in mos:
+                if normalize_code(mo.material_code or "") == mk:
+                    hit = mo
+                    break
+        hit = hit or (mos[0] if mos else None)
+        if hit:
+            mo_no = (hit.mo_no or "").strip()
+            so_id = int(hit.source_so_id) if getattr(hit, "source_so_id", None) else None
+            if not model_out:
+                model_out = (hit.material_code or "").strip()
+    except Exception:
+        pass
+
+    # 本料号工艺不含本站时不展示待过，避免涂覆/后焊页列出无法过站的板码
+    route_ok = True
+    try:
+        from mrs_route_exec import enabled_steps, ensure_mo_route_steps
+        from plant_station import to_plant_station
+
+        if mo_no:
+            from models import ProductionOrder as _PO
+
+            mo_row = db.query(_PO).filter(_PO.mo_no == mo_no).first()
+            if mo_row is not None:
+                route = ensure_mo_route_steps(mo_row, db)
+                ens = {
+                    to_plant_station(str(s.get("route_no") or ""))
+                    or str(s.get("route_no") or "").strip().lower()
+                    for s in enabled_steps(route)
+                }
+                cur = to_plant_station(st) or st
+                route_ok = bool(cur and cur in ens)
+    except Exception:
+        route_ok = True
+
+    items: list[dict] = []
+    if route_ok:
+        for code in candidates:
+            if code in done:
+                continue
+            items.append(
+                {
+                    "barcode": code,
+                    "purchase_no": pn,
+                    "model_code": model_out,
+                    "mo_no": mo_no,
+                    "so_id": so_id,
+                    "wait_qty": 1,
+                }
+            )
+            if len(items) >= lim:
+                break
+
+    return {
+        "purchase_no": pn,
+        "station": st,
+        "model_code": model_out,
+        "mo_no": mo_no,
+        "total": len(items),
+        "done_count": done_count,
+        "candidate_count": len(candidates),
+        "route_has_station": route_ok,
+        "items": items,
+    }

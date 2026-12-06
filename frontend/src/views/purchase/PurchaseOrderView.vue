@@ -1,63 +1,79 @@
 <template>
-  <div class="erp-content">
-    <div class="erp-page-card">
-      <div class="erp-page-toolbar">
-        <div>
-          <h2 style="margin: 0; font-size: 18px">采购单</h2>
-          <p style="margin: 4px 0 0; color: var(--erp-text-muted); font-size: 13px">
-            手工建单或从采购计划下推 → 确认 → 登记到货条码 → 送检
-          </p>
-        </div>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap">
-          <el-input v-model="q" clearable placeholder="单号/供应商" style="width: 160px" @keyup.enter="load" />
-          <el-button @click="load">查询</el-button>
-          <el-button type="primary" @click="openEdit()">新建</el-button>
-          <el-button @click="openFromPlan">从计划下推</el-button>
-        </div>
-      </div>
-      <div class="erp-page-body">
+  <div class="erp-content erp-content--flush">
+    <KgwListPage :loading="loading" :total="displayRows.length" :show-search="false" @refresh="load">
+      <template #actions>
+        <span class="po-title">采购单</span>
+        <el-button v-if="canAdd" size="small" type="primary" @click="openEdit()">新建</el-button>
+        <el-button size="small" @click="openFromPlan">从计划下推</el-button>
+        <el-button size="small" type="primary" plain @click="layoutDialogOpen = true">列设置</el-button>
+      </template>
+      <template #filters>
+        <el-input
+          v-model="q"
+          clearable
+          size="small"
+          placeholder="单号/供应商"
+          style="width: 180px"
+          @keyup.enter="onSearch"
+          @clear="onClearSearch"
+        />
+        <el-button size="small" type="primary" plain @click="onSearch">查询</el-button>
         <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
-        <el-table v-loading="loading" :data="displayRows" border stripe size="small" max-height="calc(100vh - 260px)">
-          <el-table-column prop="po_no" label="采购单号" width="150" />
-          <el-table-column prop="supplier_name" label="供应商" width="140" />
-          <el-table-column prop="source_plan_no" label="来源计划" width="140" />
-          <el-table-column prop="status" label="状态" width="90">
-            <template #default="{ row }">
-              <el-tag :type="docAuditTagType(row.status)" size="small" effect="plain">{{ docAuditLabel(row.status) }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="行摘要" min-width="180">
-            <template #default="{ row }">
-              {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') || '—' }}
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="380" fixed="right">
-            <template #default="{ row }">
-              <el-button link type="primary" @click="openDoc(row)">打开</el-button>
-              <el-button v-if="row.status === 'draft'" link type="success" @click="onApprove(row)">审核</el-button>
-              <el-button v-if="row.status === 'confirmed'" link type="warning" @click="onReverse(row)">反审</el-button>
-              <el-button
-                v-if="row.status === 'confirmed' || row.status === 'partial'"
-                link
-                type="primary"
-                @click="openArrival(row)"
-              >
-                到货条码
-              </el-button>
-              <el-button
-                v-if="row.status === 'confirmed' || row.status === 'partial'"
-                link
-                type="warning"
-                :loading="acting === `insp-${row.id}`"
-                @click="onInspect(row)"
-              >
-                送检
-              </el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-      </div>
-    </div>
+      </template>
+      <el-table v-loading="loading" :data="displayRows" border stripe size="small" height="100%">
+        <el-table-column
+          v-for="col in visibleCols"
+          :key="col.key"
+          :prop="col.prop"
+          :label="col.label"
+          v-bind="colSizeProps(col.key, col.width)"
+          :fixed="colFixed(col.key)"
+          :align="col.align || 'left'"
+          :show-overflow-tooltip="col.tooltip"
+        >
+          <template #default="{ row }">
+            <el-tag v-if="col.key === 'status'" :type="docAuditTagType(row.status)" size="small" effect="plain">{{ docAuditLabel(row.status) }}</el-tag>
+            <span v-else-if="col.key === 'lines'">{{ (row.lines || []).map((l: PoLine) => `${l.material_code}×${l.qty}`).join('；') || '—' }}</span>
+            <span v-else>{{ col.prop ? row[col.prop as keyof PurchaseOrder] : '' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="canOps" label="操作" width="380" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="openDoc(row)">打开</el-button>
+            <el-button v-if="(row.status === 'draft') && canAudit" link type="success" @click="onApprove(row)">审核</el-button>
+            <el-button v-if="(row.status === 'confirmed') && canUnaudit" link type="warning" @click="onReverse(row)">反审</el-button>
+            <el-button
+              v-if="row.status === 'confirmed' || row.status === 'partial'"
+              link
+              type="primary"
+              @click="openArrival(row)"
+            >
+              到货条码
+            </el-button>
+            <el-button
+              v-if="row.status === 'confirmed' || row.status === 'partial'"
+              link
+              type="warning"
+              :loading="acting === `insp-${row.id}`"
+              @click="onInspect(row)"
+            >
+              送检
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <TableLayoutDialog
+        v-model="layoutDialogOpen"
+        :order="layoutOrder"
+        :widths="layoutWidths"
+        :visible="layoutVisible"
+        :frozen="layoutFrozen"
+        :order-labels="ORDER_LABELS"
+        :default-order="DEFAULT_ORDER"
+        :default-widths="DEFAULT_WIDTHS"
+        @apply="applyLayout"
+      />
+    </KgwListPage>
 
     <el-dialog v-model="open" title="新建采购单" width="720px" destroy-on-close>
       <el-form label-width="88px">
@@ -81,7 +97,7 @@
       </el-form>
       <template #footer>
         <el-button @click="open = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onSave">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onSave">保存</el-button>
       </template>
     </el-dialog>
 
@@ -103,7 +119,7 @@
       </el-form>
       <template #footer>
         <el-button @click="arrivalOpen = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onArrival">登记</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onArrival">登记</el-button>
       </template>
     </el-dialog>
 
@@ -125,9 +141,9 @@
           <el-table-column prop="unit_price" label="单价" width="90" />
         </el-table>
         <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap">
-          <el-button @click="exportDoc">导出</el-button>
-          <el-button v-if="current.status === 'draft'" type="success" @click="onApprove(current)">审核</el-button>
-          <el-button v-if="current.status === 'confirmed'" type="warning" @click="onReverse(current)">反审</el-button>
+          <el-button v-if="canExport" @click="exportDoc">导出</el-button>
+          <el-button v-if="(current.status === 'draft') && canAudit" type="success" @click="onApprove(current)">审核</el-button>
+          <el-button v-if="(current.status === 'confirmed') && canUnaudit" type="warning" @click="onReverse(current)">反审</el-button>
         </div>
       </template>
     </el-drawer>
@@ -146,22 +162,73 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, reactive, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { docAuditLabel, docAuditTagType } from '@/utils/docAudit'
 import { downloadExcel } from '@/utils/exportExcel'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
 import {
-  approvePurchaseOrder,
+    approvePurchaseOrder,
   createInspectFromPo,
   createPoFromPlan,
   createPurchaseOrder,
   fetchPurchaseOrders,
   registerArrival,
   reversePurchaseOrder,
-  type PurchaseOrder } from '@/api/purchase'
+  type PoLine,
+  type PurchaseOrder 
+} from '@/api/purchase'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('prd-purchase-order')
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'po_no', label: '采购单号', prop: 'po_no', width: 150 },
+  { key: 'supplier_name', label: '供应商', prop: 'supplier_name', width: 140 },
+  { key: 'source_plan_no', label: '来源计划', prop: 'source_plan_no', width: 140 },
+  { key: 'status', label: '状态', prop: 'status', width: 90 },
+  { key: 'lines', label: '行摘要', width: 180 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'purchase.order',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const router = useRouter()
 const route = useRoute()
@@ -172,7 +239,11 @@ const routeSoId = computed(() => {
 const loading = ref(false)
 const saving = ref(false)
 const acting = ref('')
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id', 'id'],
+    seedFromSoId: true,
+  })
 const rows = ref<PurchaseOrder[]>([])
 const open = ref(false)
 const arrivalOpen = ref(false)
@@ -197,7 +268,19 @@ const form = reactive({
   remark: '',
   lines: [{ material_code: '', material_name: '', qty: 1, unit_price: 0 }] })
 
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
 async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
   const quiet = !!opts?.quiet && rows.value.length > 0
   if (!quiet) loading.value = true
   try {
@@ -272,8 +355,9 @@ function openDoc(row: PurchaseOrder) {
 
 watch(
   () => [route.query.so_id, route.query.q, route.query.id, route.query.create, route.query.plan_id],
-  () => {
-    if (route.query.q != null) q.value = String(route.query.q || '')
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
     const pid = Number(route.query.plan_id || 0)
     if (pid > 0) planId.value = pid
     if (String(route.query.create || '') === '1') autoFromPlan.value = false
@@ -301,17 +385,13 @@ async function onApprove(row: PurchaseOrder) {
     ElMessage.success('已审核')
     if (current.value?.id === row.id) current.value = doc
     await load()
-    try {
-      await ElMessageBox.confirm('采购单已审核。下一步：到货后建送检。', '下一步', {
-        type: 'success',
-        confirmButtonText: '去送检',
-        cancelButtonText: '登记到货',
-        distinguishCancelAndClose: true,
-      })
-      await onInspect(doc)
-    } catch (e) {
-      if (e === 'cancel') openArrival(doc)
-    }
+    await offerNextStep(
+      router,
+      {
+        ...NextStepPresets.afterPurchaseOrderApproved({ q: doc.po_no, id: doc.id }),
+        primary: { label: '去登记到货', run: () => openArrival(doc) },
+      },
+    )
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '审核失败')
   }
@@ -354,16 +434,14 @@ async function onArrival() {
     arrivalOpen.value = false
     await load()
     if (arrivalPo.value) {
-      try {
-        await ElMessageBox.confirm('到货已登记。下一步：建送检判定。', '下一步', {
-          type: 'success',
-          confirmButtonText: '去送检',
-          cancelButtonText: '稍后',
-        })
-        await onInspect(arrivalPo.value)
-      } catch {
-        /* 稍后 */
-      }
+      const po = arrivalPo.value
+      await offerNextStep(
+        router,
+        {
+          ...NextStepPresets.afterPurchaseArrival({ q: po.po_no }),
+          primary: { label: '去采购送检', run: () => onInspect(po) },
+        },
+      )
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '登记失败')
@@ -402,16 +480,11 @@ async function onFromPlan() {
     ElMessage.success(`已下推 ${po.po_no}`)
     planOpen.value = false
     await load()
-    try {
-      await ElMessageBox.confirm('采购单已下推。下一步：审核后跟到货送检。', '下一步', {
-        type: 'success',
-        confirmButtonText: '去审核',
-        cancelButtonText: '稍后',
-      })
-      await onApprove(po)
-    } catch {
-      /* 稍后 */
-    }
+    await offerNextStep(router, {
+      message: '采购单已下推。下一步：审核后跟到货送检。',
+      primary: { label: '去审核', run: () => onApprove(po) },
+      type: 'success',
+    })
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '下推失败')
   } finally {
@@ -421,3 +494,21 @@ async function onFromPlan() {
 
 usePageReload(load)
 </script>
+
+<style scoped>
+.po-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: 8px;
+  white-space: nowrap;
+}
+</style>
+
+<style scoped>
+.po-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: 8px;
+  white-space: nowrap;
+}
+</style>

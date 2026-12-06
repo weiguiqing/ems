@@ -4,11 +4,16 @@
     :loading="loading"
     :total="rows.length"
     search-placeholder="编码/名称"
-    show-add
+    :show-add="canAdd"
     @add="openEdit()"
     @refresh="load"
     @search="load"
   >
+    <template #extra-actions>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
+    </template>
         <el-table
           v-loading="loading"
           :data="rows"
@@ -20,27 +25,48 @@
           @row-dblclick="(row) => openDetail(row)"
         >
           <el-table-column type="index" label="#" width="48" />
-          <el-table-column prop="code" label="编码" width="120" />
-          <el-table-column prop="name" label="名称" min-width="140" show-overflow-tooltip />
-          <el-table-column prop="short_name" label="简称" width="100" />
-          <el-table-column prop="contact" label="联系人" width="100" />
-          <el-table-column prop="phone" label="电话" width="120" />
-          <el-table-column prop="address" label="地址" min-width="160" show-overflow-tooltip />
-          <el-table-column label="状态" width="70" align="center">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <el-tag :type="row.is_active ? 'success' : 'info'" size="small" effect="plain">
+              <el-tag
+                v-if="col.key === 'is_active'"
+                :type="row.is_active ? 'success' : 'info'"
+                size="small"
+                effect="plain"
+              >
                 {{ row.is_active ? '启用' : '停用' }}
               </el-tag>
+              <span v-else>{{ col.prop ? row[col.prop as keyof Partner] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="180" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="180" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" size="small" @click="openDetail(row)">详情</el-button>
-              <el-button link type="primary" size="small" @click="openEdit(row)">修改</el-button>
-              <el-button link type="danger" size="small" @click="onRemove(row)">删除</el-button>
+              <el-button v-if="canEdit" link type="primary" size="small" @click="openEdit(row)">修改</el-button>
+              <el-button v-if="canDelete" link type="danger" size="small" @click="onRemove(row)">删除</el-button>
             </template>
           </el-table-column>
         </el-table>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
 
     <el-drawer v-model="detailOpen" :title="kind === 'supplier' ? '供应商详情' : '客户详情'" size="520px" destroy-on-close>
       <template v-if="detail">
@@ -60,8 +86,8 @@
           </el-descriptions-item>
         </el-descriptions>
         <div style="margin-top: 20px; display: flex; gap: 8px">
-          <el-button type="primary" @click="openEdit(detail); detailOpen = false">编辑</el-button>
-          <el-button type="danger" plain @click="onRemove(detail)">删除</el-button>
+          <el-button v-if="canEdit" type="primary" @click="openEdit(detail); detailOpen = false">编辑</el-button>
+          <el-button v-if="canDelete" type="danger" plain @click="onRemove(detail)">删除</el-button>
         </div>
       </template>
     </el-drawer>
@@ -98,7 +124,7 @@
       </el-form>
       <template #footer>
         <el-button @click="open = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onSave">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onSave">保存</el-button>
       </template>
     </el-dialog>
   </KgwListPage>
@@ -107,9 +133,12 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useTableLayout } from '@/composables/useTableLayout'
+import { usePagePerms } from '@/composables/usePagePerms'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import {
   deleteCustomer,
   deleteSupplier,
@@ -121,6 +150,8 @@ import {
   saveSupplier,
   type Partner } from '@/api/master'
 
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('info-customer')
+
 const route = useRoute()
 const kind = computed(() => (route.meta.partnerKind === 'supplier' ? 'supplier' : 'customer'))
 const pageTitle = computed(() => (kind.value === 'supplier' ? '供应商' : '客户资料'))
@@ -128,6 +159,49 @@ const pageHint = computed(() =>
   kind.value === 'supplier'
     ? '维护供应商基础信息（编码、联系人、税号等）'
     : 'ERP 主数据 · 无预置外部客户，请自行维护',
+)
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'code', label: '编码', prop: 'code', width: 120 },
+  { key: 'name', label: '名称', prop: 'name', width: 140, tooltip: true },
+  { key: 'short_name', label: '简称', prop: 'short_name', width: 100 },
+  { key: 'contact', label: '联系人', prop: 'contact', width: 100 },
+  { key: 'phone', label: '电话', prop: 'phone', width: 120 },
+  { key: 'address', label: '地址', prop: 'address', width: 160, tooltip: true },
+  { key: 'is_active', label: '状态', width: 70, align: 'center' },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'master.partners',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
 )
 
 const loading = ref(false)
@@ -149,8 +223,9 @@ const form = reactive({
   remark: '',
   is_active: true })
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const res =
       kind.value === 'supplier'
@@ -160,7 +235,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 

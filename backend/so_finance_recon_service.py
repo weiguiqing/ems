@@ -89,7 +89,10 @@ def get_so_recon(db: Session, *, so_no: str = "", so_id: Optional[int] = None) -
     if delivery_nos:
         ar_rows = (
             db.query(ArReceivableStub)
-            .filter(ArReceivableStub.source_no.in_(delivery_nos))
+            .filter(
+                ArReceivableStub.source_no.in_(delivery_nos),
+                ArReceivableStub.status != "void",
+            )
             .order_by(ArReceivableStub.id.desc())
             .all()
         )

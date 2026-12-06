@@ -14,6 +14,9 @@
         </div>
         <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
           <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
           <el-button @click="load">刷新</el-button>
         </div>
       </div>
@@ -25,22 +28,44 @@
           border
           stripe
           size="small"
+          height="100%"
           highlight-current-row
           :row-class-name="rowClassName"
         >
-          <el-table-column prop="receipt_no" label="入库单号" width="150" />
-          <el-table-column prop="po_no" label="采购单" width="140" />
-          <el-table-column prop="warehouse_code" label="仓库" width="90" />
-          <el-table-column prop="status" label="状态" width="90" />
-          <el-table-column label="行摘要" min-width="180">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') }}
+              <span v-if="col.key === 'lines'">{{ (row.lines || []).map((l: SummaryLine) => `${l.material_code}×${l.qty}`).join('；') }}</span>
+              <span v-else>{{ col.prop ? row[col.prop as keyof ReceiptDoc] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="120" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="160" fixed="right">
             <template #default="{ row }">
-              <el-button v-if="row.status === 'draft'" link type="success" :loading="acting === row.id" @click="onPost(row)">
+              <el-button
+                v-if="canAudit && row.status === 'draft'"
+                link
+                type="success"
+                :loading="acting === row.id"
+                @click="onPost(row)"
+              >
                 过账入库
+              </el-button>
+              <el-button
+                v-else-if="canUnaudit && row.status === 'posted'"
+                link
+                type="warning"
+                :loading="acting === row.id"
+                @click="onReverse(row)"
+              >
+                反审
               </el-button>
             </template>
           </el-table-column>
@@ -52,26 +77,53 @@
           border
           stripe
           size="small"
+          height="100%"
           highlight-current-row
           :row-class-name="rowClassName"
         >
-          <el-table-column prop="return_no" label="退货单号" width="150" />
-          <el-table-column prop="po_no" label="采购单" width="140" />
-          <el-table-column prop="warehouse_code" label="仓" width="90" />
-          <el-table-column prop="status" label="状态" width="90" />
-          <el-table-column label="行摘要" min-width="180">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') }}
+              <span v-if="col.key === 'lines'">{{ (row.lines || []).map((l: SummaryLine) => `${l.material_code}×${l.qty}`).join('；') }}</span>
+              <span v-else>{{ col.prop ? row[col.prop as keyof ReturnDoc] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="120" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="160" fixed="right">
             <template #default="{ row }">
               <el-button v-if="row.status === 'draft'" link type="danger" :loading="acting === row.id" @click="onConfirm(row)">
                 确认退货
               </el-button>
+              <el-button
+                v-if="canUnaudit && row.status === 'confirmed'"
+                link
+                type="warning"
+                :loading="acting === row.id"
+                @click="onReverseReturn(row)"
+              >
+                反审
+              </el-button>
             </template>
           </el-table-column>
         </el-table>
+        <TableLayoutDialog
+          v-model="layoutDialogOpen"
+          :order="layoutOrder"
+          :widths="layoutWidths"
+          :visible="layoutVisible"
+          :frozen="layoutFrozen"
+          :order-labels="ORDER_LABELS"
+          :default-order="DEFAULT_ORDER"
+          :default-widths="DEFAULT_WIDTHS"
+          @apply="applyLayout"
+        />
       </div>
     </div>
   </div>
@@ -80,21 +132,89 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+
+const { canUnaudit, canAudit, canOps } = usePagePerms('prd-purchase-receipt')
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
 import {
   confirmReturn,
   fetchReceipts,
   fetchReturns,
   postReceipt,
+  reverseReceipt,
+  reverseReturn,
   type ReceiptDoc,
   type ReturnDoc } from '@/api/purchase'
 import { fetchSalesOrder } from '@/api/sales'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+
+type SummaryLine = NonNullable<ReceiptDoc['lines']>[number]
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
 
 const route = useRoute()
 const router = useRouter()
 const isReturn = computed(() => route.meta.purchaseKind === 'return')
+
+const COL_DEFS = computed<ColDef[]>(() => [
+  {
+    key: 'doc_no',
+    label: isReturn.value ? '退货单号' : '入库单号',
+    prop: isReturn.value ? 'return_no' : 'receipt_no',
+    width: 150,
+  },
+  { key: 'po_no', label: '采购单', prop: 'po_no', width: 140 },
+  {
+    key: 'warehouse_code',
+    label: isReturn.value ? '仓' : '仓库',
+    prop: 'warehouse_code',
+    width: 90,
+  },
+  { key: 'status', label: '状态', prop: 'status', width: 90 },
+  { key: 'lines', label: '行摘要', width: 180 },
+])
+const colMeta = computed(() => Object.fromEntries(COL_DEFS.value.map((c) => [c.key, c])) as Record<string, ColDef>)
+const DEFAULT_ORDER = ['doc_no', 'po_no', 'warehouse_code', 'status', 'lines']
+const DEFAULT_WIDTHS: Record<string, number> = {
+  doc_no: 150,
+  po_no: 140,
+  warehouse_code: 90,
+  status: 90,
+  lines: 180,
+}
+const ORDER_LABELS = computed(() => COL_DEFS.value.map((c) => ({ key: c.key, label: c.label })))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'purchase.receipt-return',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+  flexKeys: ['doc_no', 'po_no', 'lines'],
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta.value[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 const routeSoId = computed(() => {
   const n = Number(route.query.so_id || 0)
   return Number.isFinite(n) && n > 0 ? n : 0
@@ -130,49 +250,66 @@ function rowClassName({ row }: { row: { id: number } }) {
   return focusId.value > 0 && row.id === focusId.value ? 'is-focus-doc' : ''
 }
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     if (isReturn.value) returns.value = (await fetchReturns()).items || []
     else receipts.value = (await fetchReceipts()).items || []
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
+  }
+}
+
+async function onReverse(row: ReceiptDoc) {
+  try {
+    await ElMessageBox.confirm(
+      `反审入库单 ${row.receipt_no}？将扣回库存、作废入库流水并回退采购已收；应付未核销时作废。`,
+      '反审入库',
+      { type: 'warning', confirmButtonText: '确认反审', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  acting.value = row.id
+  try {
+    await reverseReceipt(row.id)
+    ElMessage.success('已反审，单据回草稿')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
+  } finally {
+    acting.value = ''
   }
 }
 
 async function onPost(row: ReceiptDoc) {
+  try {
+    await ElMessageBox.confirm(
+      `过账入库单 ${row.receipt_no}？合格数量将写入 RAW 原料仓。`,
+      '过账入库',
+      { type: 'warning', confirmButtonText: '确认过账', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
   acting.value = row.id
   try {
     await postReceipt(row.id)
     ElMessage.success('已过账入 RAW 原料仓')
     await load()
-    try {
-      await ElMessageBox.confirm('采购已入 RAW。下一步：到物料入库汇合核对，再进预生产。', '下一步', {
-        type: 'success',
-        confirmButtonText: '去物料入库',
-        cancelButtonText: '稍后',
-      })
-      const parts = [routeSoId.value ? `so_id=${routeSoId.value}` : ''].filter(Boolean)
-      // 汇合按 so_id 种子 external_po||so_no；无 so_id 时用入库单号（勿用 po_no）
-      if (routeSoId.value) {
-        try {
-          const so = await fetchSalesOrder(routeSoId.value)
-          const seed = (so.external_po_no || so.so_no || '').trim()
-          if (seed) parts.push(`q=${encodeURIComponent(seed)}`)
-        } catch {
-          if (row.receipt_no) parts.push(`q=${encodeURIComponent(row.receipt_no)}`)
-        }
-      } else if (row.receipt_no) {
-        parts.push(`q=${encodeURIComponent(row.receipt_no)}`)
+    let qHint = row.receipt_no || undefined
+    if (routeSoId.value) {
+      try {
+        const so = await fetchSalesOrder(routeSoId.value)
+        qHint = (so.external_po_no || so.so_no || '').trim() || qHint
+      } catch {
+        /* keep receipt_no */
       }
-      await router.push(
-        parts.length ? `/warehouse/material-inbounds?${parts.join('&')}` : '/warehouse/material-inbounds',
-      )
-    } catch {
-      /* 稍后 */
     }
+    await offerNextStep(router, NextStepPresets.afterPurchaseReceiptPosted({ q: qHint }))
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '过账失败')
   } finally {
@@ -180,29 +317,57 @@ async function onPost(row: ReceiptDoc) {
   }
 }
 
+async function onReverseReturn(row: ReturnDoc) {
+  try {
+    await ElMessageBox.confirm(
+      `反审退货单 ${row.return_no}？将回退采购行退货数量，单据回草稿。`,
+      '反审退货',
+      { type: 'warning', confirmButtonText: '确认反审', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  acting.value = row.id
+  try {
+    await reverseReturn(row.id)
+    ElMessage.success('退货已反审')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
+  } finally {
+    acting.value = ''
+  }
+}
+
 async function onConfirm(row: ReturnDoc) {
+  try {
+    await ElMessageBox.confirm(
+      `确认退货单 ${row.return_no}？将回写采购行退货数量。`,
+      '确认退货',
+      { type: 'warning', confirmButtonText: '确认', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
   acting.value = row.id
   try {
     await confirmReturn(row.id)
     ElMessage.success('退货已确认')
     await load()
-    try {
-      await ElMessageBox.confirm('退货已确认。可回采购单继续跟其它到货，或回订单流程。', '下一步', {
-        type: 'success',
-        confirmButtonText: routeSoId.value ? '订单流程' : '去采购单',
-        cancelButtonText: '稍后',
-        distinguishCancelAndClose: true,
+    if (routeSoId.value) {
+      await offerNextStep(router, {
+        message: '退货已确认。可回采购单继续跟其它到货，或回订单流程。',
+        primary: { label: '订单流程', path: `/orders`, query: { so_id: String(routeSoId.value) } },
       })
-      if (routeSoId.value) {
-        await router.push(`/orders?so_id=${routeSoId.value}`)
-      } else {
-        const parts = [
-          row.po_no ? `q=${encodeURIComponent(row.po_no)}` : '',
-        ].filter(Boolean)
-        await router.push(parts.length ? `/purchase/orders?${parts.join('&')}` : '/purchase/orders')
-      }
-    } catch {
-      /* 稍后 */
+    } else {
+      await offerNextStep(router, {
+        message: '退货已确认。可回采购单继续跟其它到货，或回订单流程。',
+        primary: {
+          label: '去采购单',
+          path: '/purchase/orders',
+          query: row.po_no ? { q: row.po_no } : undefined,
+        },
+      })
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')

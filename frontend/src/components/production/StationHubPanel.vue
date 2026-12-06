@@ -152,7 +152,13 @@ import { useRouter } from 'vue-router'
 import { useTabsStore } from '@/stores/tabs'
 import { fetchFlowOrders } from '@/api/flow'
 import { fetchFlowChain } from '@/api/sales'
-import { fetchOrderChain, fetchWaitingBoards, type ChainStep } from '@/api/processScan'
+import {
+  fetchOrderChain,
+  fetchProcessStations,
+  fetchWaitingBoards,
+  type ChainStep,
+  type ProcessStationOption,
+} from '@/api/processScan'
 
 type WaitRow = {
   barcode: string
@@ -188,6 +194,9 @@ const props = defineProps<{
   q?: string
   /** 料号：一单多机型展开时按料号取对应进度，避免同单共用最新 MO */
   modelCode?: string | null
+  /** 同料多行：进扫码台必须带上，禁止串行 */
+  lineKey?: string | null
+  batchPurQty?: number | null
   stuckStation?: string | null
   stuckLabel?: string | null
   stuckPath?: string | null
@@ -215,32 +224,78 @@ const waitDlgTitle = computed(() => {
   return to ? `站间待过 · ${to}` : '站间待过'
 })
 
-const ALL_MAIN = [
-  { code: 'W01', name: 'SMT上板' },
-  { code: 'W04', name: 'SMT绑料', tag: '绑料' },
-  { code: 'W07', name: 'AOI检验' },
-  { code: 'W10', name: 'DIP插件扫码' },
-  { code: 'W14', name: '执锡QC检验' },
-  { code: 'W13', name: 'ICT测试' },
-  { code: 'W15', name: '软件烧录' },
-  { code: 'W16', name: 'ATE测试' },
-  { code: 'W17', name: '涂覆' },
-  { code: 'W21', name: '组装投入' },
-  { code: 'W24', name: '整机初测' },
-  { code: 'W26', name: 'QA检验' },
+/** 兜底顺序（工艺表）；正常运行时以 /process-scan/stations（plant_station）为准 */
+const FALLBACK_MAIN: Array<{ code: string; name: string; tag?: string }> = [
+  { code: 'smt_load', name: 'SMT上板' },
+  { code: 'spi', name: 'SPI检测' },
+  { code: 'smt_bind', name: 'SMT绑料过站', tag: '绑料' },
+  { code: 'smt', name: 'AOI检验' },
+  { code: 'prep', name: '成型确认' },
+  { code: 'dip_load', name: 'DIP上板' },
+  { code: 'plugin', name: 'DIP插件' },
+  { code: 'plugin_bind', name: 'DIP插件绑料', tag: '绑料' },
+  { code: 'pre_oven', name: 'DIP-炉前AOI' },
+  { code: 'post_oven', name: 'DIP-炉后AOI' },
+  { code: 'ict', name: 'ICT测试' },
+  { code: 'post_solder', name: '后焊' },
+  { code: 'post_solder_bind', name: '后焊绑料', tag: '绑料' },
+  { code: 'burn', name: '软件烧录' },
+  // ate：人工过站只从订单进度 ATE 旁「扫」进入，工位台不提供
+  { code: 'coating_load', name: '涂覆上板' },
+  { code: 'coating_pre', name: '涂覆前点胶' },
+  { code: 'coating_post', name: '涂覆后点胶' },
+  { code: 'coating', name: '涂覆QC检验' },
+  { code: 'qa', name: 'QA' },
+  { code: 'packing', name: '包装' },
+  { code: 'pallet_pack', name: '栈板包装' },
+  { code: 'assy', name: '组装绑' },
+  { code: 'assy_fct', name: '组装ATE测试' },
+  { code: 'assy_aging', name: '组装老化' },
+  { code: 'assy_pack', name: '整机包装' },
+  { code: 'assy_pallet', name: '组装栈板包装' },
 ]
 
+const catalogStations = ref<Array<{ code: string; name: string; tag?: string }>>([...FALLBACK_MAIN])
+
+const ALL_MAIN = computed(() => catalogStations.value)
+
 const mainStations = computed(() => {
+  const all = ALL_MAIN.value
   const on = soEnabledStations.value
-  if (!on || on.size === 0) return ALL_MAIN
-  const filtered = ALL_MAIN.filter((s) => on.has(s.code.toUpperCase()))
-  return filtered.length ? filtered : ALL_MAIN
+  if (!on || on.size === 0) return all
+  const filtered = all.filter(
+    (s) => on.has(s.code) || on.has(s.code.toUpperCase()) || on.has(s.code.toLowerCase()),
+  )
+  return filtered.length ? filtered : all
 })
 
 const repairStations = [
-  { code: 'W40', name: '返工维修' },
-  { code: 'W41', name: '维修QA' },
+  { code: 'repair', name: '返工维修' },
+  { code: 'repair_qa', name: '维修QA' },
 ]
+
+async function loadStationCatalog() {
+  try {
+    const items = await fetchProcessStations()
+    if (!items.length) return
+    const byId = new Map(items.map((x: ProcessStationOption) => [x.id, x.label]))
+    const ordered = FALLBACK_MAIN.map((s) => ({
+      ...s,
+      name: byId.get(s.code) || s.name,
+    }))
+    // API 有而兜底没有的站（未来新增）追加到包装前
+    const known = new Set(ordered.map((s) => s.code))
+    const extras = items
+      .filter((x) => !known.has(x.id) && !['repair', 'repair_qa'].includes(x.id))
+      .map((x) => ({ code: x.id, name: x.label }))
+    const packIdx = ordered.findIndex((s) => s.code === 'packing')
+    if (extras.length && packIdx >= 0) ordered.splice(packIdx, 0, ...extras)
+    else if (extras.length) ordered.push(...extras)
+    catalogStations.value = ordered.filter((s) => s.code !== 'ate')
+  } catch {
+    /* 保持兜底 */
+  }
+}
 
 const ctxSoId = computed(() => {
   const n = Number(props.soId || resolvedSoId.value || 0)
@@ -259,7 +314,7 @@ function stationShortName(step: ChainStep): string {
   let name = String(step.label || '').trim()
   name = name.replace(/^W\d+\s*/i, '').trim()
   if (!name || name.toUpperCase() === code) {
-    const hit = ALL_MAIN.find((s) => s.code === code) || repairStations.find((s) => s.code === code)
+    const hit = ALL_MAIN.value.find((s) => s.code === code) || repairStations.find((s) => s.code === code)
     name = hit?.name || code || step.label
   }
   return name
@@ -337,12 +392,35 @@ function withCtx(path: string) {
   const [base, qs = ''] = path.split('?')
   const params = new URLSearchParams(qs)
   if (ctxSoId.value && !params.has('so_id')) params.set('so_id', String(ctxSoId.value))
-  if (ctxQ.value && !params.has('q')) params.set('q', ctxQ.value)
+  if (ctxQ.value && !params.has('q')) {
+    params.set('q', ctxQ.value)
+    if (!params.has('purchase_no')) params.set('purchase_no', ctxQ.value)
+  }
+  const model = String(props.modelCode || '').trim()
+  if (model && !params.has('model')) params.set('model', model)
+  const lk = String(props.lineKey || '').trim()
+  if (lk && !params.has('line_key')) params.set('line_key', lk)
+  const qtyN = Number(props.batchPurQty || 0)
+  if (qtyN > 0) {
+    if (!params.has('qty')) params.set('qty', String(qtyN))
+    if (!params.has('batch_pur_qty')) params.set('batch_pur_qty', String(qtyN))
+  }
   const s = params.toString()
   return s ? `${base}?${s}` : base
 }
 
 function go(s: { code: string; name: string }) {
+  const code = String(s.code || '').trim().toLowerCase()
+  // 成型：订单行人工确认，不进扫码台
+  if (code === 'prep' || code === 'w01') {
+    open('/orders', '订单进度')
+    return
+  }
+  // ATE 人工过站只从订单进度旁「扫」进
+  if (code === 'ate' || code === 'w16') {
+    open('/orders', '订单进度')
+    return
+  }
   const path = withCtx(`/production/stations?station=${encodeURIComponent(s.code)}`)
   tabs.openTab(path, s.name)
   router.push(path)
@@ -356,13 +434,33 @@ function open(path: string, title: string) {
 
 /** 工位：固定进工序扫码页（本单 q + so_id + station），扫完回写本单该站过板数 */
 function goStation(code: string, title: string, fallbackPath?: string) {
-  const st = String(code || '').trim().toUpperCase()
+  const raw = String(code || '').trim()
+  const st = raw.toUpperCase()
+  const low = raw.toLowerCase()
+  if (low === 'prep' || st === 'W01') {
+    open('/orders', '订单进度')
+    return
+  }
   if (st && /^W\d+/i.test(st)) {
     go({ code: st, name: title || st })
     return
   }
+  if (low && /^[a-z_]+$/.test(low)) {
+    go({ code: low, name: title || low })
+    return
+  }
   const path = (fallbackPath || '').trim()
   if (path) {
+    // 成型 / ATE 深链改去订单进度（ATE 仅进度旁「扫」）
+    if (
+      /[?&]station=prep\b/i.test(path) ||
+      /[?&]station=W01\b/i.test(path) ||
+      /[?&]station=ate\b/i.test(path) ||
+      /[?&]station=W16\b/i.test(path)
+    ) {
+      open('/orders', '订单进度')
+      return
+    }
     open(path, title)
     return
   }
@@ -470,6 +568,44 @@ async function loadChainFlow() {
   }
 }
 
+function addStationCode(on: Set<string>, raw: string) {
+  const key = String(raw || '').trim()
+  if (!key) return
+  // 本厂工序码 + 历史 W 键
+  if (/^W\d+$/i.test(key)) on.add(key.toUpperCase())
+  else on.add(key.toLowerCase())
+}
+
+function addFromStepMap(on: Set<string>, steps: Record<string, unknown> | null | undefined) {
+  if (!steps || typeof steps !== 'object') return
+  for (const [k, v] of Object.entries(steps)) {
+    if (v) addStationCode(on, k)
+  }
+}
+
+/**
+ * 工位台展示只认「本料号」工序，禁止整单 steps / 多料号并集。
+ * - 有 modelCode：只用该行 process_steps
+ * - 无 modelCode：不按整单 JSON 过滤（返回 null → 展示全部工位入口），避免脏整单把涂覆等站滤掉
+ * 扫码卡控仍走加工单/料号路线，这里只影响入口显隐。
+ */
+function collectMaterialEnabledStations(
+  eng: {
+    lines?: Array<{ material_code?: string; process_steps?: Record<string, unknown> }>
+  } | null
+  | undefined,
+  modelCode?: string,
+): Set<string> | null {
+  const want = String(modelCode || '').trim().toUpperCase()
+  if (!want) return null
+  const lines = Array.isArray(eng?.lines) ? eng.lines : []
+  const ln = lines.find((x) => String(x?.material_code || '').trim().toUpperCase() === want)
+  if (!ln) return null
+  const on = new Set<string>()
+  addFromStepMap(on, ln.process_steps)
+  return on.size ? on : null
+}
+
 async function loadStuck() {
   stuckHint.value = ''
   stuckPath.value = ''
@@ -485,12 +621,9 @@ async function loadStuck() {
     if (!sid) return
     const chain = await fetchFlowChain(sid)
     const eng = chain.eng_process
-    const steps = eng?.steps || {}
-    const on = new Set<string>()
-    for (const [k, v] of Object.entries(steps)) {
-      if (v && /^W\d+$/i.test(k)) on.add(k.toUpperCase())
-    }
-    if (eng?.confirmed || on.size) soEnabledStations.value = on
+    // 只按本料号过滤；无料号上下文时不套用整单 steps（曾导致勾了涂覆仍「无站点」）
+    const on = collectMaterialEnabledStations(eng, props.modelCode)
+    if (on && on.size) soEnabledStations.value = on
 
     const act = (chain.next_actions || []).find((a) => {
       const code = String(a?.code || '')
@@ -517,7 +650,10 @@ async function loadStuck() {
   }
 }
 
-onMounted(() => void loadStuck())
+onMounted(() => {
+  void loadStationCatalog()
+  void loadStuck()
+})
 watch(
   () => [props.soId, props.q, props.modelCode, props.stuckStation, props.stuckPath, props.embedded],
   () => {

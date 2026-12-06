@@ -392,6 +392,11 @@ export interface BarcodeTraceProcessRow {
   customer_id?: string | null
   operator?: string | null
   scanned_at?: string | null
+  ori_result?: string | null
+  manual_result?: string | null
+  final_result?: string | null
+  result_label?: string | null
+  source?: string | null
   from_legacy?: boolean
 }
 
@@ -463,6 +468,86 @@ export interface BarcodeTraceResult {
 export function fetchBarcodeTrace(barcode: string) {
   const q = new URLSearchParams({ barcode: barcode.trim() })
   return apiFetch<BarcodeTraceResult>(`/quality/barcode-trace?${q}`)
+}
+
+export interface ProductionDayTarget {
+  barcode: string
+  purchase_no: string
+  model_code: string
+  work_line: string
+  production_day: string
+  first_pass_at?: string | null
+  first_station?: string
+  first_station_label?: string
+  first_operator?: string
+  day_source?: string
+  day_source_label?: string
+  order_source?: string
+  can_list_peers?: boolean
+}
+
+export interface ProductionDayPeer {
+  barcode: string
+  purchase_no: string
+  model_code: string
+  production_day: string
+  first_pass_at?: string | null
+  first_station?: string
+  first_station_label?: string
+  first_operator?: string
+}
+
+export interface ProductionDayTraceResult {
+  found: boolean
+  barcode: string
+  query_barcode: string
+  scope: 'order' | 'line' | string
+  scope_label: string
+  summary: string
+  target: ProductionDayTarget
+  can_list_peers?: boolean
+  peers_note?: string
+  total: number
+  items: ProductionDayPeer[]
+  /** 本板全部过站实绩（含包装入箱若有） */
+  process_scans?: BarcodeTraceProcessRow[]
+  process_scan_count?: number
+}
+
+export function fetchProductionDayTrace(barcode: string, scope: 'order' | 'line' = 'order') {
+  const q = new URLSearchParams({ barcode: barcode.trim(), scope })
+  return apiFetch<ProductionDayTraceResult>(`/quality/barcode-trace/production-day?${q}`)
+}
+
+export async function exportProductionDayTraceBlob(
+  barcode: string,
+  scope: 'order' | 'line' = 'order',
+) {
+  const token = localStorage.getItem('ems_auth_token') ?? ''
+  const q = new URLSearchParams({ barcode: barcode.trim(), scope })
+  const res = await fetch(`/api/quality/barcode-trace/production-day/export?${q}`, {
+    headers: token ? { 'X-Auth-Token': token } : {},
+  })
+  if (!res.ok) {
+    let msg = '导出失败'
+    try {
+      const j = await res.json()
+      msg = j.detail || j.message || msg
+    } catch {
+      /* ignore */
+    }
+    throw new Error(typeof msg === 'string' ? msg : '导出失败')
+  }
+  const disposition = res.headers.get('Content-Disposition') || ''
+  const star = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+  const plain = disposition.match(/filename="?([^";]+)"?/i)
+  const filename = star
+    ? decodeURIComponent(star[1])
+    : plain
+      ? decodeURIComponent(plain[1])
+      : `板码追溯_${barcode}_${Date.now()}.xlsx`
+  const blob = await res.blob()
+  return { blob, filename }
 }
 
 export interface BatchTraceOption {
@@ -861,6 +946,7 @@ export function fetchQaMonthlyRepairs(params: {
 }
 
 export function fetchQaMonthlyLotInspects(params: {
+  report_type?: number
   year_month?: string
   customer_code?: string
   judge?: string
@@ -870,6 +956,7 @@ export function fetchQaMonthlyLotInspects(params: {
   offset?: number
 } = {}) {
   const q = new URLSearchParams()
+  if (params.report_type != null) q.set('report_type', String(params.report_type))
   if (params.year_month) q.set('year_month', params.year_month)
   if (params.customer_code) q.set('customer_code', params.customer_code)
   if (params.judge) q.set('judge', params.judge)

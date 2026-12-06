@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Optional, List
+from typing import Dict, Optional, List
 
 from pydantic import BaseModel, Field
 
@@ -205,10 +205,13 @@ class SrmOrderOut(BaseModel):
     material_lock_no: str = ""
     pick_smt: str = ""
     pick_smt_label: str = ""
+    pick_smt_doc_id: int = 0
     pick_dip: str = ""
     pick_dip_label: str = ""
+    pick_dip_doc_id: int = 0
     pick_assy: str = ""
     pick_assy_label: str = ""
+    pick_assy_doc_id: int = 0
     customer_kitted_at: Optional[datetime] = None
     tooling_registered_count: int = 0
     tooling_complete: bool = False
@@ -225,23 +228,54 @@ class SrmOrderOut(BaseModel):
     awaiting_ship_qty: int = 0
     # 未入库 = 未收 − 入库（入库=待发+已发）；字段名沿用 stock_balance_qty
     stock_balance_qty: int = 0
+    # board=PCBA包装进「包装」列；finished=整机包装进「整机包装」列
+    order_category: str = "board"
     aoi_test_qty: int = 0
+    # SMT-AOI T面 / B面分列
+    aoi_t_qty: int = 0
+    aoi_b_qty: int = 0
     pre_oven_aoi_qty: int = 0
+    post_oven_aoi_qty: int = 0
     plugin_qty: int = 0
     post_solder_qty: int = 0
     ict_test_qty: int = 0
     ate_test_qty: int = 0
-    coating_qty: int = 0
+    coating_load_qty: int = 0
+    coating_qty: int = 0  # 涂覆QC检验
+    qa_qty: int = 0
+    packing_qty: int = 0
     prep_qty: int = 0
+    # 成型人工确认：pending|done（列展示完成/未完成；qty 仅兼容旧逻辑）
+    prep_status: str = "pending"
+    prep_confirmed_by: str = ""
+    prep_confirmed_at: Optional[str] = None
     burn_qty: int = 0
     assy_qty: int = 0
     assy_fct_qty: int = 0
+    assy_aging_qty: int = 0
     stuck_label: str = ""
     stuck_path: str = ""
     stuck_station: str = ""
+    # 与 stuck_label 同源的状态文案（列表「状态」列优先用）
+    internal_status_label: str = ""
     mo_id: Optional[int] = None
     mo_no: str = ""
+    # 下达时间（加工单创建时间；无加工单为空）
+    pmc_released_at: Optional[str] = None
+    # PMC 订单清尾告警（剩余≤24h 预警 / 已超期）
+    clearance_alert: bool = False
+    clearance_alert_level: str = ""  # warn | overdue
+    clearance_remain_hours: Optional[float] = None
+    clearance_due_at: Optional[str] = None
+    clearance_remain_qty: int = 0
+    clearance_edge_label: str = ""
+    clearance_overdue_label: str = ""
+    clearance_path: str = ""
+    clearance_item_id: Optional[int] = None
+    # 全链路「已领」：进度口径（发料实发+线边已够）
     mo_issued_sets: float = 0
+    # 加工单账面发料套数（仅发料单折算，不含线边已有）
+    mo_issued_sets_book: float = 0
     mo_fg_qty: float = 0
     mo_qty: float = 0
     is_controlled: bool = False
@@ -253,6 +287,11 @@ class SrmOrderOut(BaseModel):
     in_plan: bool = False
     plan_status: str = "pending"  # pending | done
     plan_status_label: str = "待转计划"
+    # 机型工艺流程图（仅展示；不参与扫码卡控）
+    model_flow_configured: bool = False
+    model_flow_steps: list[str] = []
+    model_flow_col_keys: list[str] = []
+    model_flow_display: str = ""
 
     class Config:
         from_attributes = True
@@ -261,6 +300,7 @@ class SrmOrderOut(BaseModel):
 class PackingSearchOrderOut(BaseModel):
     line_key: str
     purchase_no: str
+    workorder_no: Optional[str] = None
     customer_name: Optional[str] = None
     product_goods_no: Optional[str] = None
     product_goods_name: Optional[str] = None
@@ -271,6 +311,7 @@ class PackingSearchOrderOut(BaseModel):
 class PackingOrderOut(BaseModel):
     line_key: str
     purchase_no: str
+    workorder_no: Optional[str] = None
     purchase_seq: Optional[str] = None
     purchase_phase_seq: Optional[str] = None
     customer_name: Optional[str] = None
@@ -326,6 +367,15 @@ class PackBoxSealIn(BaseModel):
     box_id: int
 
 
+class PackBoxSetTargetIn(BaseModel):
+    box_id: int
+    qty_target: int
+
+
+class PackBoxCancelEmptyIn(BaseModel):
+    box_id: int
+
+
 class PackBoxResumeIn(BaseModel):
     box_id: int
 
@@ -347,6 +397,7 @@ class ShipmentCreateIn(BaseModel):
     logistics: Optional[str] = None
     remark: Optional[str] = None
     operator: Optional[str] = None
+    ship_plan_id: Optional[int] = None
 
 
 class PackSpecIn(BaseModel):
@@ -371,6 +422,7 @@ class ShipmentMultiCreateIn(BaseModel):
     logistics: Optional[str] = None
     remark: Optional[str] = None
     operator: Optional[str] = None
+    ship_plan_id: Optional[int] = None
     lines: list[ShipmentMultiLineIn]
 
 
@@ -420,11 +472,27 @@ class ShipmentApproveIn(BaseModel):
     slip_id: Optional[int] = None
 
 
+class ShipmentApproveMergeIn(BaseModel):
+    """销售出库：勾选多笔待审出库合并到一张送货单并审核。"""
+
+    shipment_ids: list[int] = []
+
+
 class ShipmentApproveOut(BaseModel):
     approved_count: int
     shipment_ids: list[int] = []
     total_qty: int = 0
     approver: str = ""
+    message: str = ""
+    slip_id: Optional[int] = None
+    slip_no: str = ""
+
+
+class ShipmentApproveReverseOut(BaseModel):
+    reversed_count: int
+    shipment_ids: list[int] = []
+    total_qty: int = 0
+    operator: str = ""
     message: str = ""
 
 
@@ -652,6 +720,25 @@ class FinishedGoodsRowOut(BaseModel):
     status_label: str = ""
     expect_arrival_date: str = ""
     is_completed: bool = False
+    ship_plan_id: Optional[int] = None
+    ship_plan_no: str = ""
+    plan_remain_qty: float = 0
+    plan_date: str = ""
+    plan_qty: float = 0
+    plan_shipped_qty: float = 0
+    shippable_qty: int = 0
+    awaiting_qty: int = 0
+    packed_qty: int = 0
+    plan_todo_qty: float = 0
+    order_unpack_qty: float = 0
+    box_count: int = 0
+    sealed_box_count: int = 0
+    open_box_count: int = 0
+    box_nos: str = ""
+    sealed_box_nos: str = ""
+    category: str = ""
+    board_stock_qty: float = 0
+    finished_stock_qty: float = 0
 
 
 class WarehouseModelMaterialLineOut(BaseModel):
@@ -853,12 +940,14 @@ class BatchInboundLineIn(BaseModel):
 
 class BatchInboundIn(BaseModel):
     customer_id: str
-    items: List[BatchInboundLineIn]
+    items: List[BatchInboundLineIn] = Field(..., min_length=1, max_length=10000)
     ref_no: Optional[str] = ""
     remark: Optional[str] = ""
     giver: Optional[str] = ""
     receiver: Optional[str] = ""
     so_id: Optional[int] = None
+    # manual：手工入库。客供订单禁止走这条，避免绕过扫码入库的货主锁定。
+    entry: Optional[str] = ""
 
 
 class BatchOperationErrorOut(BaseModel):
@@ -1301,6 +1390,44 @@ class ProcessRouteMetaOut(BaseModel):
     row_count: int = 0
     pending_count: int = 0
     synced_at: Optional[datetime] = None
+
+
+class ProcessFlowStepDefOut(BaseModel):
+    code: str
+    label: str
+    has_scan_mode: bool = False
+
+
+class ProcessFlowMajorOut(BaseModel):
+    major: str
+    label: str
+    steps: List[ProcessFlowStepDefOut] = []
+
+
+class ProcessFlowSaveIn(BaseModel):
+    internal_code: str
+    model_code: str
+    model_name: Optional[str] = None
+    bom_model_id: Optional[int] = None
+    steps: List[str] = []
+    modes: dict = {}
+    remark: Optional[str] = None
+
+
+class ProcessFlowOut(BaseModel):
+    id: int
+    internal_code: str
+    model_code: str
+    model_name: Optional[str] = None
+    bom_model_id: Optional[int] = None
+    steps: List[str] = []
+    modes: dict = {}
+    plant_steps: List[str] = []
+    route_display: str = ""
+    remark: Optional[str] = None
+    updated_by: Optional[str] = None
+    updated_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
 
 
 class ToolingEntryIn(BaseModel):
@@ -1908,8 +2035,13 @@ class ScheduleOut(BaseModel):
     process: Optional[str] = None
     order_qty: float = 0
     due_date: Optional[str] = None
+    pick_date: Optional[str] = None
+    std_uph: Optional[float] = None
+    dispatch_ok: Optional[str] = None
     material_status: str = "unknown"
     daily_plan: Optional[str] = None
+    day_qty: Dict[str, float] = Field(default_factory=dict)
+    day_qty_sum: float = 0
     schedule_status: str = "planned"
     remark: Optional[str] = None
     updated_by: Optional[str] = None
@@ -1935,12 +2067,21 @@ class ScheduleIn(BaseModel):
     process: Optional[str] = None
     order_qty: float = 0
     due_date: Optional[str] = None
+    pick_date: Optional[str] = None
+    std_uph: Optional[float] = None
+    dispatch_ok: Optional[str] = None
     material_status: Optional[str] = None
     daily_plan: Optional[str] = None
+    day_qty: Optional[Dict[str, float]] = None
     schedule_status: Optional[str] = "planned"
     remark: Optional[str] = None
     sort_order: Optional[int] = None
     refresh_kitting: bool = False
+
+
+class ScheduleDayQtyIn(BaseModel):
+    day: str
+    qty: float = 0
 
 
 class ScheduleReorderIn(BaseModel):

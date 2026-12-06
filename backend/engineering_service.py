@@ -240,6 +240,73 @@ def _warehouse_stock_map(
     return stock_map
 
 
+_PO80_CHILD_TAIL = re.compile(r"^-\d{1,4}$")
+
+
+def _is_bare_po80_parent(purchase_no: str) -> bool:
+    """PO80-261029001 这种无行号后缀的母单。PO80-261029001-2 已是子单。"""
+    p = (purchase_no or "").strip()
+    return p.upper().startswith("PO80-") and p.count("-") == 1
+
+
+def child_purchase_nos(db: Session, parent_po: str) -> list[str]:
+    """已登记的子单号 PO80-xxx-N。不改过站记录。"""
+    parent = (parent_po or "").strip()
+    if not parent:
+        return []
+    rows = (
+        db.query(SrmOrder.purchase_no)
+        .filter(SrmOrder.purchase_no.like(parent + "-%"))
+        .distinct()
+        .all()
+    )
+    out: list[str] = []
+    for (pn,) in rows:
+        pn = (pn or "").strip()
+        if not pn.startswith(parent + "-"):
+            continue
+        if _PO80_CHILD_TAIL.fullmatch(pn[len(parent) :]):
+            out.append(pn)
+    return sorted(set(out))
+
+
+def prefer_child_issue_key(db: Session, purchase_no: str, model_code: str = "") -> str:
+    """发料/齐套/成品用的采购单键。
+
+    有子单时不要用母单 PO80 无 -N：
+    - 料号唯一落到一张子单 → 返回该子单
+    - 未给料号且只有一张子单 → 返回该子单
+    - 多张子单对不上唯一料号 → 返回空串（母单只展示，调用方不得拿母单当键）
+    已是子单或没有子单 → 原号。不批量改 process_scan_records。
+    """
+    pn = (purchase_no or "").strip()
+    if not pn or not _is_bare_po80_parent(pn):
+        return pn
+    children = child_purchase_nos(db, pn)
+    if not children:
+        return pn
+    model = (model_code or "").strip()
+    if model:
+        goods = (
+            db.query(SrmOrder.purchase_no, SrmOrder.product_goods_no)
+            .filter(SrmOrder.purchase_no.in_(children))
+            .all()
+        )
+        hit = sorted(
+            {
+                (p or "").strip()
+                for p, g in goods
+                if (p or "").strip() and (g or "").strip().upper() == model.upper()
+            }
+        )
+        if len(hit) == 1:
+            return hit[0]
+        return ""
+    if len(children) == 1:
+        return children[0]
+    return ""
+
+
 def compute_kitting(
     db: Session,
     bom_model_id: int,
@@ -275,13 +342,12 @@ def compute_kitting(
     partial_count = 0
     model_code = bom.model_code or ""
     customer_id = bom.customer_id or ""
-    purchase_no = getattr(bom, "purchase_no", None) or ""
+    # 齐套按本 BOM 行算。母单 PO80 无 -N 不是发料键；有子单时由 order_kitting 先落到子单。
     for line, mount in zip(lines, mounts):
         rule_qty = get_rule_qty_per(
             line.material_code,
             customer_id,
             parent_code=model_code,
-            purchase_no=purchase_no,
         )
         qty_per = float(rule_qty) if rule_qty is not None else float(line.qty_per or 0)
         required = round(qty_per * order_qty, 4)
@@ -290,7 +356,6 @@ def compute_kitting(
             stock_map,
             customer_id,
             parent_code=model_code,
-            purchase_no=purchase_no,
         )
         mat = stock_map.get(normalize_code(line.material_code))
         own_stock = float(stock_info.get("own_stock_qty") or 0)
@@ -300,7 +365,6 @@ def compute_kitting(
             stock_map,
             customer_id=customer_id,
             parent_code=model_code,
-            purchase_no=purchase_no,
         )
         excel_in = float(mat.excel_in_qty) if mat and mat.excel_in_qty is not None else None
         excel_count = float(mat.excel_count_qty) if mat and mat.excel_count_qty is not None else None
@@ -382,6 +446,30 @@ def order_kitting(db: Session, line_key: str) -> dict:
     order = db.query(SrmOrder).filter(SrmOrder.line_key == line_key).first()
     if not order:
         raise ValueError("订单不存在")
+    # 一单多机型：母单只展示。有子单时齐套落到子单，不用 PO80 无 -N 当发料键。
+    pn = (order.purchase_no or "").strip()
+    preferred = prefer_child_issue_key(db, pn, model_code=order.product_goods_no or "")
+    if _is_bare_po80_parent(pn) and not preferred:
+        return {
+            "line_key": line_key,
+            "purchase_no": pn,
+            "product_goods_no": order.product_goods_no,
+            "order_qty": order.batch_pur_qty,
+            "bom_model_id": None,
+            "material_status": "unbound",
+            "message": "母单仅展示。已有子单时请按 PO80-…-N 做齐套/发料，不要用无 -N 的母单当键。",
+            "lines": [],
+        }
+    if preferred and preferred != pn:
+        child = (
+            db.query(SrmOrder)
+            .filter(SrmOrder.purchase_no == preferred)
+            .order_by(SrmOrder.id.desc())
+            .first()
+        )
+        if child:
+            order = child
+            line_key = child.line_key or line_key
     if not order.bom_model_id:
         bom = suggest_bom_model(db, order)
         if bom:
@@ -426,7 +514,7 @@ def compute_kitting_status_only(
         stock_map = _warehouse_stock_map(db, bom.customer_id or "")
     model_code = bom.model_code or ""
     customer_id = bom.customer_id or ""
-    purchase_no = getattr(bom, "purchase_no", None) or ""
+    # 列表齐套同样不把母单采购单号当发料键（用量只认机型）。
     shortage_count = 0
     partial_count = 0
     ready_count = 0

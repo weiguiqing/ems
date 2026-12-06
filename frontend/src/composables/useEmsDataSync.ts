@@ -101,48 +101,10 @@ export function useEmsDataSync(
   })
 }
 
-/** 局域网同事写库后：看 rev 变化就广播，当前页几秒内跟上，不必 F5。 */
+/**
+ * 已关闭：全站不再按 /api/health rev 自动刷页。
+ * 需要最新数据请点标签「刷新」或页面内刷新按钮。
+ */
 export function startEmsLiveReload() {
-  let last = -1
-  let timer: number | null = null
-  let ticking = false
-
-  async function tick() {
-    if (typeof document !== 'undefined' && document.hidden) return
-    if (ticking) return
-    ticking = true
-    try {
-      const res = await fetch('/api/health', { cache: 'no-store' })
-      const h = (await res.json()) as { status?: string; rev?: number }
-      const rev = Number(h?.rev || 0)
-      if (last < 0) {
-        last = rev
-        return
-      }
-      if (rev !== last) {
-        last = rev
-        emitEmsDataChanged({ source: 'data-rev' })
-      }
-    } catch {
-      /* 后台重启时忽略 */
-    } finally {
-      ticking = false
-    }
-  }
-
-  function onVis() {
-    if (document.visibilityState === 'visible') void tick()
-  }
-
-  // 8s 足够感知同事写库；过密轮询会放大鉴权/网关压力
-  timer = window.setInterval(() => void tick(), 8000)
-  document.addEventListener('visibilitychange', onVis)
-  window.addEventListener('focus', onVis)
-  void tick()
-
-  return () => {
-    if (timer) window.clearInterval(timer)
-    document.removeEventListener('visibilitychange', onVis)
-    window.removeEventListener('focus', onVis)
-  }
+  return () => {}
 }

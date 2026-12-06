@@ -6,7 +6,7 @@
           本单确认：录单提交 → 财务确认 → 工程核对BOM → 核对生产工艺。样式同订单进度火车头，内容是确认链。
         </template>
         <template v-else>
-          主链（不走MRP，对齐 456）：商务录单提交 → 财务审核 → 工程核对BOM → 工程核对生产工艺 → 齐套锁帐 → PMC 生产计划 → 下达加工单 → 调拨发料 → 工序过站 → 成品入库 → 出库 → 发货 → 对账。
+          主链（不走MRP，对齐 456）：商务录单提交 → 财务审核 → 工程核对BOM → 工程核对生产工艺 → 齐套锁帐 → 生产指挥台下达 → 调拨发料 → 工序过站 → 成品入库 → 出库 → 发货 → 对账。
         </template>
       </div>
       <div class="flow-actions">
@@ -92,12 +92,34 @@
         <div v-if="focusStep.hint" class="flow-step-hint">{{ focusStep.hint }}</div>
 
         <div v-if="focusStep.key === 'sales_order'" class="step-detail">
+          <div class="detail-row detail-row-block">
+            <span class="detail-label">备注</span>
+            <div class="remark-edit">
+              <el-input
+                v-model="soRemarkDraft"
+                type="textarea"
+                :rows="2"
+                maxlength="512"
+                show-word-limit
+                placeholder="可编辑订单备注"
+              />
+              <el-button
+                type="primary"
+                size="small"
+                :loading="remarkSaving"
+                :disabled="soRemarkDraft.trim() === soRemarkSaved.trim()"
+                @click="saveSoRemark"
+              >
+                保存备注
+              </el-button>
+            </div>
+          </div>
           <div class="detail-row">
-            <span class="detail-label">确认人</span>
+            <span class="detail-label">提交人</span>
             <span>{{ soConfirmBy || '—' }}</span>
           </div>
           <div class="detail-row">
-            <span class="detail-label">确认时间</span>
+            <span class="detail-label">提交时间</span>
             <span>{{ formatAt(soConfirmAt) || '—' }}</span>
           </div>
         </div>
@@ -115,41 +137,61 @@
               <span class="detail-label">确认时间</span>
               <span>{{ formatAt(engConfirmAt) || '—' }}</span>
             </div>
-            <div v-if="engConfirmed && engSelectedText" class="detail-row">
-              <span class="detail-label">当前工序</span>
-              <span>{{ engSelectedText }}</span>
+            <div class="detail-tip">
+              本处只展示工程「机型工艺流程图」；改工序请到工程模块。不写扫码卡控。
             </div>
-            <div v-if="focusStep.status === 'skipped'" class="detail-tip">
-              本单已有计划/加工单，仍可更改 MRS 工序；取消勾选后，现场过站不再卡该站。
-            </div>
-            <div v-else class="detail-tip">
-              勾选本单必须过的 MRS 工位（与现场过站同一套）。
-            </div>
-            <div v-if="engEditable || engConfirmed" class="eng-steps">
-              <div v-for="g in engGroups" :key="g.type_label" class="eng-group">
-                <div class="eng-group-title">{{ g.type_label }}</div>
-                <label v-for="d in g.items" :key="d.key" class="eng-step">
-                  <el-checkbox
-                    :model-value="boolStep(d.key)"
-                    :disabled="!engEditable"
-                    @update:model-value="(v: boolean) => setBoolStep(d.key, v)"
-                  >
-                    {{ d.label }}
-                  </el-checkbox>
-                </label>
+            <div class="eng-inline-editor">
+              <div v-if="!activeEditLine && engLines.length" class="eng-pick-row">
+                <span class="detail-label">选择料号</span>
+                <el-select
+                  :model-value="pickedLineId || undefined"
+                  placeholder="请选择要查看工序的料号"
+                  filterable
+                  style="width: 220px"
+                  @update:model-value="onPickLineId"
+                >
+                  <el-option
+                    v-for="ln in engLines"
+                    :key="ln.id"
+                    :label="ln.material_code || String(ln.id)"
+                    :value="Number(ln.id)"
+                  />
+                </el-select>
               </div>
+              <template v-if="activeEditLine">
+                <div class="eng-line-meta">
+                  <strong>{{ activeEditLine.material_code || '—' }}</strong>
+                  <span class="muted">机型工艺 · 只读</span>
+                </div>
+                <div v-loading="modelFlowLoading" class="model-flow-panel">
+                  <template v-if="modelFlowConfigured">
+                    <div class="model-flow-route" :title="modelFlow?.route_display || ''">
+                      {{ modelFlow?.route_display || '—' }}
+                    </div>
+                    <div class="model-flow-chips">
+                      <template v-for="(it, i) in modelFlowStepItems" :key="`biz-mf:${it.code}`">
+                        <span v-if="i" class="model-flow-arrow">→</span>
+                        <el-tag size="small" effect="plain">{{ it.label }}</el-tag>
+                      </template>
+                    </div>
+                  </template>
+                  <div v-else class="detail-tip">
+                    未配置机型工艺流程图
+                    <el-button link type="primary" @click="goEditModelFlow">去工程配置</el-button>
+                  </div>
+                </div>
+              </template>
             </div>
-            <div v-if="engEditable" class="step-ops">
-              <el-button type="primary" size="small" :loading="pushing === 'confirm_eng_process'" @click="onConfirmEng">
-                {{ engConfirmed ? '保存工序更改' : '核对工序' }}
+            <div v-if="engEditable && !engConfirmed" class="step-ops">
+              <el-button
+                type="primary"
+                size="small"
+                :loading="pushing === 'confirm_eng_process'"
+                @click="onConfirmEng"
+              >
+                核对生产工艺
               </el-button>
-              <span class="muted">
-                {{
-                  engConfirmed
-                    ? '改完点保存：未勾选的 W 站现场不能扫、也不卡控'
-                    : '勾选至少一道 MRS 工序后点核对，然后走齐套锁帐 / 生产计划'
-                }}
-              </span>
+              <span class="muted">确认节点完成；扫码仍按订单已存工序，与上方展示分离</span>
             </div>
           </template>
         </div>
@@ -199,12 +241,34 @@
           <div v-if="st.hint" class="flow-step-hint">{{ st.hint }}</div>
 
           <div v-if="st.key === 'sales_order'" class="step-detail">
+            <div class="detail-row detail-row-block">
+              <span class="detail-label">备注</span>
+              <div class="remark-edit">
+                <el-input
+                  v-model="soRemarkDraft"
+                  type="textarea"
+                  :rows="2"
+                  maxlength="512"
+                  show-word-limit
+                  placeholder="可编辑订单备注"
+                />
+                <el-button
+                  type="primary"
+                  size="small"
+                  :loading="remarkSaving"
+                  :disabled="soRemarkDraft.trim() === soRemarkSaved.trim()"
+                  @click="saveSoRemark"
+                >
+                  保存备注
+                </el-button>
+              </div>
+            </div>
             <div class="detail-row">
-              <span class="detail-label">确认人</span>
+              <span class="detail-label">提交人</span>
               <span>{{ soConfirmBy || '—' }}</span>
             </div>
             <div class="detail-row">
-              <span class="detail-label">确认时间</span>
+              <span class="detail-label">提交时间</span>
               <span>{{ formatAt(soConfirmAt) || '—' }}</span>
             </div>
           </div>
@@ -222,41 +286,61 @@
                 <span class="detail-label">确认时间</span>
                 <span>{{ formatAt(engConfirmAt) || '—' }}</span>
               </div>
-              <div v-if="engConfirmed && engSelectedText" class="detail-row">
-                <span class="detail-label">当前工序</span>
-                <span>{{ engSelectedText }}</span>
+              <div class="detail-tip">
+                本处只展示工程「机型工艺流程图」；改工序请到工程模块。不写扫码卡控。
               </div>
-              <div v-if="st.status === 'skipped'" class="detail-tip">
-                本单已有计划/加工单，仍可更改 MRS 工序；取消勾选后，现场过站不再卡该站。
-              </div>
-              <div v-else class="detail-tip">
-                勾选本单必须过的 MRS 工位（与现场过站同一套）。
-              </div>
-              <div v-if="engEditable || engConfirmed" class="eng-steps">
-                <div v-for="g in engGroups" :key="g.type_label" class="eng-group">
-                  <div class="eng-group-title">{{ g.type_label }}</div>
-                  <label v-for="d in g.items" :key="d.key" class="eng-step">
-                    <el-checkbox
-                      :model-value="boolStep(d.key)"
-                      :disabled="!engEditable"
-                      @update:model-value="(v: boolean) => setBoolStep(d.key, v)"
-                    >
-                      {{ d.label }}
-                    </el-checkbox>
-                  </label>
+              <div class="eng-inline-editor">
+                <div v-if="!activeEditLine && engLines.length" class="eng-pick-row">
+                  <span class="detail-label">选择料号</span>
+                  <el-select
+                    :model-value="pickedLineId || undefined"
+                    placeholder="请选择要查看工序的料号"
+                    filterable
+                    style="width: 220px"
+                    @update:model-value="onPickLineId"
+                  >
+                    <el-option
+                      v-for="ln in engLines"
+                      :key="ln.id"
+                      :label="ln.material_code || String(ln.id)"
+                      :value="Number(ln.id)"
+                    />
+                  </el-select>
                 </div>
+                <template v-if="activeEditLine">
+                  <div class="eng-line-meta">
+                    <strong>{{ activeEditLine.material_code || '—' }}</strong>
+                    <span class="muted">机型工艺 · 只读</span>
+                  </div>
+                  <div v-loading="modelFlowLoading" class="model-flow-panel">
+                    <template v-if="modelFlowConfigured">
+                      <div class="model-flow-route" :title="modelFlow?.route_display || ''">
+                        {{ modelFlow?.route_display || '—' }}
+                      </div>
+                      <div class="model-flow-chips">
+                        <template v-for="(it, i) in modelFlowStepItems" :key="`flow-mf:${it.code}`">
+                          <span v-if="i" class="model-flow-arrow">→</span>
+                          <el-tag size="small" effect="plain">{{ it.label }}</el-tag>
+                        </template>
+                      </div>
+                    </template>
+                    <div v-else class="detail-tip">
+                      未配置机型工艺流程图
+                      <el-button link type="primary" @click="goEditModelFlow">去工程配置</el-button>
+                    </div>
+                  </div>
+                </template>
               </div>
-              <div v-if="engEditable" class="step-ops">
-                <el-button type="primary" size="small" :loading="pushing === 'confirm_eng_process'" @click="onConfirmEng">
-                  {{ engConfirmed ? '保存工序更改' : '核对工序' }}
+              <div v-if="engEditable && !engConfirmed" class="step-ops">
+                <el-button
+                  type="primary"
+                  size="small"
+                  :loading="pushing === 'confirm_eng_process'"
+                  @click="onConfirmEng"
+                >
+                  核对生产工艺
                 </el-button>
-                <span class="muted">
-                  {{
-                    engConfirmed
-                      ? '改完点保存：未勾选的 W 站现场不能扫、也不卡控'
-                      : '勾选至少一道 MRS 工序后点核对，然后走齐套锁帐 / 生产计划'
-                  }}
-                </span>
+                <span class="muted">确认节点完成；扫码仍按订单已存工序，与上方展示分离</span>
               </div>
             </template>
           </div>
@@ -349,10 +433,18 @@ import {
   flowSeedQ,
   pushFlowStep,
   salesOrdersBindPath,
+  updateSalesOrderRemark,
+  type EngLineProcessSummary,
   type FlowAction,
   type FlowChain,
   type FlowKitting,
 } from '@/api/sales'
+import {
+  fetchProcessFlowCatalog,
+  lookupProcessFlow,
+  type ProcessFlow,
+  type ProcessFlowMajor,
+} from '@/api/processFlows'
 import { emitEmsDataChanged } from '@/composables/useEmsDataSync'
 import { downloadExcel } from '@/utils/exportExcel'
 
@@ -361,8 +453,14 @@ const props = withDefaults(
     soId: number
     /** 业务订单明细内嵌：财务/工程确认就地执行，不跳财务/工程页 */
     bizInline?: boolean
+    /** 订单进度点中的销售明细行：右侧聚焦这一料号机型图 */
+    focusLineId?: number
+    /** 行 id 对不上时用料号兜底匹配唯一一行 */
+    focusMaterialCode?: string
+    /** 点料号进入时切到工程工序节点（不弹窗） */
+    focusEngProcess?: boolean
   }>(),
-  { bizInline: false },
+  { bizInline: false, focusLineId: 0, focusMaterialCode: '', focusEngProcess: false },
 )
 const emit = defineEmits<{
   (e: 'updated'): void
@@ -449,10 +547,15 @@ const bizCars = computed((): BizCar[] => {
 })
 
 const focusBizKey = ref('')
+const focusBizTouched = ref(false)
 const focusStep = computed(() => bizSteps.value.find((s) => s.key === focusBizKey.value) || null)
+const soRemarkDraft = ref('')
+const soRemarkSaved = ref('')
+const remarkSaving = ref(false)
 
 function selectBizKey(key: string) {
   focusBizKey.value = key
+  focusBizTouched.value = true
 }
 
 function syncFocusBizKey() {
@@ -462,8 +565,11 @@ function syncFocusBizKey() {
     focusBizKey.value = ''
     return
   }
+  // 用户点过节点后，链刷新不抢焦点（方便在「录单」改备注）
+  if (focusBizTouched.value && focusBizKey.value && steps.some((s) => s.key === focusBizKey.value)) {
+    return
+  }
   const active = steps.find((s) => s.status === 'active')
-  // 链刷新后优先落到当前待确认；无 active 时保留用户点选
   if (active) {
     focusBizKey.value = active.key
     return
@@ -474,23 +580,225 @@ function syncFocusBizKey() {
 
 watch(bizSteps, () => syncFocusBizKey(), { immediate: true })
 
-const engDefs = computed(() => chain.value?.eng_process?.defs || [])
-const engGroups = computed(() => {
-  const groups: { type_label: string; items: typeof engDefs.value }[] = []
-  const map = new Map<string, { type_label: string; items: typeof engDefs.value }>()
-  for (const d of engDefs.value) {
-    const lab = d.type_label || '过站'
-    let g = map.get(lab)
-    if (!g) {
-      g = { type_label: lab, items: [] }
-      map.set(lab, g)
-      groups.push(g)
+function syncSoRemarkFromChain() {
+  const remark =
+    (chain.value?.so_confirm?.remark || '').trim() ||
+    (chain.value?.steps || []).find((s) => s.key === 'sales_order')?.detail?.remark ||
+    ''
+  const text = String(remark || '')
+  soRemarkDraft.value = text
+  soRemarkSaved.value = text
+}
+
+async function saveSoRemark() {
+  if (!props.soId) return
+  remarkSaving.value = true
+  try {
+    const d = await updateSalesOrderRemark(props.soId, soRemarkDraft.value)
+    const next = (d.remark || '').trim()
+    soRemarkDraft.value = next
+    soRemarkSaved.value = next
+    if (chain.value?.so_confirm) {
+      chain.value.so_confirm.remark = next
     }
-    g.items.push(d)
+    ElMessage.success('备注已保存')
+    emit('updated')
+    emitEmsDataChanged({ scope: 'sales-flow', soId: props.soId, source: 'remark' })
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '备注保存失败')
+  } finally {
+    remarkSaving.value = false
   }
-  return groups
+}
+
+/** 与本厂工艺路线一致（工艺表顺序） */
+const ENG_FLOW_ORDER = [
+  'smt_load',
+  'spi',
+  'smt_bind',
+  'smt',
+  'prep',
+  'dip_load',
+  'plugin',
+  'plugin_bind',
+  'pre_oven',
+  'post_oven',
+  'ict',
+  'post_solder',
+  'post_solder_bind',
+  'burn',
+  'ate',
+  'coating_load',
+  'coating_pre',
+  'coating_post',
+  'coating',
+  'qa',
+  'packing',
+  'pallet_pack',
+  'assy',
+  'assy_fct',
+  'assy_aging',
+  'assy_pack',
+  'assy_pallet',
+] as const
+const engDefs = computed(() => chain.value?.eng_process?.defs || [])
+const engFlowItems = computed(() => {
+  const rank = new Map(ENG_FLOW_ORDER.map((k, i) => [k, i]))
+  return [...engDefs.value].sort((a, b) => {
+    const ra = rank.has(a.key) ? (rank.get(a.key) as number) : 999
+    const rb = rank.has(b.key) ? (rank.get(b.key) as number) : 999
+    if (ra !== rb) return ra - rb
+    return String(a.key).localeCompare(String(b.key))
+  })
 })
+const engMultiLine = computed(() => Boolean(chain.value?.eng_process?.multi_line))
+const engLines = computed(() => chain.value?.eng_process?.lines || [])
 const engConfirmed = computed(() => Boolean(chain.value?.eng_process?.confirmed))
+
+const focusDisplayCode = computed(() => String(props.focusMaterialCode || '').trim())
+const hasFocusLine = computed(() => {
+  const lid = Number(props.focusLineId || 0)
+  return lid > 0 || !!focusDisplayCode.value
+})
+/** 点料号进入时只解析出这一行，绝不列出整单 */
+const focusLine = computed(() => {
+  const lid = Number(props.focusLineId || 0)
+  const code = focusDisplayCode.value.toUpperCase()
+  if (lid > 0) {
+    const byId = engLines.value.find((x) => Number(x.id) === lid)
+    if (byId) return byId
+  }
+  if (code) {
+    const hits = engLines.value.filter(
+      (x) => String(x.material_code || '').trim().toUpperCase() === code,
+    )
+    if (hits.length === 1) return hits[0]
+  }
+  return null
+})
+
+const pickedLineId = ref(0)
+const modelFlow = ref<ProcessFlow | null>(null)
+const modelFlowLoading = ref(false)
+const modelFlowSeq = ref(0)
+const flowCatalog = ref<ProcessFlowMajor[]>([])
+const modelFlowConfigured = computed(() => Number(modelFlow.value?.id || 0) > 0)
+const flowLabelMap = computed(() => {
+  const m = new Map<string, string>()
+  for (const g of flowCatalog.value) {
+    for (const s of g.steps || []) m.set(String(s.code || ''), String(s.label || s.code || ''))
+  }
+  return m
+})
+const modelFlowStepItems = computed(() =>
+  (modelFlow.value?.steps || []).map((code) => ({
+    code,
+    label: flowLabelMap.value.get(code) || code,
+  })),
+)
+
+async function ensureFlowCatalog() {
+  if (flowCatalog.value.length) return
+  try {
+    flowCatalog.value = await fetchProcessFlowCatalog()
+  } catch {
+    flowCatalog.value = []
+  }
+}
+
+async function loadModelFlowForLine(ln: EngLineProcessSummary | null | undefined) {
+  const seq = ++modelFlowSeq.value
+  modelFlow.value = null
+  const mc = String(ln?.material_code || '').trim()
+  const ic = String(chain.value?.customer_code || '').trim()
+  if (!mc || !ic) {
+    modelFlowLoading.value = false
+    return
+  }
+  modelFlowLoading.value = true
+  try {
+    await ensureFlowCatalog()
+    const flow = await lookupProcessFlow(ic, mc)
+    if (seq !== modelFlowSeq.value) return
+    // id=0 表示未配置，按未配置展示
+    modelFlow.value = Number(flow?.id || 0) > 0 ? flow : null
+  } catch {
+    if (seq !== modelFlowSeq.value) return
+    modelFlow.value = null
+  } finally {
+    if (seq === modelFlowSeq.value) modelFlowLoading.value = false
+  }
+}
+
+async function goEditModelFlow() {
+  const ic = String(chain.value?.customer_code || '').trim()
+  const mc = String(
+    activeEditLine.value?.material_code || props.focusMaterialCode || '',
+  ).trim()
+  if (!router.hasRoute('engineering-process-flows')) {
+    ElMessage.error('页面版本过旧，请按 Ctrl+F5 强制刷新后再试')
+    return
+  }
+  const query: Record<string, string> = {}
+  if (ic) query.internal_code = ic
+  if (mc) query.model_code = mc
+  try {
+    await router.push({ name: 'engineering-process-flows', query })
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e || '')
+    if (/No match found/i.test(msg)) {
+      ElMessage.error('页面版本过旧，请按 Ctrl+F5 强制刷新后再试')
+      return
+    }
+    ElMessage.error('无法打开机型工艺流程图，请从左侧菜单进入或强制刷新')
+  }
+}
+
+const activeEditLine = computed(() => {
+  if (focusLine.value) return focusLine.value
+  const pid = Number(pickedLineId.value || 0)
+  if (pid > 0) return engLines.value.find((x) => Number(x.id) === pid) || null
+  return null
+})
+
+function selectLineForModelFlow(ln: EngLineProcessSummary) {
+  const id = Number(ln.id || 0)
+  if (!(id > 0)) return false
+  pickedLineId.value = id
+  void loadModelFlowForLine(ln)
+  return true
+}
+
+function onPickLineId(raw: number | string) {
+  const id = Number(raw || 0)
+  const ln = engLines.value.find((x) => Number(x.id) === id)
+  if (!ln) return
+  selectLineForModelFlow(ln)
+}
+
+let focusLineOpenedFor: string | number = 0
+let inlineSeededFor: string | number = 0
+
+function syncInlineEditorFromFocus() {
+  const ln = focusLine.value || activeEditLine.value
+  if (!ln) return
+  const mark = Number(ln.id) || String(ln.material_code || '').trim()
+  if (inlineSeededFor === mark && pickedLineId.value === Number(ln.id)) return
+  inlineSeededFor = mark
+  selectLineForModelFlow(ln)
+}
+
+/** 点料号进入：切到工程工序节点，右侧只读展示该料号机型图（不弹窗） */
+function focusEngProcessFromLine() {
+  syncInlineEditorFromFocus()
+  if (!props.focusEngProcess) return
+  if (!hasFocusLine.value) return
+  const ln = focusLine.value
+  if (!ln) return
+  focusBizTouched.value = true
+  focusBizKey.value = 'eng_process'
+  focusLineOpenedFor = Number(ln.id) || String(ln.material_code || '').trim()
+}
 const engStep = computed(() => (chain.value?.steps || []).find((s) => s.key === 'eng_process'))
 const needEngConfirm = computed(() =>
   (chain.value?.next_actions || []).some((a) => a.code === 'confirm_eng_process'),
@@ -505,19 +813,29 @@ const engEditable = computed(() => {
 })
 const engConfirmBy = computed(() => (chain.value?.eng_process?.confirmed_by || '').trim())
 const engConfirmAt = computed(() => chain.value?.eng_process?.confirmed_at || '')
-const engSelectedText = computed(() => {
-  const labels = chain.value?.eng_process?.selected_labels || []
-  if (labels.length) return labels.join('、')
-  return (chain.value?.eng_process?.route_display || '').trim()
-})
 
 const soConfirmBy = computed(() => {
   const d = chain.value?.so_confirm
-  return (d?.confirmed_by || (chain.value?.steps || []).find((s) => s.key === 'sales_order')?.detail?.confirmed_by || '').trim()
+  const step = (chain.value?.steps || []).find((s) => s.key === 'sales_order')
+  return (
+    d?.finance_submitted_by ||
+    d?.confirmed_by ||
+    step?.detail?.finance_submitted_by ||
+    step?.detail?.confirmed_by ||
+    d?.created_by ||
+    ''
+  ).trim()
 })
 const soConfirmAt = computed(() => {
   const d = chain.value?.so_confirm
-  return d?.confirmed_at || (chain.value?.steps || []).find((s) => s.key === 'sales_order')?.detail?.confirmed_at || ''
+  const step = (chain.value?.steps || []).find((s) => s.key === 'sales_order')
+  return (
+    d?.finance_submitted_at ||
+    d?.confirmed_at ||
+    step?.detail?.finance_submitted_at ||
+    step?.detail?.confirmed_at ||
+    ''
+  )
 })
 
 const ACTION_STEP_HOMES: Record<string, string[]> = {
@@ -621,6 +939,17 @@ function syncDraftFromChain() {
   for (const [k, v] of Object.entries(steps)) {
     draftSteps[k] = Boolean(v)
   }
+  // 面别：以链上 smt_faces 为准；空数组 = 不选手动面（两面都灰）；旧单无字段才默认双面
+  if (draftSteps.smt && draftSteps.smt_face_t == null && draftSteps.smt_face_b == null) {
+    const faces = (chain.value?.eng_process as { smt_faces?: string[] } | undefined)?.smt_faces
+    if (Array.isArray(faces)) {
+      draftSteps.smt_face_t = faces.includes('T')
+      draftSteps.smt_face_b = faces.includes('B')
+    } else {
+      draftSteps.smt_face_t = true
+      draftSteps.smt_face_b = true
+    }
+  }
 }
 
 function boolStep(key: string) {
@@ -629,6 +958,25 @@ function boolStep(key: string) {
 
 function setBoolStep(key: string, v: boolean) {
   draftSteps[key] = Boolean(v)
+  if (key !== 'smt') return
+  // 勾 SMT 不再自动勾 T/B（机台计数，正规码后焊才贴）；取消 SMT 则清空面别
+  if (!v) {
+    draftSteps.smt_face_t = false
+    draftSteps.smt_face_b = false
+  }
+}
+
+function toggleEngChip(key: string) {
+  if (!engEditable.value) return
+  setBoolStep(key, !boolStep(key))
+}
+
+function setSmtFace(face: 'T' | 'B', v: boolean) {
+  if (!engEditable.value) return
+  const key = face === 'B' ? 'smt_face_b' : 'smt_face_t'
+  // 显式写 true/false；面别仅手工补扫提示，可不选
+  draftSteps[key] = Boolean(v)
+  if (v) draftSteps.smt = true
 }
 
 function isNavigateAction(code: string) {
@@ -744,6 +1092,10 @@ async function load() {
   try {
     chain.value = await fetchFlowChain(props.soId)
     syncDraftFromChain()
+    syncSoRemarkFromChain()
+    // 下一帧再开：等 defs/lines 就绪；只开 focus 那一行的工程工序（机型图只读）
+    await Promise.resolve()
+    focusEngProcessFromLine()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载流程失败')
   } finally {
@@ -761,11 +1113,13 @@ async function applyPushResult(res: {
   // 先用返回值立刻画一帧，再强制重拉，避免偶发旧链
   chain.value = res.chain
   syncDraftFromChain()
+  syncSoRemarkFromChain()
   emit('updated')
   emitEmsDataChanged({ scope: 'sales-flow', soId: props.soId, source: code })
   try {
     chain.value = await fetchFlowChain(props.soId)
     syncDraftFromChain()
+    syncSoRemarkFromChain()
   } catch {
     /* 保留 push 返回的 chain */
   }
@@ -777,7 +1131,7 @@ async function applyPushResult(res: {
     if (code === 'confirm_so') {
       try {
         await ElMessageBox.confirm(
-          '工程已确认本单。请在本火车头继续勾选 MRS 生产工艺并点「核对工序」。',
+          '工程已确认本单。请确认各料号扫码工序已在订单确认/工程设定中落库，再点「核对生产工艺」。',
           '下一步',
           { type: 'success', confirmButtonText: '知道了', showCancelButton: false },
         )
@@ -796,15 +1150,51 @@ async function applyPushResult(res: {
 
 async function onConfirmEng() {
   if (!props.soId) return
-  const anyOn = engDefs.value.some((d) => boolStep(d.key))
-  if (!anyOn) {
-    ElMessage.warning('请至少勾选一道 MRS 工序')
+  // 核对只确认各料号已保存工序；扫码按料号走，不再写整单并集
+  const lines = engLines.value
+  if (!lines.length) {
+    ElMessage.warning('无销售明细行')
+    return
+  }
+  const lineHasPlant = (ln: EngLineProcessSummary) => {
+    const steps = ln.process_steps || {}
+    return Object.entries(steps).some(
+      ([k, v]) => v === true && !String(k).endsWith('_scan_mode'),
+    )
+  }
+  const missing = lines.filter((ln) => !lineHasPlant(ln))
+  if (missing.length) {
+    ElMessage.warning(
+      '以下料号尚未落库扫码工序（请在订单确认/工程工序设定中配置，本页仅展示机型图）：' +
+        missing
+          .map((ln) => ln.material_code || String(ln.id))
+          .slice(0, 8)
+          .join('、'),
+    )
+    return
+  }
+  const plants = new Set<string>()
+  for (const ln of lines) {
+    for (const [k, v] of Object.entries(ln.process_steps || {})) {
+      const key = String(k).trim().toLowerCase()
+      if (v === true && key && !key.endsWith('_scan_mode')) plants.add(key)
+    }
+  }
+  if (!plants.size) {
+    ElMessage.warning('请至少为一个料号勾选一道细工序')
     return
   }
   pushing.value = 'confirm_eng_process'
   try {
-    const res = await pushFlowStep(props.soId, 'confirm_eng_process', { process_steps: { ...draftSteps } })
-    ElMessage.success(res.message || '工序已确认')
+    // 后端核对仍需一份站码入参做确认态；真正扫码路线按各料号细站同步
+    const process_steps: Record<string, boolean> = {}
+    for (const d of engDefs.value) {
+      process_steps[d.key] = plants.has(d.key)
+    }
+    process_steps.smt_face_t = false
+    process_steps.smt_face_b = false
+    const res = await pushFlowStep(props.soId, 'confirm_eng_process', { process_steps })
+    ElMessage.success(res.message || '已按各料号细工序核对')
     await applyPushResult(res, 'confirm_eng_process')
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '确认失败')
@@ -872,16 +1262,16 @@ async function offerPushHandoff(
         const cancelText = hasPo ? '去采购单' : hasWw ? '去委外单' : '稍后'
         const body =
           hasPo && hasWw
-            ? `${label}（含采购/委外）。下一步：去领料；取消可先跟采购单。`
+            ? `${label}（含采购/委外）。下一步：仓库发料；取消可先跟采购单。`
             : hasPo
-              ? `${label}（含采购单）。下一步：去领料确认发料；也可稍后打开采购单跟到货。`
+              ? `${label}（含采购单）。下一步：仓库发料；也可稍后打开采购单跟到货。`
               : hasWw
-                ? `${label}（含委外单）。下一步：去领料确认发料；也可先打开委外单。`
-                : `${label}。下一步：去领料确认发料。`
+                ? `${label}（含委外单）。下一步：仓库发料；也可先打开委外单。`
+                : `${label}。下一步：仓库发料。`
         try {
           await ElMessageBox.confirm(body, '下一步', {
             type: 'success',
-            confirmButtonText: '去领料',
+            confirmButtonText: '去发料',
             cancelButtonText: cancelText,
             distinguishCancelAndClose: true,
           })
@@ -956,22 +1346,14 @@ async function offerPushHandoff(
           cancelButtonText: '稍后',
         })
         pushWithSo('/warehouse/material-inbounds', [`q=${encodeURIComponent(soNo)}`])
-      } else if (nextCodes.includes('hint_pre_production')) {
-        await ElMessageBox.confirm('计划已确认，入库已汇合。下一步：预生产计划。', '下一步', {
-          type: 'success',
-          confirmButtonText: '去预生产',
-          cancelButtonText: '稍后',
-        })
-        pushWithSo('/planning/pre-production', [`q=${encodeURIComponent(soNo)}`])
-      } else if (nextCodes.includes('hint_mc_kitting')) {
-        await ElMessageBox.confirm('预生产已就绪。下一步：物料齐套锁帐。', '下一步', {
+      } else if (nextCodes.includes('hint_pre_production') || nextCodes.includes('hint_mc_kitting')) {
+        await ElMessageBox.confirm('入库已汇合。下一步：物料齐套锁帐。', '下一步', {
           type: 'success',
           confirmButtonText: '去齐套锁帐',
           cancelButtonText: '稍后',
         })
-        pushWithSo('/orders', [
+        pushWithSo('/planning/mc-workbench', [
           props.soId ? `so_id=${props.soId}` : '',
-          `open=kit`,
           soNo ? `q=${encodeURIComponent(soNo)}` : '',
         ])
       } else if (nextCodes.includes('push_purchase')) {
@@ -1002,13 +1384,13 @@ async function offerPushHandoff(
         ])
       } else if (nextCodes.includes('push_execute') || nextCodes.includes('push_production')) {
         try {
-          await ElMessageBox.confirm('计划已确认。下一步：去生产计划下推执行单。', '下一步', {
+          await ElMessageBox.confirm('计划已确认。下一步：去生产指挥台挂线下达。', '下一步', {
             type: 'success',
-            confirmButtonText: '看生产计划',
+            confirmButtonText: '去生产指挥台',
             cancelButtonText: '稍后',
             distinguishCancelAndClose: true,
           })
-          pushWithSo('/planning/production-plan', [
+          pushWithSo('/planning/pmc-schedule', [
             props.soId ? `so_id=${props.soId}` : '',
             soNo ? `q=${encodeURIComponent(soNo)}` : '',
           ])
@@ -1016,19 +1398,19 @@ async function offerPushHandoff(
           /* 稍后：留在本页，上方已有下推按钮 */
         }
       } else {
-        await ElMessageBox.confirm('计划已确认。下一步：可下推执行单，或先看生产计划。', '下一步', {
+        await ElMessageBox.confirm('计划已确认。下一步：可下推执行单，或先去生产指挥台。', '下一步', {
           type: 'success',
-          confirmButtonText: '看生产计划',
+          confirmButtonText: '去生产指挥台',
           cancelButtonText: '稍后',
         })
-        pushWithSo('/planning/production-plan', [
+        pushWithSo('/planning/pmc-schedule', [
           props.soId ? `so_id=${props.soId}` : '',
           soNo ? `q=${encodeURIComponent(soNo)}` : '',
         ])
       }
     } else if (code === 'confirm_so' && soNo) {
       await ElMessageBox.confirm(
-        '销售订单已核对通过。请在本页继续：勾选 MRS 生产工艺并点「核对工序」。',
+        '销售订单已核对通过。请在本页继续：勾选生产工艺（与全链路工序产出一致）并点「核对工序」。',
         '下一步',
         {
           type: 'success',
@@ -1040,7 +1422,7 @@ async function offerPushHandoff(
     } else if (code === 'confirm_eng_process' && soNo) {
       const nextCodes = (opts.chain?.next_actions || []).map((a) => a.code)
       if (nextCodes.includes('hint_mc_kitting')) {
-        await ElMessageBox.confirm('生产工艺已确认。下一步：物料齐套锁帐，再进 PMC 生产计划。', '下一步', {
+        await ElMessageBox.confirm('生产工艺已确认。下一步：物料齐套锁帐，再进生产指挥台。', '下一步', {
           type: 'success',
           confirmButtonText: '去齐套锁帐',
           cancelButtonText: '稍后',
@@ -1048,9 +1430,9 @@ async function offerPushHandoff(
         const act = (opts.chain?.next_actions || []).find((a) => a.code === 'hint_mc_kitting')
         if (act?.navigate) await router.push(act.navigate)
       } else if (nextCodes.includes('hint_production_plan')) {
-        await ElMessageBox.confirm('生产工艺已确认。下一步：PMC 生产计划。', '下一步', {
+        await ElMessageBox.confirm('生产工艺已确认。下一步：生产指挥台挂线下达。', '下一步', {
           type: 'success',
-          confirmButtonText: '去生产计划',
+          confirmButtonText: '去生产指挥台',
           cancelButtonText: '稍后',
         })
         const act = (opts.chain?.next_actions || []).find((a) => a.code === 'hint_production_plan')
@@ -1140,7 +1522,7 @@ function planPagePath() {
     props.soId ? `so_id=${props.soId}` : '',
     seed ? `q=${encodeURIComponent(seed)}` : '',
   ].filter(Boolean)
-  return `/planning/production-plan${parts.length ? `?${parts.join('&')}` : ''}`
+  return `/planning/pmc-schedule${parts.length ? `?${parts.join('&')}` : ''}`
 }
 
 function stepNav(key: string): string {
@@ -1212,7 +1594,7 @@ function stepNav(key: string): string {
     return act.navigate
   }
 
-  // 无 navigate 时：确认计划/下推类下一步，计划支线统一进生产计划
+  // 无 navigate 时：确认计划/下推类下一步，计划支线统一进排产计划
   const nextCodes = (chain.value?.next_actions || []).map((a) => a.code)
   if (
     ['purchase_plan', 'production_plan', 'outsource_plan', 'plan_empty', 'production_order'].includes(key) &&
@@ -1236,15 +1618,15 @@ function stepNav(key: string): string {
     bind_bom: props.soId
       ? salesOrdersBindPath(props.soId, chain.value?.order_category)
       : '/sales/orders/board',
-    plan_empty: '/planning/production-plan',
+    plan_empty: '/planning/pmc-schedule',
     purchase_plan: '/planning/purchase-plan',
-    production_plan: '/planning/production-plan',
+    production_plan: '/planning/pmc-schedule',
     outsource_plan: '/planning/outsource-plan',
     production_order: '/production/orders',
     material_inbound: '/warehouse/material-inbounds',
-    pre_production: '/planning/pre-production',
-    mc_kitting: '/orders?open=kit',
-    process_station: '/orders',
+    pre_production: '/planning/mc-workbench',
+    mc_kitting: '/planning/mc-workbench',
+    process_station: '/production/stations',
     material_issue: '/warehouse/material',
     fg_receipt: '/production/fg-receipt',
     sales_issue: '/shipping/issues',
@@ -1276,14 +1658,14 @@ function goDoc(d: { kind: string; id: number; no?: string }) {
   const map: Record<string, string> = {
     sales_order: '/sales/orders/board',
     purchase_plan: '/planning/purchase-plan',
-    production_plan: '/planning/production-plan',
+    production_plan: '/planning/pmc-schedule',
     outsource_plan: '/planning/outsource-plan',
     purchase_order: '/purchase/orders',
     production_order: '/production/orders',
     outsource_order: '/outsource/orders',
     material_inbound: '/warehouse/material-inbounds',
-    pre_production: '/planning/pre-production',
-    mc_kitting: '/orders?open=kit',
+    pre_production: '/planning/mc-workbench',
+    mc_kitting: '/planning/mc-workbench',
     prod_material: '/warehouse/material',
     fg_receipt: '/production/fg-receipt',
     sales_issue: '/shipping/issues',
@@ -1313,9 +1695,40 @@ function goDoc(d: { kind: string; id: number; no?: string }) {
 watch(
   () => props.soId,
   () => {
+    focusLineOpenedFor = 0
+    inlineSeededFor = 0
+    pickedLineId.value = 0
     void load()
   },
   { immediate: true },
+)
+
+watch(
+  () => [props.focusLineId, props.focusMaterialCode, props.focusEngProcess] as const,
+  () => {
+    focusLineOpenedFor = 0
+    inlineSeededFor = 0
+    focusEngProcessFromLine()
+  },
+)
+
+watch(
+  () => [engLines.value.length, focusLine.value?.id, engFlowItems.value.length] as const,
+  () => {
+    syncInlineEditorFromFocus()
+  },
+)
+
+watch(
+  () =>
+    [
+      chain.value?.customer_code || '',
+      activeEditLine.value?.id || 0,
+      activeEditLine.value?.material_code || '',
+    ] as const,
+  () => {
+    if (activeEditLine.value) void loadModelFlowForLine(activeEditLine.value)
+  },
 )
 
 defineExpose({ load, chain })
@@ -1442,6 +1855,20 @@ defineExpose({ load, chain })
   font-size: 12px;
   line-height: 1.7;
 }
+.detail-row-block {
+  align-items: flex-start;
+}
+.remark-edit {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+.remark-edit .el-textarea {
+  width: 100%;
+}
 .detail-tip {
   font-size: 12px;
   color: #92400e;
@@ -1450,6 +1877,72 @@ defineExpose({ load, chain })
   padding: 6px 8px;
   border-radius: 2px;
   line-height: 1.5;
+}
+.eng-inline-editor {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-blank);
+}
+.eng-pick-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.eng-check-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 8px 0;
+}
+.eng-line-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+.eng-line-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid #e5e7eb;
+  border-radius: 2px;
+  background: #fafafa;
+}
+.eng-line-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.eng-line-meta .muted {
+  font-size: 12px;
+  color: var(--erp-text-muted);
+}
+.model-flow-panel {
+  min-height: 48px;
+  margin-top: 6px;
+}
+.model-flow-route {
+  font-size: 12px;
+  color: var(--erp-text-muted);
+  margin-bottom: 8px;
+  word-break: break-all;
+}
+.model-flow-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.model-flow-arrow {
+  color: var(--erp-text-muted);
+  font-size: 12px;
 }
 .detail-label {
   width: 64px;
@@ -1464,31 +1957,96 @@ defineExpose({ load, chain })
   flex-wrap: wrap;
 }
 .eng-inline .eng-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 6px;
+  margin-top: 8px;
 }
-.eng-group-title {
-  font-size: 12px;
-  color: #888;
-  margin-bottom: 4px;
-}
-.eng-group {
+.eng-chip-flow {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 14px;
+  gap: 8px;
   align-items: center;
 }
-.eng-group .eng-group-title {
-  flex: 0 0 100%;
-  margin-bottom: 0;
-}
-.eng-step {
+.eng-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 0;
+  max-width: 100%;
+  border: 1px solid #dcdfe6;
+  border-radius: 999px;
+  background: #f5f7fa;
+  color: #909399;
+  overflow: hidden;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+.eng-chip.is-on {
+  background: #ecf5ff;
+  border-color: #409eff;
+  color: #1d4ed8;
+  box-shadow: 0 0 0 1px rgba(64, 158, 255, 0.12);
+}
+.eng-chip.is-smt.is-on {
+  padding-right: 4px;
+}
+.eng-chip.is-readonly {
+  cursor: default;
+}
+.eng-chip-main,
+.eng-face {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+.eng-chip-main {
+  padding: 7px 12px;
   font-size: 13px;
+  white-space: nowrap;
+}
+.eng-chip.is-on .eng-chip-main {
+  font-weight: 600;
+}
+.eng-chip-main:disabled,
+.eng-face:disabled {
+  cursor: default;
+}
+.eng-chip-faces {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  margin-right: 2px;
+  border-left: 1px solid rgba(64, 158, 255, 0.28);
+}
+.eng-face {
+  min-width: 26px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+  background: rgba(255, 255, 255, 0.72);
+}
+.eng-face.is-on {
+  color: #fff;
+  background: #409eff;
+}
+.eng-face:not(:disabled):hover {
+  filter: brightness(0.97);
+}
+.eng-chip:not(.is-readonly):not(.is-on):hover {
+  border-color: #c0c4cc;
+  color: #606266;
+  background: #eef1f6;
+}
+.eng-chip.is-on:not(.is-readonly):hover {
+  border-color: #337ecc;
 }
 .eng-sub {
   width: 110px;

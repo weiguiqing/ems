@@ -1,0 +1,1460 @@
+{
+  "root": "\\\\192.168.0.10\\惠州景立创资材部文件\\条码打印记录",
+  "folders": {
+    "景立创条码": {
+      "path": "\\\\192.168.0.10\\惠州景立创资材部文件\\条码打印记录\\景立创条码",
+      "exists": true,
+      "files": [
+        {
+          "file": "A037 条码打印记录.xlsx",
+          "machine": "A037",
+          "source_type": "jlc_print",
+          "size": 2879053,
+          "mtime": 1795178774.651928,
+          "db_rows": 309,
+          "db_key": [
+            "jlc_print",
+            "A037",
+            "A037 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A061 条码打印记录.xlsx",
+          "machine": "A061",
+          "source_type": "jlc_print",
+          "size": 111193,
+          "mtime": 1795175091.2177188,
+          "db_rows": 511,
+          "db_key": [
+            "jlc_print",
+            "A061",
+            "A061 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A095 条码打印记录.xlsx",
+          "machine": "A095",
+          "source_type": "jlc_print",
+          "size": 11584,
+          "mtime": 1782722037.2767253,
+          "db_rows": 6,
+          "db_key": [
+            "jlc_print",
+            "A095",
+            "A095 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A096 条码打印记录.xlsx",
+          "machine": "A096",
+          "source_type": "jlc_print",
+          "size": 13147,
+          "mtime": 1779527406.8602726,
+          "db_rows": 24,
+          "db_key": [
+            "jlc_print",
+            "A096",
+            "A096 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A103 条码打印记录.xlsx",
+          "machine": "A103",
+          "source_type": "jlc_print",
+          "size": 2687545,
+          "mtime": 1795222606.631008,
+          "db_rows": 251,
+          "db_key": [
+            "jlc_print",
+            "A103",
+            "A103 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A112 条码打印记录.xlsx",
+          "machine": "A112",
+          "source_type": "jlc_print",
+          "size": 13696,
+          "mtime": 1791793513.2441654,
+          "db_rows": 32,
+          "db_key": [
+            "jlc_print",
+            "A112",
+            "A112 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A114 条码打印记录.xlsx",
+          "machine": "A114",
+          "source_type": "jlc_print",
+          "size": 11016,
+          "mtime": 1786513685.7552717,
+          "db_rows": 2,
+          "db_key": [
+            "jlc_print",
+            "A114",
+            "A114 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A122 条码打印记录-仓库打.xlsx",
+          "machine": "A122",
+          "source_type": "jlc_print",
+          "size": 12527,
+          "mtime": 1787657832.3032942,
+          "db_rows": 15,
+          "db_key": [
+            "jlc_print",
+            "A122",
+            "A122 条码打印记录-仓库打.xlsx"
+          ]
+        },
+        {
+          "file": "A129 条码打印记录.xlsx",
+          "machine": "A129",
+          "source_type": "jlc_print",
+          "size": 14438,
+          "mtime": 1788595895.4183483,
+          "db_rows": 44,
+          "db_key": [
+            "jlc_print",
+            "A129",
+            "A129 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A130 条码打印记录.xlsx",
+          "machine": "A130",
+          "source_type": "jlc_print",
+          "size": 14291,
+          "mtime": 1789643296.434848,
+          "db_rows": 39,
+          "db_key": [
+            "jlc_print",
+            "A130",
+            "A130 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A131 条码打印记录(组装整机）.xlsx",
+          "machine": "A131",
+          "source_type": "jlc_print",
+          "size": 12758,
+          "mtime": 1793086614.409694,
+          "db_rows": 4,
+          "db_key": [
+            "jlc_print",
+            "A131",
+            "A131 条码打印记录(组装整机）.xlsx"
+          ]
+        },
+        {
+          "file": "A131 条码打印记录.xlsx",
+          "machine": "A131",
+          "source_type": "jlc_print",
+          "size": 32072,
+          "mtime": 1795145229.322016,
+          "db_rows": 189,
+          "db_key": [
+            "jlc_print",
+            "A131",
+            "A131 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A132 条码打印记录 (组装整机）.xlsx",
+          "machine": "A132",
+          "source_type": "jlc_print",
+          "size": 12821,
+          "mtime": 1782955135.1302292,
+          "db_rows": 3,
+          "db_key": [
+            "jlc_print",
+            "A132",
+            "A132 条码打印记录 (组装整机）.xlsx"
+          ]
+        },
+        {
+          "file": "A132 条码打印记录.xlsx",
+          "machine": "A132",
+          "source_type": "jlc_print",
+          "size": 15689,
+          "mtime": 1792494390.5386257,
+          "db_rows": 36,
+          "db_key": [
+            "jlc_print",
+            "A132",
+            "A132 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A135 条码打印记录.xlsx",
+          "machine": "A135",
+          "source_type": "jlc_print",
+          "size": 12097,
+          "mtime": 1791171165.1739032,
+          "db_rows": 8,
+          "db_key": [
+            "jlc_print",
+            "A135",
+            "A135 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A136 条码打印记录.xlsx",
+          "machine": "A136",
+          "source_type": "jlc_print",
+          "size": 13484,
+          "mtime": 1794904795.1280777,
+          "db_rows": 2,
+          "db_key": [
+            "jlc_print",
+            "A136",
+            "A136 条码打印记录.xlsx"
+          ]
+        },
+        {
+          "file": "A139 条码打印记录（高温碳带打印）.xlsx",
+          "machine": "A139",
+          "source_type": "jlc_print",
+          "size": 18920,
+          "mtime": 1795225762.2509367,
+          "db_rows": 56,
+          "db_key": [
+            "jlc_print",
+            "A139",
+            "A139 条码打印记录（高温碳带打印）.xlsx"
+          ]
+        },
+        {
+          "file": "景立创条码打印记录5-22.xlsx",
+          "machine": "UNKNOWN",
+          "source_type": "jlc_print",
+          "size": 43072,
+          "mtime": 1788403851.5360026,
+          "db_rows": 320,
+          "db_key": [
+            "jlc_print",
+            "UNKNOWN",
+            "景立创条码打印记录5-22.xlsx"
+          ]
+        }
+      ]
+    },
+    "客供条码": {
+      "path": "\\\\192.168.0.10\\惠州景立创资材部文件\\条码打印记录\\客供条码",
+      "exists": true,
+      "files": [
+        {
+          "file": "A084 条码记录.xlsx",
+          "machine": "A084",
+          "source_type": "customer_supply",
+          "size": 13101,
+          "mtime": 1794539725.3701441,
+          "db_rows": 32,
+          "db_key": [
+            "customer_supply",
+            "A084",
+            "A084 条码记录.xlsx"
+          ]
+        },
+        {
+          "file": "A097 条码记录.xlsx",
+          "machine": "A097",
+          "source_type": "customer_supply",
+          "size": 14462,
+          "mtime": 1788513430.98809,
+          "db_rows": 24,
+          "db_key": [
+            "customer_supply",
+            "A097",
+            "A097 条码记录.xlsx"
+          ]
+        },
+        {
+          "file": "A118 条码记录.xlsx",
+          "machine": "A118",
+          "source_type": "customer_supply",
+          "size": 14134,
+          "mtime": 1793688781.173338,
+          "db_rows": 31,
+          "db_key": [
+            "customer_supply",
+            "A118",
+            "A118 条码记录.xlsx"
+          ]
+        }
+      ]
+    }
+  },
+  "problems": [
+    {
+      "level": "info",
+      "kind": "file_data_quality",
+      "source_type": "jlc_print",
+      "machine": "A061",
+      "file": "A061 条码打印记录.xlsx",
+      "rows": 511,
+      "no_range": 0,
+      "bad_range": 0,
+      "no_po": 2,
+      "parent_only_po80": 0,
+      "parent_samples": [],
+      "no_range_samples": [],
+      "msg": "jlc_print/A061/A061 条码打印记录.xlsx 共511行：无订单号=2"
+    },
+    {
+      "level": "warn",
+      "kind": "file_data_quality",
+      "source_type": "jlc_print",
+      "machine": "UNKNOWN",
+      "file": "景立创条码打印记录5-22.xlsx",
+      "rows": 320,
+      "no_range": 320,
+      "bad_range": 0,
+      "no_po": 0,
+      "parent_only_po80": 0,
+      "parent_samples": [],
+      "no_range_samples": [
+        {
+          "id": 1581,
+          "purchase": "YB22-PO08-2601300001",
+          "order": "YB22-PO08-2601300001",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1582,
+          "purchase": "YB22-PO08-2602110002",
+          "order": "YB22-PO08-2602110002",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1583,
+          "purchase": "YB22-PO08-2602110001",
+          "order": "YB22-PO08-2602110001",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1584,
+          "purchase": "YB22-PO08-2602110003",
+          "order": "YB22-PO08-2602110003",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1585,
+          "purchase": "YB22-PO08-2602110003",
+          "order": "YB22-PO08-2602110003",
+          "msg": "无起始序列号"
+        }
+      ],
+      "msg": "jlc_print/UNKNOWN/景立创条码打印记录5-22.xlsx 共320行：无流水(no_range)=320"
+    },
+    {
+      "level": "warn",
+      "kind": "file_data_quality",
+      "source_type": "jlc_print",
+      "machine": "A037",
+      "file": "A037 条码打印记录.xlsx",
+      "rows": 309,
+      "no_range": 8,
+      "bad_range": 0,
+      "no_po": 0,
+      "parent_only_po80": 0,
+      "parent_samples": [],
+      "no_range_samples": [
+        {
+          "id": 794,
+          "purchase": "WW202611030028",
+          "order": "WW202611030028",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 519,
+          "purchase": "WW202601150001",
+          "order": "WW202601150001",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 523,
+          "purchase": "WW202601150005",
+          "order": "WW202601150005",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 518,
+          "purchase": "WW202601150001",
+          "order": "WW202601150001",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 788,
+          "purchase": "WW202611030009",
+          "order": "WW202611030009",
+          "msg": "无起始序列号"
+        }
+      ],
+      "msg": "jlc_print/A037/A037 条码打印记录.xlsx 共309行：无流水(no_range)=8"
+    },
+    {
+      "level": "warn",
+      "kind": "file_data_quality",
+      "source_type": "jlc_print",
+      "machine": "A103",
+      "file": "A103 条码打印记录.xlsx",
+      "rows": 251,
+      "no_range": 1,
+      "bad_range": 0,
+      "no_po": 2,
+      "parent_only_po80": 148,
+      "parent_samples": [
+        {
+          "id": 918,
+          "purchase": "PO80-260811004",
+          "order": "PO80-260811004",
+          "seq": "315404004.S002489.2608310001-315404004.S002489.2608310519"
+        },
+        {
+          "id": 952,
+          "purchase": "PO80-260811003",
+          "order": "PO80-260811003",
+          "seq": "315401774.S002489.2609230001-315401774.S002489.2609233003"
+        },
+        {
+          "id": 1969,
+          "purchase": "PO80-261029001",
+          "order": "PO80-261029001",
+          "seq": "315404111.S002489.2611190001-315404111.S002489.2611190800"
+        },
+        {
+          "id": 1970,
+          "purchase": "PO80-261029001",
+          "order": "PO80-261029001",
+          "seq": "315404102.S002489.2611190001-315404102.S002489.2611191000"
+        },
+        {
+          "id": 1971,
+          "purchase": "PO80-261029001",
+          "order": "PO80-261029001",
+          "seq": "315404104.S002489.2611190001-315404104.S002489.2611191000"
+        }
+      ],
+      "no_range_samples": [
+        {
+          "id": 862,
+          "purchase": "YB22-PO08-2604210003",
+          "order": "YB22-PO08-2604210003",
+          "msg": "无起始序列号"
+        }
+      ],
+      "msg": "jlc_print/A103/A103 条码打印记录.xlsx 共251行：无流水(no_range)=1；无订单号=2；仅母单号PO80=148"
+    },
+    {
+      "level": "info",
+      "kind": "file_data_quality",
+      "source_type": "jlc_print",
+      "machine": "A131",
+      "file": "A131 条码打印记录.xlsx",
+      "rows": 189,
+      "no_range": 0,
+      "bad_range": 0,
+      "no_po": 1,
+      "parent_only_po80": 0,
+      "parent_samples": [],
+      "no_range_samples": [],
+      "msg": "jlc_print/A131/A131 条码打印记录.xlsx 共189行：无订单号=1"
+    },
+    {
+      "level": "warn",
+      "kind": "file_data_quality",
+      "source_type": "jlc_print",
+      "machine": "A130",
+      "file": "A130 条码打印记录.xlsx",
+      "rows": 39,
+      "no_range": 3,
+      "bad_range": 0,
+      "no_po": 0,
+      "parent_only_po80": 0,
+      "parent_samples": [],
+      "no_range_samples": [
+        {
+          "id": 1191,
+          "purchase": "MRPD32723",
+          "order": "MRPD32723",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1192,
+          "purchase": "MRPD32723",
+          "order": "MRPD32723",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1193,
+          "purchase": "MRPD32723",
+          "order": "MRPD32723",
+          "msg": "无起始序列号"
+        }
+      ],
+      "msg": "jlc_print/A130/A130 条码打印记录.xlsx 共39行：无流水(no_range)=3"
+    },
+    {
+      "level": "warn",
+      "kind": "file_data_quality",
+      "source_type": "customer_supply",
+      "machine": "A084",
+      "file": "A084 条码记录.xlsx",
+      "rows": 32,
+      "no_range": 32,
+      "bad_range": 0,
+      "no_po": 0,
+      "parent_only_po80": 0,
+      "parent_samples": [],
+      "no_range_samples": [
+        {
+          "id": 1783,
+          "purchase": "JW315",
+          "order": "JW315",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1790,
+          "purchase": "JW315",
+          "order": "JW315",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1800,
+          "purchase": "JW319",
+          "order": "JW319",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1801,
+          "purchase": "JW319",
+          "order": "JW319",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1802,
+          "purchase": "JW323",
+          "order": "JW323",
+          "msg": "无起始序列号"
+        }
+      ],
+      "msg": "customer_supply/A084/A084 条码记录.xlsx 共32行：无流水(no_range)=32"
+    },
+    {
+      "level": "warn",
+      "kind": "file_data_quality",
+      "source_type": "customer_supply",
+      "machine": "A118",
+      "file": "A118 条码记录.xlsx",
+      "rows": 31,
+      "no_range": 20,
+      "bad_range": 0,
+      "no_po": 7,
+      "parent_only_po80": 0,
+      "parent_samples": [],
+      "no_range_samples": [
+        {
+          "id": 1844,
+          "purchase": "MBK2026070130",
+          "order": "MBK2026070130",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1846,
+          "purchase": "MBK202607148231",
+          "order": "MBK202607148231",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1848,
+          "purchase": "MBK202607148231",
+          "order": "MBK202607148231",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1849,
+          "purchase": "MBK202607148231",
+          "order": "MBK202607148231",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1850,
+          "purchase": "MBK202607148231",
+          "order": "MBK202607148231",
+          "msg": "无起始序列号"
+        }
+      ],
+      "msg": "customer_supply/A118/A118 条码记录.xlsx 共31行：无流水(no_range)=20；无订单号=7"
+    },
+    {
+      "level": "warn",
+      "kind": "file_data_quality",
+      "source_type": "customer_supply",
+      "machine": "A097",
+      "file": "A097 条码记录.xlsx",
+      "rows": 24,
+      "no_range": 5,
+      "bad_range": 0,
+      "no_po": 0,
+      "parent_only_po80": 0,
+      "parent_samples": [],
+      "no_range_samples": [
+        {
+          "id": 1827,
+          "purchase": "KW-PR-2604022",
+          "order": "KW-PR-2604022",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1814,
+          "purchase": "KW-PR-2605014",
+          "order": "KW-PR-2605014",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1816,
+          "purchase": "KW-PR-2604002",
+          "order": "KW-PR-2604002",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1817,
+          "purchase": "KW-PR-2605013",
+          "order": "KW-PR-2605013",
+          "msg": "无起始序列号"
+        },
+        {
+          "id": 1832,
+          "purchase": "KW-PR-2604022",
+          "order": "KW-PR-2604022",
+          "msg": "无起始序列号"
+        }
+      ],
+      "msg": "customer_supply/A097/A097 条码记录.xlsx 共24行：无流水(no_range)=5"
+    },
+    {
+      "level": "info",
+      "kind": "file_data_quality",
+      "source_type": "jlc_print",
+      "machine": "A131",
+      "file": "A131 条码打印记录(组装整机）.xlsx",
+      "rows": 4,
+      "no_range": 0,
+      "bad_range": 0,
+      "no_po": 1,
+      "parent_only_po80": 0,
+      "parent_samples": [],
+      "no_range_samples": [],
+      "msg": "jlc_print/A131/A131 条码打印记录(组装整机）.xlsx 共4行：无订单号=1"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WW202605080003",
+        "WW202606040001"
+      ],
+      "overlap_count": 9,
+      "samples": [
+        {
+          "prefix": "2101",
+          "a": "WW202605080003[825-825] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202606040001[825-825] file=A129 条码打印记录.xlsx machine=A129"
+        },
+        {
+          "prefix": "2101",
+          "a": "WW202605080003[827-827] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202606040001[827-827] file=A129 条码打印记录.xlsx machine=A129"
+        },
+        {
+          "prefix": "2101",
+          "a": "WW202605080003[828-828] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202606040001[828-828] file=A129 条码打印记录.xlsx machine=A129"
+        },
+        {
+          "prefix": "2101",
+          "a": "WW202605080003[829-829] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202606040001[829-829] file=A129 条码打印记录.xlsx machine=A129"
+        },
+        {
+          "prefix": "2101",
+          "a": "WW202605080003[830-830] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202606040001[830-830] file=A129 条码打印记录.xlsx machine=A129"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WW202605080003 ↔ WW202606040001（9处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WW202605080001",
+        "WW202607070001"
+      ],
+      "overlap_count": 8,
+      "samples": [
+        {
+          "prefix": "2101",
+          "a": "WW202605080001[871-871] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202607070001[871-871] file=A129 条码打印记录.xlsx machine=A129"
+        },
+        {
+          "prefix": "2101",
+          "a": "WW202605080001[872-872] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202607070001[872-872] file=A129 条码打印记录.xlsx machine=A129"
+        },
+        {
+          "prefix": "2101",
+          "a": "WW202605080001[875-875] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202607070001[875-875] file=A129 条码打印记录.xlsx machine=A129"
+        },
+        {
+          "prefix": "2101",
+          "a": "WW202605080001[876-876] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202607070001[876-876] file=A129 条码打印记录.xlsx machine=A129"
+        },
+        {
+          "prefix": "2101",
+          "a": "WW202605080001[935-935] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202607070001[935-935] file=A129 条码打印记录.xlsx machine=A129"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WW202605080001 ↔ WW202607070001（8处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "MRPD033142",
+        "MRPD033373"
+      ],
+      "overlap_count": 3,
+      "samples": [
+        {
+          "prefix": "02021355JFF",
+          "a": "MRPD033142[0-0] file=A130 条码打印记录.xlsx machine=A130",
+          "b": "MRPD033373[0-0] file=A130 条码打印记录.xlsx machine=A130"
+        },
+        {
+          "prefix": "02021357JFF",
+          "a": "MRPD033142[0-0] file=A130 条码打印记录.xlsx machine=A130",
+          "b": "MRPD033373[0-0] file=A130 条码打印记录.xlsx machine=A130"
+        },
+        {
+          "prefix": "02021358JFF",
+          "a": "MRPD033142[0-0] file=A130 条码打印记录.xlsx machine=A130",
+          "b": "MRPD033373[0-0] file=A130 条码打印记录.xlsx machine=A130"
+        }
+      ],
+      "msg": "区间重叠且订单不同：MRPD033142 ↔ MRPD033373（3处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "MRPD033788",
+        "MRPD034133"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "02020063JFH",
+          "a": "MRPD033788[0-0] file=A130 条码打印记录.xlsx machine=A130",
+          "b": "MRPD034133[0-0] file=A130 条码打印记录.xlsx machine=A130"
+        }
+      ],
+      "msg": "区间重叠且订单不同：MRPD033788 ↔ MRPD034133（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WW202608060010",
+        "WW202608190005"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "03.03.0428.26080",
+          "a": "WW202608060010[1-1020] file=A037 条码打印记录.xlsx machine=A037",
+          "b": "WW202608190005[105-307] file=A037 条码打印记录.xlsx machine=A037"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WW202608060010 ↔ WW202608190005（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WW202611030024-2",
+        "WW202611030028"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "03.03.0428.26110",
+          "a": "WW202611030024-2[1-2370] file=manual machine=",
+          "b": "WW202611030028[1-2375] file=A037 条码打印记录.xlsx machine=A037"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WW202611030024-2 ↔ WW202611030028（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WW202608060010",
+        "WW202608190009"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "03.03.0430.26080",
+          "a": "WW202608060010[1-1020] file=A037 条码打印记录.xlsx machine=A037",
+          "b": "WW202608190009[150-202] file=A037 条码打印记录.xlsx machine=A037"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WW202608060010 ↔ WW202608190009（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WW202603280001",
+        "WW202604290002"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "2101",
+          "a": "WW202603280001[386-386] file=A129 条码打印记录.xlsx machine=A129",
+          "b": "WW202604290002[386-386] file=A129 条码打印记录.xlsx machine=A129"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WW202603280001 ↔ WW202604290002（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "ZHNY013806",
+        "ZHNY016281"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "B14062269 2606110",
+          "a": "ZHNY013806[1-160] file=A061 条码打印记录.xlsx machine=A061",
+          "b": "ZHNY016281[1-102] file=A061 条码打印记录.xlsx machine=A061"
+        }
+      ],
+      "msg": "区间重叠且订单不同：ZHNY013806 ↔ ZHNY016281（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260402-00002",
+        "WWJGD-20260402-00003"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260504",
+          "a": "WWJGD-20260402-00003[0-104] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260402-00002[1-1] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260402-00002 ↔ WWJGD-20260402-00003（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260320-00006",
+        "WWJGD-20260320-00007"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260509",
+          "a": "WWJGD-20260320-00007[1-1] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260320-00006[1-1] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260320-00006 ↔ WWJGD-20260320-00007（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260320-00005",
+        "WWJGD-20260320-00007"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260509",
+          "a": "WWJGD-20260320-00007[1-1] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260320-00005[1-1] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260320-00005 ↔ WWJGD-20260320-00007（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260320-00003",
+        "WWJGD-20260320-00007"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260509",
+          "a": "WWJGD-20260320-00007[1-1] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260320-00003[1-1] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260320-00003 ↔ WWJGD-20260320-00007（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260320-00005",
+        "WWJGD-20260320-00006"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260509",
+          "a": "WWJGD-20260320-00006[1-1] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260320-00005[1-1] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260320-00005 ↔ WWJGD-20260320-00006（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260320-00003",
+        "WWJGD-20260320-00006"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260509",
+          "a": "WWJGD-20260320-00006[1-1] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260320-00003[1-1] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260320-00003 ↔ WWJGD-20260320-00006（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260320-00003",
+        "WWJGD-20260320-00005"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260509",
+          "a": "WWJGD-20260320-00005[1-1] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260320-00003[1-1] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260320-00003 ↔ WWJGD-20260320-00005（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260407-00005",
+        "WWJGD-20260407-00006"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260528",
+          "a": "WWJGD-20260407-00005[1-1020] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260407-00006[1-1052] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260407-00005 ↔ WWJGD-20260407-00006（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260407-00002",
+        "WWJGD-20260420-00002"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260601",
+          "a": "WWJGD-20260407-00002[1-1040] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260420-00002[1-1] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260407-00002 ↔ WWJGD-20260420-00002（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260403-00002",
+        "WWJGD-20260403-00004"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260602",
+          "a": "WWJGD-20260403-00004[1-1844] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260403-00002[1-1832] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260403-00002 ↔ WWJGD-20260403-00004（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260403-00001",
+        "WWJGD-20260403-00004"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260602",
+          "a": "WWJGD-20260403-00004[1-1844] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260403-00001[1-1820] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260403-00001 ↔ WWJGD-20260403-00004（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260403-00004",
+        "WWJGD-20260420-00003"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260602",
+          "a": "WWJGD-20260403-00004[1-1844] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260420-00003[1-1524] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260403-00004 ↔ WWJGD-20260420-00003（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260403-00004",
+        "WWJGD-20260421-00010"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260602",
+          "a": "WWJGD-20260403-00004[1-1844] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260421-00010[1-1020] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260403-00004 ↔ WWJGD-20260421-00010（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260403-00001",
+        "WWJGD-20260403-00002"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260602",
+          "a": "WWJGD-20260403-00002[1-1832] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260403-00001[1-1820] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260403-00001 ↔ WWJGD-20260403-00002（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260403-00002",
+        "WWJGD-20260420-00003"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260602",
+          "a": "WWJGD-20260403-00002[1-1832] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260420-00003[1-1524] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260403-00002 ↔ WWJGD-20260420-00003（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260403-00002",
+        "WWJGD-20260421-00010"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260602",
+          "a": "WWJGD-20260403-00002[1-1832] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260421-00010[1-1020] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260403-00002 ↔ WWJGD-20260421-00010（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260403-00001",
+        "WWJGD-20260420-00003"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260602",
+          "a": "WWJGD-20260403-00001[1-1820] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260420-00003[1-1524] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260403-00001 ↔ WWJGD-20260420-00003（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260403-00001",
+        "WWJGD-20260421-00010"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260602",
+          "a": "WWJGD-20260403-00001[1-1820] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260421-00010[1-1020] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260403-00001 ↔ WWJGD-20260421-00010（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260420-00003",
+        "WWJGD-20260421-00010"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260602",
+          "a": "WWJGD-20260420-00003[1-1524] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260421-00010[1-1020] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260420-00003 ↔ WWJGD-20260421-00010（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260329-00004",
+        "WWJGD-20260329-00005"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-2606020",
+          "a": "WWJGD-20260329-00005[1-520] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260329-00004[1-520] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260329-00004 ↔ WWJGD-20260329-00005（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260329-00005",
+        "WWJGD-20260406-00002"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-2606020",
+          "a": "WWJGD-20260329-00005[1-520] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260406-00002[3-770] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260329-00005 ↔ WWJGD-20260406-00002（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260329-00004",
+        "WWJGD-20260406-00002"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-2606020",
+          "a": "WWJGD-20260329-00004[1-520] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260406-00002[3-770] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260329-00004 ↔ WWJGD-20260406-00002（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260407-00004",
+        "WWJGD-20260420-00001"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260603",
+          "a": "WWJGD-20260420-00001[1-1695] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260407-00004[1-1040] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260407-00004 ↔ WWJGD-20260420-00001（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260420-00001",
+        "WWJGD-20260421-00003"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260603",
+          "a": "WWJGD-20260420-00001[1-1695] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260421-00003[1-1036] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260420-00001 ↔ WWJGD-20260421-00003（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260420-00001",
+        "WWJGD-20260421-00001"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260603",
+          "a": "WWJGD-20260420-00001[1-1695] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260421-00001[1-1030] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260420-00001 ↔ WWJGD-20260421-00001（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260407-00004",
+        "WWJGD-20260421-00003"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260603",
+          "a": "WWJGD-20260407-00004[1-1040] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260421-00003[1-1036] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260407-00004 ↔ WWJGD-20260421-00003（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260407-00004",
+        "WWJGD-20260421-00001"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260603",
+          "a": "WWJGD-20260407-00004[1-1040] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260421-00001[1-1030] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260407-00004 ↔ WWJGD-20260421-00001（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260421-00001",
+        "WWJGD-20260421-00003"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260603",
+          "a": "WWJGD-20260421-00003[1-1036] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260421-00001[1-1030] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260421-00001 ↔ WWJGD-20260421-00003（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260425-00002",
+        "WWJGD-20260514-00004"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260606",
+          "a": "WWJGD-20260425-00002[1-3036] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260514-00004[1-2080] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260425-00002 ↔ WWJGD-20260514-00004（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260425-00002",
+        "WWJGD-20260514-00005"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260606",
+          "a": "WWJGD-20260425-00002[1-3036] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260514-00005[1-2030] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260425-00002 ↔ WWJGD-20260514-00005（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "range_overlap_multi_order",
+      "orders": [
+        "WWJGD-20260514-00004",
+        "WWJGD-20260514-00005"
+      ],
+      "overlap_count": 1,
+      "samples": [
+        {
+          "prefix": "GL-260606",
+          "a": "WWJGD-20260514-00004[1-2080] file=A131 条码打印记录.xlsx machine=A131",
+          "b": "WWJGD-20260514-00005[1-2030] file=A131 条码打印记录.xlsx machine=A131"
+        }
+      ],
+      "msg": "区间重叠且订单不同：WWJGD-20260514-00004 ↔ WWJGD-20260514-00005（1处）"
+    },
+    {
+      "level": "error",
+      "kind": "print_vs_scan_mismatch",
+      "print_order": "WW202611030028",
+      "scan_order": "WW202611030024-2",
+      "board_count": 330,
+      "from_files": [
+        {
+          "file": "A037/A037 条码打印记录.xlsx",
+          "n": 330
+        }
+      ],
+      "samples": [
+        "03.03.0428.261100121",
+        "03.03.0428.261100177",
+        "03.03.0428.261100088",
+        "03.03.0428.261100255",
+        "03.03.0428.261100210"
+      ],
+      "msg": "打印=WW202611030028 过站最早=WW202611030024-2 板数=330"
+    },
+    {
+      "level": "error",
+      "kind": "print_vs_scan_mismatch",
+      "print_order": "PO80-261029001-4",
+      "scan_order": "PO80-261029001-2",
+      "board_count": 199,
+      "from_files": [
+        {
+          "file": "A103/A103 条码打印记录.xlsx",
+          "n": 199
+        }
+      ],
+      "samples": [
+        "315401921.S002489.2611060100",
+        "315401921.S002489.2611060074",
+        "315401921.S002489.2611060022",
+        "315401921.S002489.2611060058",
+        "315401921.S002489.2611060031"
+      ],
+      "msg": "打印=PO80-261029001-4 过站最早=PO80-261029001-2 板数=199"
+    },
+    {
+      "level": "error",
+      "kind": "print_vs_scan_mismatch",
+      "print_order": "WW202611040019/11040004",
+      "scan_order": "WW202611040019",
+      "board_count": 30,
+      "from_files": [
+        {
+          "file": "A037/A037 条码打印记录.xlsx",
+          "n": 30
+        }
+      ],
+      "samples": [
+        "03.03.0770.261100097",
+        "03.03.0770.261100112",
+        "03.03.0770.261100103",
+        "03.03.0770.261100107",
+        "03.03.0770.261100119"
+      ],
+      "msg": "打印=WW202611040019/11040004 过站最早=WW202611040019 板数=30"
+    }
+  ],
+  "summary": {
+    "root": "\\\\192.168.0.10\\惠州景立创资材部文件\\条码打印记录",
+    "root_ok": true,
+    "disk_files": 21,
+    "db_file_groups": 22,
+    "problem_count": 53,
+    "manual_rows": 16,
+    "by_kind": {
+      "file_data_quality": 10,
+      "range_overlap_multi_order": 40,
+      "print_vs_scan_mismatch": 3
+    }
+  }
+}

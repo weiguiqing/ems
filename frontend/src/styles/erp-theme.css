@@ -7,6 +7,20 @@
   --erp-text-muted: #6b7280;
   --kgw-rail: #409eff;
   --kgw-rail-active: #3a4560;
+
+  /* 壳层尺寸令牌：业务页用 height:100% / var(--ems-content-h)，勿再写死 100vh-80px */
+  --ems-rail-w: 72px;
+  --ems-sub-w: 168px;
+  --ems-top-h: 36px;
+  --ems-tabs-h: 34px;
+  --ems-chrome-h: calc(var(--ems-top-h) + var(--ems-tabs-h));
+  --ems-content-h: calc(100vh - var(--ems-chrome-h));
+
+  /* 全系统日期框默认宽度（Element Plus）；弹窗里 style="width:100%" 仍跟表单项 */
+  --el-date-editor-width: 148px;
+  --el-date-editor-monthrange-width: 240px;
+  --el-date-editor-daterange-width: 240px;
+  --el-date-editor-datetimerange-width: 340px;
 }
 
 .kgw-layout {
@@ -16,7 +30,7 @@
 }
 
 .kgw-rail {
-  width: 72px;
+  width: var(--ems-rail-w);
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -26,7 +40,7 @@
 }
 
 .kgw-logo {
-  height: 56px;
+  height: 48px;
   display: grid;
   place-items: center;
   background: var(--kgw-rail);
@@ -34,12 +48,14 @@
 }
 
 .kgw-logo img {
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
   object-fit: contain;
-  background: #fff;
-  border-radius: 4px;
-  padding: 2px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  box-shadow: none;
 }
 
 .kgw-rail-nav {
@@ -105,7 +121,7 @@
 }
 
 .kgw-sub {
-  width: 168px;
+  width: var(--ems-sub-w);
   flex-shrink: 0;
   background: #fff;
   border-right: 1px solid var(--erp-border);
@@ -113,13 +129,14 @@
 }
 
 .kgw-sub-title {
-  height: 44px;
+  height: var(--ems-top-h);
   display: flex;
   align-items: center;
   padding: 0 14px;
   font-weight: 600;
   border-bottom: 1px solid var(--erp-border);
   color: #334155;
+  font-size: 14px;
 }
 
 .kgw-sub-group {
@@ -163,41 +180,48 @@
   flex: 1;
   display: flex;
   flex-direction: column;
+  height: 100vh;
+  min-height: 0;
 }
 
 .kgw-top {
   background: #fff;
   border-bottom: 1px solid var(--erp-border);
+  flex-shrink: 0;
 }
 
 .kgw-top-row {
-  height: 44px;
-  padding: 0 16px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.kgw-company {
-  font-size: 16px;
-  font-weight: 700;
-  color: #0f172a;
-  flex: 1;
-}
-
-.kgw-top-right {
+  height: var(--ems-top-h);
+  padding: 0 12px;
   display: flex;
   align-items: center;
   gap: 10px;
 }
 
+.kgw-company {
+  font-size: 14px;
+  font-weight: 700;
+  color: #0f172a;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kgw-top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .kgw-user {
-  font-size: 13px;
+  font-size: 12px;
   color: #64748b;
 }
 
 .kgw-tabs {
-  height: 36px;
+  height: var(--ems-tabs-h);
   display: flex;
   align-items: center;
   gap: 4px;
@@ -218,8 +242,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 12px;
+  height: 26px;
+  padding: 0 10px;
   font-size: 12px;
   color: #64748b;
   background: #e8ebf0;
@@ -249,7 +273,7 @@
 
 .kgw-tab-nav {
   width: 28px;
-  height: 28px;
+  height: 26px;
   border: 0;
   background: transparent;
   color: #64748b;
@@ -265,6 +289,19 @@
   padding: 0;
   background: var(--erp-bg-page);
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+.kgw-content > .next-step-bar {
+  flex-shrink: 0;
+}
+.kgw-content > :not(.next-step-bar) {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
 }
 
 .kgw-drawer-body {
@@ -277,9 +314,14 @@
 }
 
 .erp-content {
-  height: calc(100vh - 80px);
+  height: 100%;
+  max-height: var(--ems-content-h);
   overflow: auto;
-  padding: 12px 14px 16px;
+  padding: 8px 10px 10px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .erp-content--flush {
@@ -287,12 +329,18 @@
   overflow: hidden;
 }
 
+/* 与 KgwListPage 同等 flex 骨架：操作条 + 表体可伸展 */
 .erp-page-card {
   background: #fff;
   border: 1px solid var(--erp-border);
   border-radius: 2px;
-  min-height: calc(100vh - 108px);
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  overflow: hidden;
 }
 
 .erp-page-toolbar {
@@ -300,18 +348,29 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 14px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--erp-border);
   background: #fafbfc;
+  flex-shrink: 0;
 }
 
 .erp-page-body {
-  padding: 12px 14px 16px;
+  padding: 8px 10px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.erp-page-body > .el-table {
+  flex: 1;
+  min-height: 0;
 }
 
 .legacy-frame {
   width: 100%;
-  height: calc(100vh - 80px);
+  height: 100%;
   border: none;
   display: block;
   background: #fff;
@@ -319,8 +378,9 @@
 
 .login-page {
   min-height: 100vh;
+  width: 100%;
   display: grid;
-  place-items: center;
+  place-items: stretch;
   background-position: center;
   background-size: cover;
   background-repeat: no-repeat;
@@ -347,6 +407,6 @@
     display: none;
   }
   .kgw-company {
-    font-size: 14px;
+    font-size: 13px;
   }
 }

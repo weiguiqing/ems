@@ -64,44 +64,102 @@ def _progress_customer_id(customer_code: str) -> str:
 
 
 def _best_mo_for_qty(cands: list[ProductionOrder], line_qty: float) -> Optional[ProductionOrder]:
-    """同料多张加工单时优先数量一致，避免 1560/2000 串挂。"""
+    """同料多行时必须数量一致才挂加工单；禁止 500/200 行共用 510 那张单。"""
     if not cands:
         return None
-    if len(cands) == 1:
-        return cands[0]
     exact = [m for m in cands if abs(float(m.qty or 0) - float(line_qty or 0)) <= 1e-6]
-    pool = exact or cands
-    return max(pool, key=lambda m: int(m.id or 0))
+    if not exact:
+        return None
+    return max(exact, key=lambda m: int(m.id or 0))
+
+
+def _so_has_production_anchor(db: Session, so_id: int) -> bool:
+    """草稿单若已挂加工单或已齐套锁料，进度必须留 ems_so 投影。"""
+    sid = int(so_id or 0)
+    if sid <= 0:
+        return False
+    mo_hit = (
+        db.query(ProductionOrder.id)
+        .filter(
+            ProductionOrder.status != "void",
+            ProductionOrder.source_so_id == sid,
+        )
+        .limit(1)
+        .first()
+    )
+    if mo_hit:
+        return True
+    try:
+        from models import SoMaterialLock
+
+        lock_hit = (
+            db.query(SoMaterialLock.id)
+            .filter(SoMaterialLock.so_id == sid, SoMaterialLock.status == "posted")
+            .limit(1)
+            .first()
+        )
+        if lock_hit:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _so_should_project_progress(db: Session, so: ErpSalesOrder) -> bool:
+    """是否应保留/写入 ems_so 进度投影。"""
+    st = (so.status or "").strip()
+    if st == "void":
+        return False
+    if st in (*OPEN_SO_STATUSES, "done", "closed"):
+        return True
+    # 草稿也可齐套锁料并下推加工：有锚点则必须投影，禁止清成 ems|MO 孤儿
+    if st in ("draft", "pending_finance", "pending_eng"):
+        return _so_has_production_anchor(db, int(so.id))
+    return False
 
 
 def _find_so_line_for_mo(db: Session, mo: ProductionOrder) -> tuple[Optional[ErpSalesOrder], Optional[ErpSalesOrderLine]]:
+    from engineering_service import normalize_code
+
     so: Optional[ErpSalesOrder] = None
     if mo.source_so_id:
         so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == mo.source_so_id).first()
     if not so and (mo.source_so_no or "").strip():
+        so_no = (mo.source_so_no or "").strip()
         so = (
             db.query(ErpSalesOrder)
-            .filter(ErpSalesOrder.so_no == (mo.source_so_no or "").strip())
+            .filter(
+                (ErpSalesOrder.so_no == so_no) | (ErpSalesOrder.external_po_no == so_no)
+            )
             .first()
         )
     if not so:
         return None, None
-    code = (mo.material_code or "").strip()
+    # 优先按加工单上的销售行 id
+    lid = int(getattr(mo, "source_so_line_id", None) or 0)
+    if lid > 0:
+        hit = (
+            db.query(ErpSalesOrderLine)
+            .filter(ErpSalesOrderLine.id == lid, ErpSalesOrderLine.so_id == so.id)
+            .first()
+        )
+        if hit:
+            return so, hit
+    code = normalize_code(mo.material_code)
     line = None
     if code:
-        cands = (
+        lines = (
             db.query(ErpSalesOrderLine)
-            .filter(
-                ErpSalesOrderLine.so_id == so.id,
-                ErpSalesOrderLine.material_code == code,
-            )
+            .filter(ErpSalesOrderLine.so_id == so.id)
             .order_by(ErpSalesOrderLine.id.asc())
             .all()
         )
+        cands = [ln for ln in lines if normalize_code(ln.material_code) == code]
         if cands:
             mo_qty = float(mo.qty or 0)
             exact = [ln for ln in cands if abs(float(ln.qty or 0) - mo_qty) <= 1e-6]
-            line = exact[0] if exact else cands[0]
+            # 同料多行无精确数量时不猜第一行，避免串挂
+            line = exact[0] if exact else (cands[0] if len(cands) == 1 else None)
     # 禁止：无同料号时落到订单第一行（会把 A 机型进度写到 B 行）
     return so, line
 
@@ -109,11 +167,25 @@ def _find_so_line_for_mo(db: Session, mo: ProductionOrder) -> tuple[Optional[Erp
 def _find_mo_for_so_line(
     db: Session, so: ErpSalesOrder, line: ErpSalesOrderLine
 ) -> Optional[ProductionOrder]:
-    """只按同销售单 + 同成品料号挂加工单；绝不串到其它机型。"""
+    """同销售单 + 销售行优先；同料多行禁止串挂到其它行的加工单。"""
     code = (line.material_code or "").strip()
     if not code:
         return None
     line_qty = float(line.qty or 0)
+    lid = int(line.id or 0)
+    if lid > 0:
+        by_line = (
+            db.query(ProductionOrder)
+            .filter(
+                ProductionOrder.status != "void",
+                ProductionOrder.source_so_id == so.id,
+                ProductionOrder.source_so_line_id == lid,
+            )
+            .order_by(ProductionOrder.id.desc())
+            .first()
+        )
+        if by_line:
+            return by_line
     cands = (
         db.query(ProductionOrder)
         .filter(
@@ -124,7 +196,14 @@ def _find_mo_for_so_line(
         .order_by(ProductionOrder.id.desc())
         .all()
     )
-    mo = _best_mo_for_qty(cands, line_qty)
+    # 已挂其它销售行的加工单不可再给本行用
+    unbound = [
+        m
+        for m in cands
+        if not int(getattr(m, "source_so_line_id", None) or 0)
+        or int(getattr(m, "source_so_line_id", None) or 0) == lid
+    ]
+    mo = _best_mo_for_qty(unbound, line_qty)
     if mo:
         return mo
     # 仅挂了销售单号、未挂 id 的加工单
@@ -140,7 +219,13 @@ def _find_mo_for_so_line(
             .order_by(ProductionOrder.id.desc())
             .all()
         )
-        return _best_mo_for_qty(cands2, line_qty)
+        unbound2 = [
+            m
+            for m in cands2
+            if not int(getattr(m, "source_so_line_id", None) or 0)
+            or int(getattr(m, "source_so_line_id", None) or 0) == lid
+        ]
+        return _best_mo_for_qty(unbound2, line_qty)
     return None
 
 
@@ -228,6 +313,16 @@ def upsert_progress_from_so_line(
     row.biz_kind = "processing"
     row.synced_at = datetime.utcnow()
     db.flush()
+    # 曾落成 ems|加工单号 的孤儿行：已有正式 ems_so 键后删掉，避免齐套列对不上
+    if mo and (mo.mo_no or "").strip():
+        orphan = (
+            db.query(SrmOrder)
+            .filter(SrmOrder.line_key == _mo_line_key(mo))
+            .first()
+        )
+        if orphan and orphan.line_key != row.line_key:
+            db.delete(orphan)
+            db.flush()
     return row
 
 
@@ -314,19 +409,13 @@ def prune_orphan_ems_so_progress(db: Session, *, limit: int = 5000) -> int:
         for r in db.query(ErpSalesOrderLine.id).filter(ErpSalesOrderLine.id.in_(list(line_ids))).all()
         if r.id
     }
-    # 销售单已不存在 / 状态未到确认：投影也不该留在进度板
-    live_so_open = {
-        int(r.id)
-        for r in db.query(ErpSalesOrder.id)
-        .filter(
-            ErpSalesOrder.id.in_(list(so_ids)),
-            ErpSalesOrder.status.in_(
-                ("confirmed", "planning", "executing", "partial_shipped", "done", "closed")
-            ),
-        )
+    # 销售单已不存在 / 作废：删投影；草稿但已挂加工/锁料：保留
+    so_rows = (
+        db.query(ErpSalesOrder)
+        .filter(ErpSalesOrder.id.in_(list(so_ids)))
         .all()
-        if r.id
-    }
+    )
+    live_so_open = {int(s.id) for s in so_rows if _so_should_project_progress(db, s)}
     n = 0
     for row, so_id, line_id in parsed_rows:
         if so_id not in live_so_open or line_id not in live_line_ids:
@@ -338,9 +427,9 @@ def prune_orphan_ems_so_progress(db: Session, *, limit: int = 5000) -> int:
 
 
 def ensure_progress_for_so(db: Session, so_or_id: ErpSalesOrder | int) -> list[SrmOrder]:
-    """销售单一经确认/推进即写入一单到底进度行（唯一订单身份 → 进度投影）。
+    """写入一单到底进度行（唯一身份 ems_so|{so_id}|{line_id}）。
 
-    只投影当前有效行；本单旧 line_id 的过期投影一并删掉。
+    已确认/在产单必投影；草稿仅当已挂加工单或已齐套锁料时投影（避免清投影后掉成 ems|MO）。
     """
     if isinstance(so_or_id, int):
         so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(so_or_id)).first()
@@ -348,9 +437,11 @@ def ensure_progress_for_so(db: Session, so_or_id: ErpSalesOrder | int) -> list[S
         so = so_or_id
     if not so:
         return []
-    st = (so.status or "").strip()
-    if st in ("void", "draft", "pending_finance", "pending_eng"):
-        clear_progress_for_so(db, so)
+    if not _so_should_project_progress(db, so):
+        # 无生产锚点的草稿/待审：清投影；已有加工/锁料的草稿不进这里
+        st = (so.status or "").strip()
+        if st in ("void", "draft", "pending_finance", "pending_eng"):
+            clear_progress_for_so(db, so)
         return []
     lines = (
         db.query(ErpSalesOrderLine)
@@ -370,7 +461,56 @@ def ensure_progress_for_so(db: Session, so_or_id: ErpSalesOrder | int) -> list[S
         if row:
             out.append(row)
     prune_stale_progress_for_so(db, so, keep_line_ids=keep_ids)
+    # 正式键写好后，清掉同单同料的 ems|MO 孤儿
+    heal_mo_keyed_progress_orphans(db, so_id=int(so.id), limit=200)
     return out
+
+
+def heal_mo_keyed_progress_orphans(
+    db: Session,
+    *,
+    so_id: int | None = None,
+    limit: int = 2000,
+) -> dict[str, int]:
+    """把 ems|加工单号 孤儿迁回 ems_so|…；能挂销售行的一律迁，迁不了的保留。"""
+    q = db.query(SrmOrder).filter(SrmOrder.line_key.like("ems|MO%"))
+    if so_id and int(so_id) > 0:
+        so = db.get(ErpSalesOrder, int(so_id))
+        so_no = (so.so_no or "").strip() if so else ""
+        ext = (getattr(so, "external_po_no", None) or "").strip() if so else ""
+        keys = [k for k in (so_no, ext) if k]
+        if keys:
+            from sqlalchemy import or_
+
+            q = q.filter(or_(*[SrmOrder.purchase_no == k for k in keys]))
+        else:
+            return {"scanned": 0, "healed": 0, "left": 0}
+    rows = q.order_by(SrmOrder.id.desc()).limit(max(1, int(limit or 2000))).all()
+    healed = 0
+    for row in rows:
+        mo_no = (row.workorder_no or "").strip()
+        if not mo_no:
+            lk = (row.line_key or "").strip()
+            if lk.startswith("ems|"):
+                mo_no = lk.split("|", 1)[-1].strip()
+        if not mo_no:
+            continue
+        mo = (
+            db.query(ProductionOrder)
+            .filter(ProductionOrder.mo_no == mo_no, ProductionOrder.status != "void")
+            .first()
+        )
+        if not mo:
+            continue
+        new_row = upsert_progress_from_mo(db, mo)
+        if new_row and (new_row.line_key or "").startswith("ems_so|"):
+            healed += 1
+    left = (
+        db.query(SrmOrder)
+        .filter(SrmOrder.line_key.like("ems|MO%"))
+        .count()
+    )
+    return {"scanned": len(rows), "healed": healed, "left": int(left or 0)}
 
 
 def ensure_progress_for_so_line_key(db: Session, line_key: str) -> Optional[SrmOrder]:

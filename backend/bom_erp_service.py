@@ -638,6 +638,53 @@ def preview_bom_import(
                 if saved:
                     detected = detect_material_table(tmp_path, saved)
                     detected["mapping_source"] = "saved"
+            # 智能识别失败时回退旧景立/客户解析器，预览与正式导入一致
+            if not detected.get("found"):
+                try:
+                    from bom_excel import parse_bom_workbook
+
+                    parsed = parse_bom_workbook(tmp_path, "ERP")
+                    lines = [
+                        {
+                            "seq": getattr(ln, "seq", "") or str(i + 1),
+                            "material_code": getattr(ln, "material_code", "") or "",
+                            "material_name": getattr(ln, "material_name", "") or "",
+                            "spec": getattr(ln, "spec", "") or "",
+                            "unit": getattr(ln, "unit", "") or "PCS",
+                            "qty_per": float(getattr(ln, "qty_per", 0) or 0),
+                            "position": getattr(ln, "position", "") or "",
+                            "remark": getattr(ln, "remark", "") or "",
+                        }
+                        for i, ln in enumerate(getattr(parsed, "lines", []) or [])
+                        if (getattr(ln, "material_code", "") or "") and float(getattr(ln, "qty_per", 0) or 0) > 0
+                    ]
+                    if lines:
+                        detected = {
+                            "found": True,
+                            "sheet": "",
+                            "header_index": 0,
+                            "header_span": 1,
+                            "columns": [
+                                {"index": 0, "name": "物料编码"},
+                                {"index": 1, "name": "物料名称"},
+                                {"index": 2, "name": "规格"},
+                                {"index": 3, "name": "用量"},
+                                {"index": 4, "name": "位号"},
+                            ],
+                            "mapping": {"code": 0, "name": 1, "spec": 2, "qty": 3, "position": 4},
+                            "mapping_source": "legacy",
+                            "header_sig": "",
+                            "line_count": len(lines),
+                            "preview": lines[:12],
+                            "lines": lines,
+                            "model_code": getattr(parsed, "model_code", "") or "",
+                            "model_name": getattr(parsed, "model_name", "") or "",
+                            "customer_name": "",
+                            "need_template": False,
+                            "allow_manual": False,
+                        }
+                except Exception:
+                    pass
     finally:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -649,19 +696,181 @@ def preview_bom_import(
 
 
 def _code_from_filename(filename: str) -> str:
+    """从文件名提取成品料号：03.02.0606 / 40001-00114 / B12345…"""
     stem = Path(filename or "").stem
-    m = re.search(r"(\d{4,}-\d{3,}|B\d{5,})", stem, re.I)
-    return m.group(1) if m else ""
+    # 去掉常见版本尾巴再取首段料号
+    head = re.split(r"[-_\s]+V\d", stem, maxsplit=1, flags=re.I)[0].strip()
+    patterns = (
+        r"(\d{2}\.\d{2}\.\d{4,})",  # 03.02.0606
+        r"(\d{4,}-\d{3,})",  # 40001-00114
+        r"(B\d{5,})",
+        r"(\d{8,})",
+    )
+    for pat in patterns:
+        m = re.search(pat, head, re.I) or re.search(pat, stem, re.I)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def _norm_mat(code: str) -> str:
+    try:
+        from engineering_service import normalize_code
+
+        return normalize_code(code)
+    except Exception:
+        return (code or "").strip().upper()
+
+
+def bom_evidence_codes(bom: BomModel | None, *, extra_filename: str = "") -> set[str]:
+    """BOM 可引用的成品料号证据：机型号 + 编号头 + 文件名/目录。"""
+    out: set[str] = set()
+    if not bom and not extra_filename:
+        return out
+    blobs = [
+        getattr(bom, "model_code", None) or "",
+        getattr(bom, "purchase_no", None) or "",
+        getattr(bom, "folder_name", None) or "",
+        getattr(bom, "source_file", None) or "",
+        extra_filename or "",
+    ]
+    for blob in blobs:
+        text = str(blob or "")
+        if not text:
+            continue
+        n = _norm_mat(text)
+        if n:
+            out.add(n)
+        # purchase_no 去版本：03.02.0447-V2.0 → 03.02.0447
+        head = re.split(r"[-_\s]+V\d", text, maxsplit=1, flags=re.I)[0].strip()
+        hn = _norm_mat(head)
+        if hn:
+            out.add(hn)
+        fc = _code_from_filename(text if "/" in text or "\\" in text or "." in Path(text).suffix else f"{text}.xls")
+        # 上面对无后缀文本也试：直接跑提取
+        for raw in (text, head, fc, _code_from_filename(text)):
+            nn = _norm_mat(raw)
+            if nn:
+                out.add(nn)
+        for pat in (r"\d{2}\.\d{2}\.\d{4,}", r"\d{4,}-\d{3,}", r"B\d{5,}"):
+            for m in re.finditer(pat, text, re.I):
+                nn = _norm_mat(m.group(0))
+                if nn:
+                    out.add(nn)
+    return {c for c in out if c}
+
+
+def _material_known(db: Session, code: str) -> bool:
+    c = (code or "").strip()
+    if not c:
+        return False
+    if db.query(ErpStockProduct.id).filter(ErpStockProduct.material_code == c).limit(1).first():
+        return True
+    return bool(
+        db.query(ErpSalesOrderLine.id)
+        .filter(ErpSalesOrderLine.material_code == c)
+        .limit(1)
+        .first()
+    )
+
+
+def _resolve_import_model_code(
+    db: Session,
+    *,
+    explicit: str,
+    excel_code: str,
+    filename: str,
+) -> tuple[str, str]:
+    """导入定机型号：人工 > 文件名（与 Excel 不一致时优先）> Excel。
+
+    返回 (model_code, note)。
+    """
+    exp = (explicit or "").strip()
+    if exp:
+        return exp, ""
+    file_code = _code_from_filename(filename)
+    excel = (excel_code or "").strip()
+    if file_code and excel and _norm_mat(file_code) != _norm_mat(excel):
+        # 文件名与表头不一致：文件名优先（尤其能对上货品/订单时）
+        if _material_known(db, file_code) or not _material_known(db, excel):
+            return file_code, f"Excel机型为{excel}，已按文件名记{file_code}"
+        return file_code, f"Excel机型为{excel}，已按文件名记{file_code}"
+    code = excel or file_code
+    return code, ""
+
+
+def _customer_from_so_or_material(db: Session, *, so_id: int | None, material_code: str, customer_name: str) -> tuple[str, str]:
+    """推断 BOM 客户：指定销售单 > 同料号在制单 > 名称原样。"""
+    if so_id:
+        so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(so_id)).first()
+        if so:
+            cid = (so.customer_code or "").strip() or (so.customer_id or "").strip()
+            # ems:A037 → A037
+            if ":" in cid:
+                cid = cid.split(":", 1)[-1].strip()
+            return (cid or "internal"), (so.customer_name or customer_name or "").strip()
+    code = (material_code or "").strip()
+    if code:
+        row = (
+            db.query(ErpSalesOrder.customer_code, ErpSalesOrder.customer_name, ErpSalesOrder.customer_id)
+            .join(ErpSalesOrderLine, ErpSalesOrderLine.so_id == ErpSalesOrder.id)
+            .filter(
+                ErpSalesOrder.status.notin_(("void", "closed", "done")),
+                ErpSalesOrderLine.material_code == code,
+            )
+            .order_by(ErpSalesOrder.id.desc())
+            .first()
+        )
+        if row:
+            cid = (row[0] or "").strip() or (row[2] or "").strip()
+            if ":" in cid:
+                cid = cid.split(":", 1)[-1].strip()
+            return (cid or "internal"), (row[1] or customer_name or "").strip()
+    return "internal", (customer_name or "").strip()
+
+
+def rebind_unbound_so_lines_for_bom(db: Session, bom: BomModel, *, so_id: int | None = None) -> list:
+    """后补/导入后：按机型号或文件名证据，自动绑未绑定的销售行。"""
+    from sales_service import bind_sales_line_bom
+
+    if not bom or not bom.id:
+        return []
+    evidence = bom_evidence_codes(bom)
+    if not evidence:
+        return []
+    q = (
+        db.query(ErpSalesOrder, ErpSalesOrderLine)
+        .join(ErpSalesOrderLine, ErpSalesOrderLine.so_id == ErpSalesOrder.id)
+        .filter(
+            ErpSalesOrder.status.notin_(("void", "closed", "done")),
+            ErpSalesOrderLine.bom_model_id.is_(None),
+        )
+    )
+    if so_id:
+        q = q.filter(ErpSalesOrder.id == int(so_id))
+    bound_orders: dict[int, ErpSalesOrder] = {}
+    for so, ln in q.order_by(ErpSalesOrder.id.desc(), ErpSalesOrderLine.id.asc()).limit(2000).all():
+        mat = _norm_mat(ln.material_code or "")
+        if not mat or mat not in evidence:
+            continue
+        # 有料号/文件名证据即绑（后补场景优先把订单挂上；客户不一致也不挡）
+        try:
+            bind_sales_line_bom(db, int(so.id), int(ln.id), int(bom.id))
+            ln.bom_no = (bom.purchase_no or bom.model_code or "").strip()
+            bound_orders[int(so.id)] = so
+        except Exception:
+            continue
+    return list(bound_orders.values())
 
 
 def _bind_bom_to_category_orders(db: Session, bom: BomModel, kind: str, so_id: int | None) -> list:
     """按人选的类型，只挂到对应订单模块。指定了销售单就只挂这一张。"""
-    from models import ErpSalesOrder, ErpSalesOrderLine
     from sales_service import bind_sales_line_bom
 
     category = _kind_order_category(kind)
     module = "成品订单" if kind == "assembly" else "单板订单"
     code = (bom.model_code or "").strip()
+    evidence = bom_evidence_codes(bom)
     if so_id:
         so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(so_id)).first()
         if not so:
@@ -671,13 +880,15 @@ def _bind_bom_to_category_orders(db: Session, bom: BomModel, kind: str, so_id: i
             raise ValueError(f"{_kind_label(kind)} 只能分配到{module}，当前选择的是其他类型订单")
         orders = [so]
     else:
+        # 先精确料号，再证据码
+        codes = sorted({code} | {c for c in evidence if c})
         orders = (
             db.query(ErpSalesOrder)
             .join(ErpSalesOrderLine, ErpSalesOrderLine.so_id == ErpSalesOrder.id)
             .filter(
                 ErpSalesOrder.order_category == category,
                 ErpSalesOrder.status.notin_(("void", "closed", "done")),
-                ErpSalesOrderLine.material_code.ilike(code),
+                ErpSalesOrderLine.material_code.in_(codes) if codes else False,
             )
             .distinct()
             .all()
@@ -690,7 +901,12 @@ def _bind_bom_to_category_orders(db: Session, bom: BomModel, kind: str, so_id: i
             .order_by(ErpSalesOrderLine.sort_order, ErpSalesOrderLine.id)
             .all()
         )
-        targets = [ln for ln in lines if (ln.material_code or "").strip().lower() == code.lower()]
+        targets = [
+            ln
+            for ln in lines
+            if _norm_mat(ln.material_code or "") in evidence
+            or (ln.material_code or "").strip().lower() == code.lower()
+        ]
         if so_id and not targets:
             targets = [ln for ln in lines if not (ln.bom_model_id or 0)] or (lines[:1] if lines else [])
         n = 0
@@ -702,6 +918,11 @@ def _bind_bom_to_category_orders(db: Session, bom: BomModel, kind: str, so_id: i
             except Exception:
                 continue
         if n:
+            bound_orders.append(so)
+    # 再扫一遍未绑行（含草稿待工程）
+    extra = rebind_unbound_so_lines_for_bom(db, bom, so_id=so_id)
+    for so in extra:
+        if so not in bound_orders:
             bound_orders.append(so)
     return bound_orders
 
@@ -754,6 +975,8 @@ def import_bom_from_excel(
                 int(manual.get("header_span") or 1),
                 {k: int(v) for k, v in (manual.get("mapping") or {}).items() if v is not None and str(v) != ""},
             )
+            if not smart_meta.get("lines"):
+                raise ValueError("按当前列对应没有读到物料明细，请改物料编码或用量列")
             parsed = _lines_from_smart(smart_meta)
         else:
             saved = {}
@@ -778,7 +1001,12 @@ def import_bom_from_excel(
         except Exception:
             pass
 
-    code = (model_code or "").strip() or (parsed.model_code or "").strip() or _code_from_filename(safe_name)
+    code, code_note = _resolve_import_model_code(
+        db,
+        explicit=(model_code or "").strip(),
+        excel_code=(parsed.model_code or "").strip(),
+        filename=safe_name,
+    )
     if not code:
         raise ValueError("未解析到成品料号，请在表单填写成品编码")
     name = (model_name or "").strip() or (parsed.model_name or "").strip() or code
@@ -794,18 +1022,28 @@ def import_bom_from_excel(
     pn = (purchase_no or "").strip()
     if not pn:
         pn = folder_meta.get("文件编号", "").strip()
+    # 文件名带版本时默认写成 BOM 编号：03.02.0606-V4.0
+    if not pn:
+        stem = Path(safe_name).stem.strip()
+        mver = re.match(r"^(.+?[-_\s]V[\w.]+)", stem, re.I)
+        if mver and _code_from_filename(safe_name):
+            pn = re.sub(r"\s+", "", mver.group(1)).strip(" -_")
     cust_name = (customer_name or "").strip()
     if not cust_name:
         cust_name = folder_meta.get("客户", "").strip()
 
     if so_id and not pn:
-        from models import ErpSalesOrder
-
         so_row = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(so_id)).first()
         if so_row:
             pn = (so_row.so_no or "").strip()
             if not cust_name:
                 cust_name = (so_row.customer_name or "").strip()
+
+    cust_id, cust_name2 = _customer_from_so_or_material(
+        db, so_id=so_id, material_code=code, customer_name=cust_name
+    )
+    if cust_name2:
+        cust_name = cust_name2
 
     lines = [
         {
@@ -830,6 +1068,8 @@ def import_bom_from_excel(
         remark_parts.append(f"版本:{version}")
     if product_model and product_model != (parsed.model_spec or ""):
         remark_parts.append(f"产品型号:{product_model}")
+    if code_note:
+        remark_parts.append(code_note)
 
     existed = None
     if pn:
@@ -845,7 +1085,7 @@ def import_bom_from_excel(
         )
     data = {
         "internal_code": "ERP",
-        "customer_id": "internal",
+        "customer_id": cust_id or "internal",
         "customer_name": cust_name,
         "model_code": code,
         "model_name": name,
@@ -876,13 +1116,15 @@ def import_bom_from_excel(
         assign = f"，已分配到{module} {so_text}"
     else:
         assign = f"，已归入{module}。该模块里还没有成品编码 {code} 的订单，打开订单后可按编码选用"
+    note_bit = f"；{code_note}" if code_note else ""
     return {
         "status": "success",
         "action": action,
         "message": f"{action} {_kind_label(kind)} {bom.model_code}"
         + (f"（编号 {bom.purchase_no}）" if bom.purchase_no else "")
         + f"，共 {bom.line_count} 行"
-        + assign,
+        + assign
+        + note_bit,
         "bom_model_id": bom.id,
         "model_code": bom.model_code,
         "model_name": bom.model_name or "",
@@ -892,6 +1134,7 @@ def import_bom_from_excel(
         "bound_so_lines": len(bound_orders),
         "so_id": bound_orders[0].id if len(bound_orders) == 1 else (int(so_id) if so_id else None),
         "so_no": so_text,
+        "code_note": code_note,
     }
 
 

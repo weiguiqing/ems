@@ -59,8 +59,8 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
     if ((err instanceof DOMException && err.name === 'AbortError') || (err instanceof Error && err.name === 'AbortError')) {
       throw new ApiError(
         timeoutMs >= 60000
-          ? '运算超时，请缩小查询范围（单号/客户）后重试'
-          : '请求超时，请稍后重试或确认网络正常',
+          ? `运算超时（${path}），请缩小查询范围（单号/客户）后重试`
+          : `请求超时（${path}）：接口响应过慢。可缩小范围后重试；若频繁出现请联系管理员优化该页`,
         0,
       )
     }

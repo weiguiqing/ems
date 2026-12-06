@@ -1,67 +1,274 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8">
-  <title>出货单</title>
+  <meta charset="UTF-8" />
+  <title>送货单</title>
   <style>
-    body { font-family: "PingFang SC", "Microsoft YaHei", sans-serif; margin: 24px; color: #111; }
-    h1 { text-align: center; margin-bottom: 6px; }
-    .sub { text-align: center; color: #666; margin-bottom: 24px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
-    th, td { border: 1px solid #333; padding: 8px 10px; font-size: 14px; }
-    th { background: #f3f4f6; width: 120px; text-align: left; }
-    .sign { margin-top: 36px; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 24px; }
-    .sign div { border-top: 1px solid #333; padding-top: 8px; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: "Arial Unicode MS", "SimSun", "宋体", "Microsoft YaHei", sans-serif;
+      margin: 12px 18px;
+      color: #000;
+      font-size: 11px;
+    }
+    .sheet { max-width: 980px; margin: 0 auto; }
+    .company {
+      text-align: center;
+      font-size: 18px;
+      font-weight: 700;
+      line-height: 1.35;
+      margin: 0;
+    }
+    .title {
+      text-align: center;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 8px;
+      line-height: 1.35;
+      margin: 2px 0 0;
+    }
+    .addr {
+      text-align: center;
+      font-size: 10px;
+      line-height: 1.5;
+      margin: 4px 0 8px;
+    }
+    /* 客户 / 日期 / 单号：模板无边框 */
+    .meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 10px;
+      line-height: 1.6;
+      margin: 0 0 6px;
+      padding: 4px 0;
+      border: none;
+    }
+    .meta .left { flex: 1 1 auto; min-width: 0; }
+    .meta .right { flex: 0 0 auto; white-space: nowrap; text-align: center; }
+    .meta .sep { display: inline-block; min-width: 2.5em; }
+
+    /* 仅明细表有线 */
+    table.lines {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      border: 1px solid #000;
+    }
+    table.lines th,
+    table.lines td {
+      border: 1px solid #000;
+      padding: 4px 3px;
+      text-align: center;
+      vertical-align: middle;
+      word-break: break-all;
+      font-size: 11px;
+      font-weight: 400;
+      line-height: 1.3;
+    }
+    table.lines th {
+      background: #fff;
+      height: 28px;
+    }
+    table.lines tbody td {
+      height: 36px;
+    }
+    table.lines .col-seq { width: 40px; }
+    table.lines .col-po { width: 15%; }
+    table.lines .col-pn { width: 12%; }
+    table.lines .col-name { width: 28%; }
+    table.lines .col-unit { width: 44px; }
+    table.lines .col-oq { width: 58px; }
+    table.lines .col-dq { width: 58px; }
+    table.lines .col-sq { width: 58px; }
+
+    /* 签字 / 注意事项 / 联次：模板无边框 */
+    .sign {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1.2fr;
+      gap: 8px 12px;
+      margin-top: 10px;
+      font-size: 10px;
+      line-height: 1.7;
+      border: none;
+    }
+    .sign .c { text-align: center; }
+    .sign .l { text-align: center; }
+    .notes {
+      margin-top: 10px;
+      font-size: 10px;
+      line-height: 1.65;
+      border: none;
+      padding: 0;
+    }
+    .copies {
+      margin-top: 10px;
+      text-align: center;
+      font-size: 10px;
+      line-height: 1.6;
+      border: none;
+      padding: 0;
+      letter-spacing: 0.5px;
+    }
+    .no-print { margin-bottom: 12px; }
+    .no-print button {
+      margin-right: 8px;
+      padding: 4px 12px;
+      cursor: pointer;
+    }
     @media print {
       .no-print { display: none; }
-      body { margin: 0; }
+      body { margin: 8mm 10mm; }
     }
   </style>
 </head>
 <body>
-  <div class="no-print" style="margin-bottom:16px">
-    <button onclick="window.print()">打印</button>
-    <button onclick="window.close()">关闭</button>
+  <div class="no-print">
+    <button type="button" onclick="window.print()">打印</button>
+    <button type="button" onclick="window.close()">关闭</button>
   </div>
-  <h1>景立创</h1>
-  <div class="sub">出货单</div>
-  <table>
-    <tr><th>出货单号</th><td id="f-shipment-no">-</td><th>发货日期</th><td id="f-ship-date">-</td></tr>
-    <tr><th>客户</th><td id="f-customer">-</td><th>订单号</th><td id="f-purchase-no">-</td></tr>
-    <tr><th>PCBA料号</th><td id="f-goods-no">-</td><th>发货数量</th><td id="f-qty">-</td></tr>
-    <tr><th>品名</th><td colspan="3" id="f-goods-name">-</td></tr>
-    <tr><th>箱数</th><td id="f-box-count">-</td><th>物流/送货方式</th><td id="f-logistics">-</td></tr>
-    <tr><th>备注</th><td colspan="3" id="f-remark">-</td></tr>
-    <tr><th>操作员</th><td id="f-operator">-</td><th>打印时间</th><td id="f-print-time">-</td></tr>
-  </table>
-  <div class="sign">
-    <div>制单：</div>
-    <div>检验：</div>
-    <div>收货：</div>
+  <div class="sheet">
+    <div class="company" id="f-company">惠州市景立创科技有限公司</div>
+    <div class="title">送 货 单</div>
+    <div class="addr" id="f-address">地址：惠州市惠阳区镇隆镇甘陂村地段(惠州市创祥投资运营有限公司厂区内)厂房A栋8楼</div>
+
+    <div class="meta">
+      <div class="left">
+        客户：<span id="f-customer">—</span>
+        <span class="sep"></span>
+        送货日期：<span id="f-ship-date">—</span>
+      </div>
+      <div class="right">送货单号：<span id="f-shipment-no">—</span></div>
+    </div>
+
+    <table class="lines">
+      <thead>
+        <tr>
+          <th class="col-seq">序号</th>
+          <th class="col-po">客户订单号</th>
+          <th class="col-pn">客户料号</th>
+          <th class="col-name">品名</th>
+          <th class="col-unit">单位</th>
+          <th class="col-oq">订单<br />批量</th>
+          <th class="col-dq">本次送<br />货数量</th>
+          <th class="col-sq">累计<br />送货数</th>
+          <th>备注</th>
+        </tr>
+      </thead>
+      <tbody id="f-lines">
+        <tr><td colspan="9">加载中…</td></tr>
+      </tbody>
+    </table>
+
+    <div class="sign">
+      <div class="c">审&nbsp; 核：</div>
+      <div class="c">发货人：<span id="f-shipper"></span></div>
+      <div class="c">以上货品数量无误</div>
+      <div class="c">制&nbsp; 单：<span id="f-operator"></span></div>
+      <div class="c"></div>
+      <div class="c">收货人：</div>
+    </div>
+
+    <div class="notes">
+      <div>注意事项：</div>
+      <div>1、客户收到产品7天内，如有品质问题，请向本公司提出异议，如超过7天，视为产品合格；</div>
+      <div>2、收到产品后，请清点数量并签章，如有问题请当日提出；</div>
+      <div>3、货款未付清之前，产品所有权属于本公司。</div>
+    </div>
+    <div class="copies">
+      第一联：白－存根&nbsp;&nbsp;&nbsp;&nbsp;第二联：红－客户&nbsp;&nbsp;&nbsp;&nbsp;第三联：蓝－财务&nbsp;&nbsp;&nbsp;&nbsp;第四联：黄－仓库
+    </div>
   </div>
+
   <script>
     const API = '/api';
     const token = localStorage.getItem('ems_auth_token') || '';
     const params = new URLSearchParams(location.search);
     const id = params.get('id');
-    function set(id, val) { document.getElementById(id).textContent = val || '-'; }
-    fetch(`${API}/packing/shipment/${id}`, { headers: { 'X-Auth-Token': token } })
-      .then(r => r.json())
-      .then(d => {
-        set('f-shipment-no', d.shipment_no);
-        set('f-ship-date', d.ship_date);
-        set('f-customer', d.customer_name);
-        set('f-purchase-no', d.purchase_no);
-        set('f-goods-no', d.product_goods_no);
-        set('f-goods-name', d.product_goods_name);
-        set('f-qty', d.qty);
-        set('f-box-count', d.box_count);
-        set('f-logistics', d.logistics);
-        set('f-remark', d.remark);
-        set('f-operator', d.operator);
-        set('f-print-time', new Date().toLocaleString());
-      })
-      .catch(() => alert('加载出货单失败'));
+    const slipId = params.get('slip_id');
+
+    function esc(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+    function num(v) {
+      if (v == null || v === '') return '';
+      const n = Number(v);
+      if (Number.isNaN(n)) return esc(v);
+      return Number.isInteger(n) ? String(n) : String(n);
+    }
+    function text(id, val) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = val == null || val === '' ? '—' : String(val);
+    }
+
+    function render(d) {
+      text('f-company', d.company_name || '惠州市景立创科技有限公司');
+      const addr = d.company_address || d.address || '';
+      const addrEl = document.getElementById('f-address');
+      if (addrEl) {
+        addrEl.textContent = addr
+          ? (String(addr).startsWith('地址') ? addr : `地址：${addr}`)
+          : '地址：惠州市惠阳区镇隆镇甘陂村地段(惠州市创祥投资运营有限公司厂区内)厂房A栋8楼';
+      }
+      text('f-customer', d.customer_name);
+      text('f-ship-date', d.ship_date);
+      text('f-shipment-no', d.shipment_no);
+      text('f-operator', d.operator || '');
+      text('f-shipper', d.operator || '');
+
+      const lines = Array.isArray(d.lines) ? d.lines : [];
+      const tb = document.getElementById('f-lines');
+      const minRows = Math.max(lines.length, 5);
+      let html = '';
+      for (let i = 0; i < minRows; i++) {
+        const row = lines[i];
+        if (row) {
+          html += `<tr>
+            <td>${esc(row.seq || i + 1)}</td>
+            <td>${esc(row.purchase_no)}</td>
+            <td>${esc(row.goods_no)}</td>
+            <td>${esc(row.goods_name || row.spec)}</td>
+            <td>${esc(row.unit || 'PCS')}</td>
+            <td>${num(row.order_qty)}</td>
+            <td>${num(row.delivery_qty)}</td>
+            <td>${num(row.shipped_qty)}</td>
+            <td>${esc(row.remark)}</td>
+          </tr>`;
+        } else {
+          html += `<tr>
+            <td>${i + 1}</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+          </tr>`;
+        }
+      }
+      tb.innerHTML = html;
+      document.title = `送货单 ${d.shipment_no || ''}`.trim();
+    }
+
+    async function load() {
+      if (!id && !slipId) {
+        alert('缺少出货单 id');
+        return;
+      }
+      const url = slipId
+        ? `${API}/packing/slip/${encodeURIComponent(slipId)}`
+        : `${API}/packing/shipment/${encodeURIComponent(id)}/slip`;
+      try {
+        const r = await fetch(url, { headers: token ? { 'X-Auth-Token': token } : {} });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.detail || '加载失败');
+        render(d);
+      } catch (e) {
+        document.getElementById('f-lines').innerHTML =
+          `<tr><td colspan="9">${esc(e.message || '加载送货单失败')}</td></tr>`;
+        alert(e.message || '加载送货单失败');
+      }
+    }
+    load();
   </script>
 </body>
 </html>

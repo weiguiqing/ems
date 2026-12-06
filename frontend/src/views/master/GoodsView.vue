@@ -3,7 +3,7 @@
     :loading="loading"
     :total="total"
     :show-search="false"
-    show-add
+    :show-add="canAdd"
     @add="openEdit()"
     @refresh="load"
   >
@@ -20,10 +20,20 @@
         style="width: 220px"
         @keyup.enter="onSearch"
       />
-      <el-select v-model="owner" clearable filterable size="small" placeholder="客户" style="width: 180px" @change="onSearch">
+      <el-select
+        v-model="owner"
+        clearable
+        filterable
+        :filter-method="filterOwner"
+        size="small"
+        placeholder="客户码/名称"
+        style="width: 200px"
+        @change="onSearch"
+        @visible-change="onOwnerDropdown"
+      >
         <el-option label="全部客户" value="" />
         <el-option
-          v-for="o in ownerOptions"
+          v-for="o in ownerSelectOptions"
           :key="o.owner"
           :label="ownerOptionLabel(o)"
           :value="o.owner"
@@ -33,18 +43,21 @@
       <el-button size="small" type="primary" plain @click="onSearch">查询</el-button>
     </template>
     <template #extra-actions>
-      <el-button size="small" :loading="exporting" @click="exportDetail">导出明细</el-button>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
+      <el-button v-if="canExport" size="small" :loading="exporting" @click="exportDetail">导出明细</el-button>
     </template>
     <template #pager>
       <el-pagination
-        v-model:current-page="page"
-        v-model:page-size="pageSize"
+        :current-page="page"
+        :page-size="pageSize"
         :total="total"
         :page-sizes="[20, 50, 100, 200]"
         layout="total, sizes, prev, pager, next, jumper"
         small
         background
-        @current-change="load"
+        @current-change="onPageChange"
         @size-change="onPageSizeChange"
       />
     </template>
@@ -61,69 +74,85 @@
       @row-dblclick="(row) => openEdit(row)"
     >
       <el-table-column type="index" label="#" width="56" :index="(i: number) => (page - 1) * pageSize + i + 1" />
-      <el-table-column prop="material_code" label="料号" width="150" show-overflow-tooltip />
-      <el-table-column prop="material_name" label="品名" min-width="150" show-overflow-tooltip />
-      <el-table-column prop="spec" label="规格型号" min-width="160" show-overflow-tooltip />
-      <el-table-column prop="unit" label="单位" width="64" align="center" />
-      <el-table-column label="客户" min-width="120" show-overflow-tooltip>
+      <el-table-column
+        v-for="col in visibleCols"
+        :key="col.key"
+        :prop="col.prop"
+        :label="col.label"
+        v-bind="colSizeProps(col.key, col.width)"
+        :fixed="colFixed(col.key)"
+        :align="col.align || 'left'"
+        :show-overflow-tooltip="col.tooltip"
+      >
         <template #default="{ row }">
-          <template v-if="row.owners?.length">
-            <span v-for="(o, i) in row.owners" :key="o.owner">
-              {{ i ? '；' : '' }}{{ customerCode(o) }}
-            </span>
+          <template v-if="col.key === 'owners'">
+            <template v-if="row.owners?.length">
+              <span v-for="(o, i) in row.owners" :key="o.owner">
+                {{ i ? '；' : '' }}{{ customerCode(o) }}
+              </span>
+            </template>
+            <span v-else class="qty-zero">—</span>
           </template>
-          <span v-else class="qty-zero">—</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="库存" width="96" align="right">
-        <template #default="{ row }">
-          <span :class="{ 'qty-zero': !(Number(row.stock_qty) > 0) }">{{ formatQty(row.stock_qty) }}</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="可用" width="96" align="right">
-        <template #default="{ row }">
-          <span :class="{ 'qty-zero': !(Number(row.available_qty ?? row.stock_qty) > 0) }">
+          <span v-else-if="col.key === 'stock_qty'" :class="{ 'qty-zero': !(Number(row.stock_qty) > 0) }">
+            {{ formatQty(row.stock_qty) }}
+          </span>
+          <span
+            v-else-if="col.key === 'available_qty'"
+            :class="{ 'qty-zero': !(Number(row.available_qty ?? row.stock_qty) > 0) }"
+          >
             {{ formatQty(row.available_qty ?? Number(row.stock_qty || 0) - Number(row.locked_qty || 0)) }}
           </span>
-        </template>
-      </el-table-column>
-      <el-table-column label="锁定" width="88" align="right">
-        <template #default="{ row }">
-          <span :class="{ 'qty-zero': !(Number(row.locked_qty) > 0) }">{{ formatQty(row.locked_qty) }}</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="分客户数量" min-width="160" show-overflow-tooltip>
-        <template #default="{ row }">
-          <template v-if="row.owners?.length">
-            <span v-for="(o, i) in row.owners" :key="o.owner">
-              {{ i ? '；' : '' }}{{ customerCode(o) }}={{ formatQty(o.qty) }}
-            </span>
+          <el-button
+            v-else-if="col.key === 'locked_qty'"
+            link
+            :type="Number(row.locked_qty) > 0 ? 'warning' : 'info'"
+            size="small"
+            :class="{ 'qty-zero': !(Number(row.locked_qty) > 0) }"
+            title="查看锁在哪些销售单/加工单"
+            @click.stop="openLocks(row)"
+          >
+            {{ formatQty(row.locked_qty) }}
+          </el-button>
+          <template v-else-if="col.key === 'owner_qtys'">
+            <template v-if="row.owners?.length">
+              <span v-for="(o, i) in row.owners" :key="o.owner">
+                {{ i ? '；' : '' }}{{ customerCode(o) }}={{ formatQty(o.qty) }}
+              </span>
+            </template>
+            <span v-else class="qty-zero">—</span>
           </template>
-          <span v-else class="qty-zero">—</span>
-        </template>
-      </el-table-column>
-      <el-table-column prop="safety_qty" label="安全库存" width="88" align="right" />
-      <el-table-column prop="category" label="分类" width="100" show-overflow-tooltip />
-      <el-table-column label="供料" width="72" align="center">
-        <template #default="{ row }">{{ supplyLabel(row.supply_mode) }}</template>
-      </el-table-column>
-      <el-table-column label="制造" width="72" align="center">
-        <template #default="{ row }">{{ makeLabel(row.make_mode) }}</template>
-      </el-table-column>
-      <el-table-column label="状态" width="70" align="center">
-        <template #default="{ row }">
-          <el-tag :type="row.is_active !== false ? 'success' : 'info'" size="small" effect="plain">
+          <span v-else-if="col.key === 'supply_mode'">{{ supplyLabel(row.supply_mode) }}</span>
+          <span v-else-if="col.key === 'make_mode'">{{ makeLabel(row.make_mode) }}</span>
+          <el-tag
+            v-else-if="col.key === 'is_active'"
+            :type="row.is_active !== false ? 'success' : 'info'"
+            size="small"
+            effect="plain"
+          >
             {{ row.is_active !== false ? '启用' : '停用' }}
           </el-tag>
+          <span v-else>{{ col.prop ? row[col.prop as keyof StockProduct] : '' }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="160" fixed="right">
+      <el-table-column v-if="canOps" label="操作" width="160" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" size="small" @click="openEdit(row)">修改</el-button>
+          <el-button v-if="canEdit" link type="primary" size="small" @click="openEdit(row)">修改</el-button>
           <el-button link type="warning" size="small" @click="openIssues(row)">领用记录</el-button>
         </template>
       </el-table-column>
     </el-table>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
 
     <el-dialog v-model="editOpen" :title="form.id ? '修改仓储' : '新增仓储'" width="520px" destroy-on-close>
       <el-form label-width="88px" size="small">
@@ -161,6 +190,43 @@
       </template>
     </el-dialog>
 
+    <el-drawer v-model="lockOpen" size="720px" :title="`锁定占用 · ${lockCode}`" destroy-on-close>
+      <div style="margin-bottom: 12px; color: var(--erp-text-muted); font-size: 13px">
+        结存 <b>{{ formatQty(lockStockQty) }}</b>
+        · 锁定 <b>{{ formatQty(lockLockedQty) }}</b>
+        · 锁料单占用合计 <b>{{ formatQty(lockHoldQty) }}</b>
+        <div v-if="lockHint" style="margin-top: 6px">{{ lockHint }}</div>
+      </div>
+      <el-table
+        v-loading="lockLoading"
+        :data="lockRows"
+        border
+        size="small"
+        height="100%"
+        empty-text="当前没有锁料占用"
+      >
+        <el-table-column prop="lock_no" label="锁料单" width="140" show-overflow-tooltip />
+        <el-table-column prop="so_no" label="销售单" min-width="130" show-overflow-tooltip />
+        <el-table-column label="加工单" min-width="140" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ (row.mo_nos && row.mo_nos.length ? row.mo_nos.join(' / ') : row.mo_no) || '—' }}
+          </template>
+        </el-table-column>
+        <el-table-column prop="owner" label="货主" width="88" />
+        <el-table-column label="占用" width="88" align="right">
+          <template #default="{ row }">{{ formatQty(row.qty) }}</template>
+        </el-table-column>
+        <el-table-column prop="process" label="工序" width="72" />
+        <el-table-column label="齐套" width="80">
+          <template #default="{ row }">{{ row.kit_status_label || row.kit_status || '—' }}</template>
+        </el-table-column>
+        <el-table-column prop="locked_by" label="锁料人" width="88" show-overflow-tooltip />
+        <el-table-column label="锁料时间" width="160">
+          <template #default="{ row }">{{ formatTime(row.locked_at) || '—' }}</template>
+        </el-table-column>
+      </el-table>
+    </el-drawer>
+
     <el-drawer v-model="issueOpen" size="92%" :title="`领用记录 · ${issueCode}`" destroy-on-close>
       <div style="margin-bottom: 12px; color: var(--erp-text-muted); font-size: 13px">
         共 {{ issueRows.length }} 条 · 当前库存合计：<b>{{ formatQty(issueStockQty) }}</b>
@@ -176,7 +242,7 @@
         border
         stripe
         size="small"
-        height="calc(100vh - 180px)"
+        height="100%"
         table-layout="fixed"
       >
         <el-table-column prop="doc_no" label="发料单号" width="140" fixed="left" show-overflow-tooltip />
@@ -220,20 +286,80 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { usePersistedPager } from '@/composables/usePersistedPager'
+import { useTableLayout } from '@/composables/useTableLayout'
+import { usePagePerms } from '@/composables/usePagePerms'
+
 import { ElMessage } from 'element-plus'
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { downloadExcel } from '@/utils/exportExcel'
+import { codeNameMatches } from '@/utils/codeNameSearch'
 import {
   fetchStockOwners,
   fetchStockProductIssues,
+  fetchStockProductLocks,
   fetchStockProducts,
   saveStockProduct,
   type StockOwnerBalance,
   type StockProduct,
   type StockProductIssueRow,
+  type StockProductLockRow,
 } from '@/api/master'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('info-goods')
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'material_code', label: '料号', prop: 'material_code', width: 150, tooltip: true },
+  { key: 'material_name', label: '品名', prop: 'material_name', width: 150, tooltip: true },
+  { key: 'spec', label: '规格型号', prop: 'spec', width: 160, tooltip: true },
+  { key: 'unit', label: '单位', prop: 'unit', width: 64, align: 'center' },
+  { key: 'owners', label: '客户', width: 120, tooltip: true },
+  { key: 'stock_qty', label: '库存', width: 96, align: 'right' },
+  { key: 'available_qty', label: '可用', width: 96, align: 'right' },
+  { key: 'locked_qty', label: '锁定', width: 88, align: 'right' },
+  { key: 'owner_qtys', label: '分客户数量', width: 160, tooltip: true },
+  { key: 'safety_qty', label: '安全库存', prop: 'safety_qty', width: 88, align: 'right' },
+  { key: 'category', label: '分类', prop: 'category', width: 100, tooltip: true },
+  { key: 'supply_mode', label: '供料', width: 72, align: 'center' },
+  { key: 'make_mode', label: '制造', width: 72, align: 'center' },
+  { key: 'is_active', label: '状态', width: 70, align: 'center' },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'master.goods',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const loading = ref(false)
 const saving = ref(false)
@@ -243,8 +369,11 @@ const q = ref('')
 const hasStockOnly = ref(false)
 const owner = ref('')
 const ownerOptions = ref<StockOwnerBalance[]>([])
-const page = ref(1)
-const pageSize = ref(50)
+const ownerSelectOptions = ref<StockOwnerBalance[]>([])
+const { page, pageSize, applyPageSize, applyCurrentPage } = usePersistedPager({
+  key: 'master.goods',
+  defaultPageSize: 50,
+})
 const rows = ref<StockProduct[]>([])
 const total = ref(0)
 const editOpen = ref(false)
@@ -268,6 +397,15 @@ const issueCode = ref('')
 const issueStockQty = ref(0)
 const issueOwners = ref<Array<{ owner: string; owner_label: string; qty: number }>>([])
 const issueRows = ref<StockProductIssueRow[]>([])
+
+const lockOpen = ref(false)
+const lockLoading = ref(false)
+const lockCode = ref('')
+const lockStockQty = ref(0)
+const lockLockedQty = ref(0)
+const lockHoldQty = ref(0)
+const lockHint = ref('')
+const lockRows = ref<StockProductLockRow[]>([])
 
 function supplyLabel(v?: string) {
   const m: Record<string, string> = { purchase: '采购', customer: '客供', none: '不采' }
@@ -301,6 +439,24 @@ function ownerOptionLabel(o: StockOwnerBalance) {
   return `${label} (结存0)`
 }
 
+function filterOwner(query: string) {
+  const q = (query || '').trim()
+  if (!q) {
+    ownerSelectOptions.value = ownerOptions.value.slice()
+    return
+  }
+  ownerSelectOptions.value = ownerOptions.value.filter((o) =>
+    codeNameMatches(
+      { id: o.owner, code: o.owner, name: String((o as { owner_label?: string }).owner_label || '') },
+      q,
+    ),
+  )
+}
+
+function onOwnerDropdown(open: boolean) {
+  if (open) ownerSelectOptions.value = ownerOptions.value.slice()
+}
+
 function formatTime(v: unknown) {
   if (!v) return '—'
   const s = String(v)
@@ -315,6 +471,7 @@ async function loadOwners() {
   } catch {
     ownerOptions.value = [{ owner: 'internal', owner_label: '自购', qty: 0 }]
   }
+  ownerSelectOptions.value = ownerOptions.value.slice()
 }
 
 async function load(opts?: { quiet?: boolean }) {
@@ -351,8 +508,13 @@ function onEmsFilter(payload: { prop: string; keyword: string }) {
   return true
 }
 
-function onPageSizeChange() {
-  page.value = 1
+function onPageChange(p: number) {
+  if (!applyCurrentPage(p)) return
+  load()
+}
+
+function onPageSizeChange(size: number) {
+  if (!applyPageSize(size)) return
   load()
 }
 
@@ -388,6 +550,30 @@ function openEdit(row?: StockProduct) {
       is_active: true })
   }
   editOpen.value = true
+}
+
+async function openLocks(row: StockProduct) {
+  lockCode.value = row.material_code
+  lockStockQty.value = Number(row.stock_qty || 0)
+  lockLockedQty.value = Number(row.locked_qty || 0)
+  lockHoldQty.value = 0
+  lockHint.value = ''
+  lockRows.value = []
+  lockOpen.value = true
+  lockLoading.value = true
+  try {
+    const res = await fetchStockProductLocks(row.material_code)
+    lockStockQty.value = Number(res.stock_qty || 0)
+    lockLockedQty.value = Number(res.locked_qty || 0)
+    lockHoldQty.value = Number(res.hold_qty || 0)
+    lockHint.value = String(res.hint || '')
+    lockRows.value = res.items || []
+  } catch (e: any) {
+    ElMessage.error(e?.message || '加载锁定占用失败')
+    lockRows.value = []
+  } finally {
+    lockLoading.value = false
+  }
 }
 
 async function openIssues(row: StockProduct) {
@@ -428,7 +614,8 @@ async function save() {
   }
 }
 
-async function reloadPage() {
+async function reloadPage(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
   await loadOwners()
   await load()
 }

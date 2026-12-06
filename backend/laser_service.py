@@ -696,26 +696,124 @@ def import_enjiu_print_barcode_register(
 
 
 def rematch_aoi_to_laser(db: Session, limit: int = 5000) -> dict[str, int]:
-    """只重挂尚未归属采购单的 AOI 条码，避免每轮扫全表。"""
+    """按条码重挂 SMT-AOI：统一走 resolve_smt_purchase。
+
+    面别一律按程序名 T/B。
+    扫描空单/无批次，以及「当前采购单不含该料号」的错挂行。
+    """
+    from sqlalchemy import or_
+
+    from aoi_match_service import (
+        extract_model_code,
+        extract_model_from_program,
+        is_auto_device_sn,
+        is_placeholder_prod_no,
+        purchase_has_model,
+        resolve_smt_purchase,
+    )
+    from aoi_sync import side_from_program_name
+
     rows = (
         db.query(AoiBoardResult)
-        .filter((AoiBoardResult.purchase_no.is_(None)) | (AoiBoardResult.purchase_no == ""))
+        .filter(
+            or_(
+                AoiBoardResult.purchase_no.is_(None),
+                AoiBoardResult.purchase_no == "",
+                AoiBoardResult.laser_batch_id.is_(None),
+            )
+        )
         .order_by(AoiBoardResult.id.desc())
         .limit(limit)
         .all()
     )
-    matched = unmatched = 0
+    # 追加：已挂单但料号不在该采购单上的错挂（再扫一批最近记录）
+    extra = (
+        db.query(AoiBoardResult)
+        .filter(
+            AoiBoardResult.purchase_no.isnot(None),
+            AoiBoardResult.purchase_no != "",
+            AoiBoardResult.model_code.isnot(None),
+            AoiBoardResult.model_code != "",
+        )
+        .order_by(AoiBoardResult.id.desc())
+        .limit(min(limit, 3000))
+        .all()
+    )
+    seen = {id(r) for r in rows}
+    for r in extra:
+        if id(r) in seen:
+            continue
+        pn = (r.purchase_no or "").strip()
+        mc = (r.model_code or "").strip()
+        if pn and mc and not purchase_has_model(db, pn, mc):
+            rows.append(r)
+            seen.add(id(r))
+
+    matched = fixed = unmatched = 0
+
     for row in rows:
-        batch = find_laser_batch_for_barcode(db, row.barcode)
-        if batch:
-            row.purchase_no = batch.purchase_no
-            row.customer_id = batch.customer_id
-            row.laser_batch_id = batch.id
-            row.model_code = batch.model_code
-            matched += 1
-        else:
+        bc = (row.barcode or "").strip()
+        if not bc:
             unmatched += 1
-    return {"scanned": len(rows), "matched": matched, "unmatched": unmatched}
+            continue
+        changed = False
+        prog_mc = extract_model_from_program(row.program_name or "") or extract_model_code(
+            {"programName": row.program_name or "", "program": row.program_name or ""},
+            barcode=bc,
+        )
+        if prog_mc and (
+            not (row.model_code or "").strip()
+            or is_auto_device_sn(row.model_code or "")
+        ):
+            row.model_code = prog_mc
+            changed = True
+
+        raw_prod = (getattr(row, "prod_no", None) or "").strip()
+        if raw_prod and is_placeholder_prod_no(raw_prod):
+            raw_prod = ""
+        hit = resolve_smt_purchase(
+            db,
+            barcode=bc,
+            model_code=(row.model_code or prog_mc or "") or "",
+            program_name=str(row.program_name or ""),
+            device_pn=raw_prod,
+            raw_pn=raw_prod,
+        )
+        if hit.source in ("print", "batch", "score"):
+            matched += 1
+        if hit.purchase_no and hit.purchase_no != (row.purchase_no or "").strip():
+            row.purchase_no = hit.purchase_no
+            changed = True
+        if hit.customer_id and (row.customer_id or None) != hit.customer_id:
+            row.customer_id = hit.customer_id
+            changed = True
+        if hit.laser_batch_id and row.laser_batch_id != hit.laser_batch_id:
+            row.laser_batch_id = hit.laser_batch_id
+            changed = True
+        if hit.model_code and (
+            not (row.model_code or "").strip() or is_auto_device_sn(row.model_code or "")
+        ):
+            row.model_code = hit.model_code
+            changed = True
+
+        # 面别：一律程序名 T/B
+        forced = side_from_program_name(str(row.program_name or ""))
+        if forced and (row.side or "").strip() != forced:
+            row.side = forced
+            changed = True
+
+        if changed:
+            fixed += 1
+        elif not (row.purchase_no or "").strip():
+            unmatched += 1
+    if fixed:
+        db.flush()
+    return {
+        "scanned": len(rows),
+        "matched": matched,
+        "fixed": fixed,
+        "unmatched": unmatched,
+    }
 
 
 def import_laser_excel(
@@ -780,6 +878,10 @@ def boards_for_purchase(
     customer_id: str = "",
     keyword: str = "",
     result: str = "",
+    side: str = "",
+    model_code: str = "",
+    line_key: str = "",
+    batch_pur_qty: float | None = None,
     include_items: bool = True,
     limit: int = 5000,
 ) -> dict[str, Any]:
@@ -788,23 +890,181 @@ def boards_for_purchase(
     与 ICT 一致：条码打印/挂单后 AOI.customer_id 常为 barcode_print，
     而订单行是 ems:A139，列表计数又不按客户过滤——此处**不按 customer_id
     过滤**，只按 purchase_no 圈定，避免「有数量无明细」。
+
+    side=T|B 时按面别过滤合计与明细（AOI-T / AOI-B 列点进）。
+    model_code 有值时按料号过滤，避免一单多机型混在明细里。
+    line_key / batch_pur_qty：同料多行按打印区间锁本行，与进度列一致。
     """
     pn = (purchase_no or "").strip()
     _ = customer_id  # 保留参数兼容前端，故意不用作过滤
+    from aoi_match_service import models_compatible, normalize_loose
     from aoi_sync import format_aoi_defect_summary
-    from aoi_yield_export import format_aoi_defect_pairs, format_aoi_defect_phenomena
-    from device_board_archive import purchase_board_stats
+    from aoi_yield_export import (
+        format_aoi_defect_items,
+        format_aoi_defect_pairs,
+        format_aoi_defect_phenomena,
+    )
+    from device_board_archive import (
+        _purchase_family_keys,
+        purchase_board_stats,
+        resolve_line_laser_batch_ids,
+    )
+    from mrs_shopfloor_service import aoi_final_judgment
+    from sqlalchemy import func, or_
 
-    stats = purchase_board_stats(db, pn, kind="aoi", customer_id="")
-    total_n = stats["total"]
-    pass_n = stats["pass_count"]
-    fail_n = stats["fail_count"]
+    def aoi_final_of(row: Any) -> str | None:
+        v = aoi_final_judgment(row)
+        return v or None
 
-    base = db.query(AoiBoardResult).filter(AoiBoardResult.purchase_no == pn)
+    side_f = (side or "").strip().upper()
+    if side_f not in ("T", "B"):
+        side_f = ""
+    model_f = (model_code or "").strip()
+    lk = (line_key or "").strip()
+    batch_ids = None
+    if lk or (batch_pur_qty is not None and float(batch_pur_qty) > 1e-9):
+        try:
+            batch_ids = resolve_line_laser_batch_ids(
+                db,
+                purchase_no=pn,
+                model_code=model_f,
+                line_key=lk,
+                batch_pur_qty=batch_pur_qty,
+            )
+        except Exception:
+            batch_ids = None
 
-    # 明细仍以热表为主；归档通过合计已计入 total/pass/fail
-    from sqlalchemy import func
+    fam = list(_purchase_family_keys(pn) or [pn])
+    pn_filter = or_(
+        AoiBoardResult.purchase_no.in_(fam),
+        AoiBoardResult.purchase_no.like(f"{pn}-%"),
+    )
+    base = db.query(AoiBoardResult)
+    if batch_ids is not None:
+        if not batch_ids:
+            # 同料多行本行无打印区间：不展示其它行机台数
+            base = base.filter(AoiBoardResult.id < 0)
+        else:
+            base = base.filter(AoiBoardResult.laser_batch_id.in_(batch_ids))
+    else:
+        base = base.filter(pn_filter)
+    if model_f:
+        model_norm = normalize_loose(model_f)
+        cand_q = db.query(AoiBoardResult.model_code).filter(
+            AoiBoardResult.model_code.isnot(None),
+            AoiBoardResult.model_code != "",
+        )
+        if batch_ids:
+            cand_q = cand_q.filter(AoiBoardResult.laser_batch_id.in_(batch_ids))
+        else:
+            cand_q = cand_q.filter(pn_filter)
+        cand_models = {
+            (r[0] or "").strip()
+            for r in cand_q.distinct().all()
+            if (r[0] or "").strip()
+        }
+        matched = [
+            m
+            for m in cand_models
+            if models_compatible(model_f, m) or normalize_loose(m) == model_norm
+        ]
+        if matched:
+            base = base.filter(AoiBoardResult.model_code.in_(matched))
+        else:
+            base = base.filter(AoiBoardResult.model_code == model_f)
+    # 与 classify_aoi_tb_side 一致：明确 B → B；其余（空/乱码/历史）→ T
+    _b_side = or_(
+        AoiBoardResult.side.in_(
+            ("B", "B面", "BOT", "BOTTOM", "Bot", "Bottom", "bot", "bottom")
+        ),
+        AoiBoardResult.side.ilike("B%"),
+        AoiBoardResult.side.contains("底"),
+    )
+    if side_f == "T":
+        base = base.filter(
+            or_(
+                AoiBoardResult.side.is_(None),
+                AoiBoardResult.side == "",
+                ~_b_side,
+            )
+        )
+    elif side_f == "B":
+        base = base.filter(_b_side)
 
+    # 列表 AOI-T/B 会把「机台该面没有、但工序人工扫了 smt_t/smt_b」的板补进数量；
+    # 明细若不并入，就会出现「有数量无明细」（本单 T=197 全是人工扫码）。
+    from models import ProcessScanRecord
+    from process_scan_service import _count_station_key
+
+    side_station = "smt_t" if side_f == "T" else ("smt_b" if side_f == "B" else "")
+    machine_side_codes = {
+        (r.barcode or "").strip().upper()
+        for r in base.with_entities(AoiBoardResult.barcode).all()
+        if (r.barcode or "").strip()
+    }
+    scan_extras: list[ProcessScanRecord] = []
+    if side_station and not (batch_ids is not None and not batch_ids):
+        seen_scan: set[str] = set()
+        scan_q = db.query(ProcessScanRecord)
+        if batch_ids is not None:
+            scan_q = scan_q.filter(ProcessScanRecord.laser_batch_id.in_(batch_ids))
+        else:
+            scan_q = scan_q.filter(
+                or_(
+                    ProcessScanRecord.purchase_no.in_(fam),
+                    ProcessScanRecord.purchase_no.like(f"{pn}-%"),
+                )
+            )
+        for s in scan_q.order_by(
+            ProcessScanRecord.scanned_at.desc(), ProcessScanRecord.id.desc()
+        ).all():
+            if _count_station_key(s.station or "") != side_station:
+                continue
+            if model_f:
+                sm = (s.model_code or "").strip()
+                if sm and not (
+                    models_compatible(model_f, sm) or normalize_loose(sm) == normalize_loose(model_f)
+                ):
+                    continue
+                if not sm:
+                    continue
+            code = (s.barcode or "").strip().upper()
+            if not code or code in machine_side_codes or code in seen_scan:
+                continue
+            seen_scan.add(code)
+            scan_extras.append(s)
+
+    def _scan_result_bucket(s: ProcessScanRecord) -> str:
+        """人工过站无判定时按 PASS 计，与列表补差数量对齐。"""
+        for v in (
+            getattr(s, "final_result", None),
+            getattr(s, "manual_result", None),
+            getattr(s, "ori_result", None),
+        ):
+            u = (v or "").strip().upper()
+            if u in ("FAIL", "FALL", "NG"):
+                return "FAIL"
+            if u == "PASS":
+                return "PASS"
+        return "PASS"
+
+    if side_f:
+        result_u0 = func.upper(AoiBoardResult.result)
+        total_n = int(base.count() or 0) + len(scan_extras)
+        pass_n = int(base.filter(result_u0 == "PASS").count() or 0)
+        fail_n = int(base.filter(result_u0.in_(("FAIL", "FALL", "NG"))).count() or 0)
+        for s in scan_extras:
+            if _scan_result_bucket(s) == "FAIL":
+                fail_n += 1
+            else:
+                pass_n += 1
+    else:
+        stats = purchase_board_stats(db, pn, kind="aoi", customer_id="")
+        total_n = stats["total"]
+        pass_n = stats["pass_count"]
+        fail_n = stats["fail_count"]
+
+    # 明细仍以热表为主；归档通过合计已计入 total/pass/fail（无面别过滤时）
     result_u = func.upper(AoiBoardResult.result)
 
     items: list[dict] = []
@@ -838,6 +1098,7 @@ def boards_for_purchase(
             raw_for_ph = (defect_detail or remark or defect_summary or "").strip()
             defect_phenomenon = format_aoi_defect_phenomena(raw_for_ph) or None
             defect_pairs = format_aoi_defect_pairs(raw_for_ph) or None
+            defect_items = format_aoi_defect_items(raw_for_ph)
             items.append(
                 {
                     "barcode": r.barcode,
@@ -850,8 +1111,12 @@ def boards_for_purchase(
                     "side": r.side,
                     "result": ("FAIL" if (r.result or "").upper() == "FALL" else r.result),
                     "ori_result": getattr(r, "ori_result", None),
+                    "manual_result": getattr(r, "manual_result", None),
+                    "final_result": aoi_final_of(r),
                     "machine": r.machine,
                     "site_no": getattr(r, "site_no", None),
+                    "operator_no": getattr(r, "operator_no", None),
+                    "operator_name": getattr(r, "operator_name", None),
                     "line_name": r.line_name,
                     "part_sn": getattr(r, "part_sn", None),
                     "track_name": getattr(r, "track_name", None),
@@ -866,10 +1131,67 @@ def boards_for_purchase(
                     "defect_detail": defect_detail,
                     "defect_phenomenon": defect_phenomenon,
                     "defect_pairs": defect_pairs,
+                    "defect_items": defect_items,
                     "tested_at": r.tested_at.isoformat() if r.tested_at else None,
                     "source_file": r.source_file,
+                    "source_kind": "machine",
                 }
             )
+        # 补入列表已计入、机台该面没有的工序人工扫码
+        if side_station and len(items) < limit:
+            kw_u = kw.upper()
+            for s in scan_extras:
+                if len(items) >= limit:
+                    items_truncated = True
+                    break
+                code = (s.barcode or "").strip()
+                if kw and kw_u not in code.upper():
+                    continue
+                bucket = _scan_result_bucket(s)
+                if result_filter in ("FAIL", "FALL", "NG") and bucket != "FAIL":
+                    continue
+                if result_filter == "PASS" and bucket != "PASS":
+                    continue
+                if result_filter and result_filter not in ("ALL", "PASS", "FAIL", "FALL", "NG"):
+                    continue
+                items.append(
+                    {
+                        "barcode": code,
+                        "main_pcb_seq": None,
+                        "prod_no": s.purchase_no,
+                        "model_code": s.model_code,
+                        "program_name": None,
+                        "laser_date": None,
+                        "seq": None,
+                        "side": "T面" if side_f == "T" else ("B面" if side_f == "B" else None),
+                        "result": bucket,
+                        "ori_result": getattr(s, "ori_result", None),
+                        "manual_result": getattr(s, "manual_result", None),
+                        "final_result": getattr(s, "final_result", None) or bucket,
+                        "machine": None,
+                        "site_no": None,
+                        "operator_no": None,
+                        "operator_name": getattr(s, "operator", None),
+                        "line_name": None,
+                        "part_sn": None,
+                        "track_name": None,
+                        "company_no": None,
+                        "point_qty": None,
+                        "bad_point_qty": None,
+                        "begin_time": None,
+                        "end_time": None,
+                        "created_datetime": None,
+                        "aoi_remark": "工序人工扫码（列表 AOI 补差）",
+                        "defect_summary": None,
+                        "defect_detail": None,
+                        "defect_phenomenon": None,
+                        "defect_pairs": None,
+                        "defect_items": [],
+                        "tested_at": s.scanned_at.isoformat() if s.scanned_at else None,
+                        "source_file": f"process_scan:{s.station}",
+                        "source_kind": "process_scan",
+                    }
+                )
 
     batches = (
         db.query(LaserBatch)
@@ -901,12 +1223,43 @@ def boards_for_purchase(
     }
 
 
-def resolve_packing_line_by_laser(db, barcode: str = "", **_kwargs):
-    """开发补齐：按镭雕登记尝试匹配订单/批次。"""
+def resolve_packing_line_by_laser(db, barcode: str = "", selected_line_key: str = "", **_kwargs):
+    """按镭雕/贴码登记匹配包装订单行。
+
+    返回 (SrmOrder|None, LaserBatch|None, err|None)。
+    无登记时不拦截（None, None, None），沿用操作员选中的行。
+    """
+    from models import SrmOrder
+
     batch = find_laser_batch_for_barcode(db, barcode or "")
     if not batch:
-        return None, None, "未匹配到镭雕批次"
-    return getattr(batch, "purchase_no", None) or getattr(batch, "order_no", None), batch, None
+        return None, None, None
+    pn = (getattr(batch, "purchase_no", None) or "").strip()
+    model = (getattr(batch, "model_code", None) or "").strip()
+    if not pn:
+        return None, batch, None
+    q = db.query(SrmOrder).filter(SrmOrder.purchase_no == pn)
+    if model:
+        rows = q.filter(SrmOrder.product_goods_no == model).all()
+        if not rows:
+            rows = q.all()
+    else:
+        rows = q.all()
+    if not rows:
+        return None, batch, f"镭雕登记订单 {pn} 在系统中不存在"
+    selected = (selected_line_key or "").strip()
+    if selected:
+        for r in rows:
+            if (r.line_key or "") == selected:
+                return r, batch, None
+        # 选中行与登记订单不一致：硬拦，防止串单
+        hit = rows[0]
+        return (
+            None,
+            batch,
+            f"该板码属于订单 {pn}/{model or '—'}，与当前选中行不一致",
+        )
+    return rows[0], batch, None
 
 
 def filter_orders_by_laser_register(db, orders, *, preserve_keyword: str = ""):

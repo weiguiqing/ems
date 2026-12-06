@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
+from timeutil import now_shanghai
 from models import (
     MaterialLot,
     PcbaSn,
@@ -19,7 +20,7 @@ from models import (
     SnProcessLog,
 )
 
-DEFAULT_ROUTE = ["W01", "W04", "W07", "W10", "W14", "W13", "W21", "W26"]
+DEFAULT_ROUTE = ["smt", "prep", "plugin", "post_solder", "ict", "assy", "packing"]
 
 
 def _now_iso() -> str:
@@ -789,7 +790,12 @@ def pick_scan_line(
         from production_service import parse_doc_mount_group
 
         _, lines = get_material_doc(db, mat.id)
-        allow_over = parse_doc_mount_group(mat.remark) == "SMT"
+        from production_service import _required_map, get_mo
+
+        mo = get_mo(db, int(mat.mo_id)) if mat.mo_id else None
+        allow_over = parse_doc_mount_group(mat.remark) == "SMT" and bool(
+            mo and _required_map(db, mo)
+        )
         lot = find_lot(db, lot_barcode)
         raw_code = (lot.material_code if lot else (lot_barcode or "")).strip()
         btype = detect_barcode_type(lot_barcode)
@@ -1201,7 +1207,7 @@ def complete_pick(db: Session, pick_id: int, *, operator: str = "") -> dict[str,
     if bad:
         raise ValueError("仍有行未拣满")
     doc.status = "closed"
-    doc.closed_at = datetime.utcnow()
+    doc.closed_at = now_shanghai()
     append_scan_event(
         db,
         scene="pick_complete",
@@ -1335,21 +1341,30 @@ def station_action(
 
 
 def _route_for_mo(mo: Optional[ProductionOrder]) -> list[str]:
+    from plant_station import to_plant_station
+
     if not mo or not (mo.route_steps or "").strip():
         return list(DEFAULT_ROUTE)
     try:
         data = json.loads(mo.route_steps)
         steps = data.get("steps") if isinstance(data, dict) else data
-        codes = []
+        codes: list[str] = []
+        seen: set[str] = set()
         for s in steps or []:
+            raw = ""
             if isinstance(s, dict):
                 if s.get("enabled") is False:
                     continue
-                code = (s.get("route_no") or s.get("code") or s.get("station_code") or "").strip()
-                if code:
-                    codes.append(code)
-            elif isinstance(s, str) and s.strip():
-                codes.append(s.strip())
+                raw = (s.get("route_no") or s.get("code") or s.get("station_code") or "").strip()
+            elif isinstance(s, str):
+                raw = s.strip()
+            if not raw:
+                continue
+            code = to_plant_station(raw) or raw
+            if code in seen:
+                continue
+            seen.add(code)
+            codes.append(code)
         return codes or list(DEFAULT_ROUTE)
     except Exception:
         return list(DEFAULT_ROUTE)
@@ -1476,7 +1491,7 @@ def sn_pass(
         operator=operator or "",
         device_id=device_id or "",
         remark=f"qty_defect={qty_defect}" if qty_defect else "",
-        scanned_at=datetime.utcnow(),
+        scanned_at=now_shanghai(),
     )
     db.add(log)
     nxt = next((s for s in route if s not in passed), None)

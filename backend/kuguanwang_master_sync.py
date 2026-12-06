@@ -188,6 +188,95 @@ def sync_goods(
     return {"fetched": fetched, "created": created, "updated": updated, "start_page": start_page}
 
 
+def _kgw_bom_enabled(head: dict[str, Any]) -> bool:
+    """库管王 BOM 是否「启用」。
+
+    列表「状态」列对应 isOn（启用/禁用）；「单据状态」是 statusName（如生效），不能当启用判据。
+    禁用不同步；已入库的禁用版在 sync 时删除。
+    """
+    if head.get("isOn") is False:
+        return False
+    if head.get("isOn") is True:
+        return True
+    name = _s(head.get("statusName") or head.get("status") or "")
+    if "禁用" in name or "停用" in name or "作废" in name:
+        return False
+    if "启用" in name:
+        return True
+    sid = int(head.get("statusId") or 0)
+    # 无 isOn 时兜底：1/8 常见为生效类
+    return sid in (1, 8)
+
+
+def _find_kgw_bom_row(
+    db: Session,
+    *,
+    bom_id: Any,
+    model_code: str,
+    purchase_no: str,
+) -> Optional[BomModel]:
+    """按库管王 id / BOM编号+成品编码定位（客户可能已被销售回填，不限 customer_id=kgw）。"""
+    src = f"kuguanwang:bom:{bom_id}" if bom_id not in (None, "") else ""
+    if src:
+        row = db.query(BomModel).filter(BomModel.source_file == src).first()
+        if row:
+            return row
+    if model_code and purchase_no:
+        row = (
+            db.query(BomModel)
+            .filter(BomModel.model_code == model_code, BomModel.purchase_no == purchase_no)
+            .order_by(BomModel.id.desc())
+            .first()
+        )
+        if row:
+            return row
+    return None
+
+
+def _rebind_bom_refs(db: Session, old_id: int, new_id: Optional[int], bom_no: str = "") -> None:
+    """删除禁用 BOM 前，尽量把引用改到同成品启用版。"""
+    from models import ErpSalesOrderLine, ProductionOrder, ProductionPlanLine, SrmOrder
+
+    if new_id and new_id != old_id:
+        vals: dict[Any, Any] = {ErpSalesOrderLine.bom_model_id: new_id}
+        if bom_no:
+            vals[ErpSalesOrderLine.bom_no] = bom_no
+        db.query(ErpSalesOrderLine).filter(ErpSalesOrderLine.bom_model_id == old_id).update(
+            vals, synchronize_session=False
+        )
+        for model in (ProductionOrder, ProductionPlanLine, SrmOrder):
+            db.query(model).filter(model.bom_model_id == old_id).update(
+                {model.bom_model_id: new_id}, synchronize_session=False
+            )
+    else:
+        db.query(ErpSalesOrderLine).filter(ErpSalesOrderLine.bom_model_id == old_id).update(
+            {ErpSalesOrderLine.bom_model_id: None}, synchronize_session=False
+        )
+
+
+def _delete_kgw_bom_row(db: Session, row: BomModel) -> None:
+    from bom_erp_service import delete_bom
+
+    # 同成品若有其它启用 BOM，先改绑再删
+    keep = (
+        db.query(BomModel)
+        .filter(
+            BomModel.model_code == (row.model_code or ""),
+            BomModel.is_active.is_(True),
+            BomModel.id != row.id,
+        )
+        .order_by(BomModel.id.desc())
+        .first()
+    )
+    _rebind_bom_refs(
+        db,
+        row.id,
+        keep.id if keep else None,
+        (keep.purchase_no if keep else "") or "",
+    )
+    delete_bom(db, row.id)
+
+
 def sync_boms(
     db: Session,
     client: KuguanwangClient,
@@ -197,7 +286,11 @@ def sync_boms(
     with_details: bool = True,
     commit_every: int = 50,
 ) -> dict[str, int]:
+    """同步库管王「启用」BOM；禁用版跳过且删除已入库记录。"""
     created = updated = fetched = detail_lines = 0
+    skipped_disabled = deleted_disabled = 0
+    enabled_kgw_ids: set[int] = set()
+
     for head in client.iter_boms(page_size=page_size, max_pages=max_pages):
         fetched += 1
         bom_id = head.get("id")
@@ -206,15 +299,26 @@ def sync_boms(
             continue
         serial_no = _s(head.get("serialNo"), 128)
         purchase_no = serial_no  # 库管王 BOM 编号占 purchase_no，便于区分版本
-        row = (
-            db.query(BomModel)
-            .filter(
-                BomModel.customer_id == "kgw",
-                BomModel.model_code == model_code,
-                BomModel.purchase_no == purchase_no,
-            )
-            .first()
-        )
+        row = _find_kgw_bom_row(db, bom_id=bom_id, model_code=model_code, purchase_no=purchase_no)
+
+        if not _kgw_bom_enabled(head):
+            skipped_disabled += 1
+            if row:
+                try:
+                    _delete_kgw_bom_row(db, row)
+                    deleted_disabled += 1
+                except Exception as e:
+                    logger.warning("删除禁用 BOM 失败 id=%s ems=%s: %s", bom_id, getattr(row, "id", None), e)
+            if commit_every and fetched % commit_every == 0:
+                db.commit()
+            continue
+
+        if bom_id not in (None, ""):
+            try:
+                enabled_kgw_ids.add(int(bom_id))
+            except (TypeError, ValueError):
+                pass
+
         if not row:
             row = BomModel(
                 internal_code="KGW",
@@ -232,11 +336,13 @@ def sync_boms(
         if (row.customer_name or "").strip() in ("库管王", "kgw"):
             row.customer_name = ""
         row.internal_code = "KGW"
+        row.model_code = model_code
+        row.purchase_no = purchase_no
         row.model_name = _s(head.get("goodsName"), 256)
         row.model_spec = _s(head.get("specValue") or head.get("bomVersion"), 512)
         row.folder_name = serial_no
         row.source_file = f"kuguanwang:bom:{bom_id}"
-        row.is_active = int(head.get("statusId") or 0) in (1, 8) or bool(head.get("isOn"))
+        row.is_active = True
         row.remark = _s(head.get("notes") or f"version={head.get('bomVersion')}", 256)
         row.eng_review_status = "approved"
         row.synced_at = _now()
@@ -283,18 +389,45 @@ def sync_boms(
         if commit_every and fetched % commit_every == 0:
             db.commit()
             logger.info(
-                "BOM 同步进度: fetched=%s created=%s updated=%s lines=%s",
+                "BOM 同步进度: fetched=%s created=%s updated=%s lines=%s skipped_disabled=%s deleted_disabled=%s",
                 fetched,
                 created,
                 updated,
                 detail_lines,
+                skipped_disabled,
+                deleted_disabled,
             )
+
+    # 兜底：库管王来源但不在本轮启用集合里的，视为禁用残留删除
+    if enabled_kgw_ids and max_pages == 0:
+        leftovers = (
+            db.query(BomModel)
+            .filter(BomModel.source_file.like("kuguanwang:bom:%"))
+            .all()
+        )
+        for row in leftovers:
+            src = row.source_file or ""
+            try:
+                kid = int(src.rsplit(":", 1)[-1])
+            except (TypeError, ValueError):
+                continue
+            if kid in enabled_kgw_ids:
+                continue
+            try:
+                _delete_kgw_bom_row(db, row)
+                deleted_disabled += 1
+            except Exception as e:
+                logger.warning("清理非启用库管王 BOM 失败 ems=%s src=%s: %s", row.id, src, e)
+
     db.flush()
     return {
         "fetched": fetched,
         "created": created,
         "updated": updated,
         "detail_lines": detail_lines,
+        "skipped_disabled": skipped_disabled,
+        "deleted_disabled": deleted_disabled,
+        "enabled": len(enabled_kgw_ids),
     }
 
 

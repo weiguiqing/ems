@@ -59,6 +59,19 @@ export function approveMaterialInbound(receiptNo: string) {
   )
 }
 
+export function approveMaterialInboundBatch(receiptNos: string[]) {
+  return apiFetch<{
+    success_count: number
+    fail_count: number
+    line_count: number
+    items: Array<{ receipt_no: string; line_count: number; status: string }>
+    failed: Array<{ receipt_no: string; error: string }>
+  }>('/warehouse/material-inbounds/approve-batch', {
+    method: 'POST',
+    body: JSON.stringify({ receipt_nos: receiptNos }),
+  })
+}
+
 export function reverseMaterialInbound(receiptNo: string) {
   return apiFetch<{ receipt_no: string; line_count: number; status: string }>(
     `/warehouse/material-inbounds/${encodeURIComponent(receiptNo)}/reverse`,

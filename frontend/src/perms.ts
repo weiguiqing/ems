@@ -1,6 +1,6 @@
 import type { AuthUser } from '@/types/auth'
 
-/** MRS 界面动作，名称固定 */
+/** MRS 界面动作，名称固定；ops=列表「操作」列 */
 export const MRS_ACTIONS = [
   { key: 'view', title: '查看' },
   { key: 'add', title: '新增' },
@@ -9,6 +9,7 @@ export const MRS_ACTIONS = [
   { key: 'audit', title: '审核' },
   { key: 'unaudit', title: '反审核' },
   { key: 'export', title: '导出' },
+  { key: 'ops', title: '操作列' },
 ] as const
 
 export type MrsAction = (typeof MRS_ACTIONS)[number]['key']

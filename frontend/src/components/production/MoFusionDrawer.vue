@@ -54,7 +54,7 @@
           <p class="line">卡在：{{ fusion.board.stuck_label || '—' }} · 入库 {{ fusion.board.fg_qty }}</p>
         </div>
         <div class="actions">
-          <el-button type="primary" @click="go(withSo('/orders?open=kit'))">去齐套锁料</el-button>
+          <el-button type="primary" @click="go(withSo('/planning/mc-workbench'))">去齐套锁料</el-button>
           <el-button @click="go(moOrdersPath)">加工单/领料</el-button>
           <el-button @click="go(withSo('/orders'))">订单进度·过站</el-button>
           <el-button @click="go(withSo(fusion.board.path || '/production/fg-receipt'))">去处理卡点</el-button>
@@ -102,8 +102,9 @@ const moOrdersPath = computed(() => {
   if (!mo) return '/production/orders'
   const parts: string[] = []
   if (mo.id) parts.push(`mo_id=${mo.id}`)
+  // 领料：只带 mo_id+pick，禁止带 q（避免制令单搜索框被改写后连刷）
+  parts.push('pick=1')
   if (mo.source_so_id) parts.push(`so_id=${mo.source_so_id}`)
-  if (mo.mo_no) parts.push(`q=${encodeURIComponent(mo.mo_no)}`)
   return parts.length ? `/production/orders?${parts.join('&')}` : '/production/orders'
 })
 

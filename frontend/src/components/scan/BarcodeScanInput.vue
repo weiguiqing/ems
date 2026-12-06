@@ -6,8 +6,13 @@
         v-model="code"
         clearable
         size="large"
+        autocomplete="off"
+        autocorrect="off"
+        spellcheck="false"
+        enterkeyhint="done"
         :placeholder="placeholder"
         class="scan-input"
+        @keydown.enter="guardScanIme"
         @keyup.enter="emitScan"
       />
       <el-button type="primary" size="large" :loading="loading" @click="emitScan">确认</el-button>
@@ -44,7 +49,13 @@ const showCamBtn = ref(false)
 let stream: MediaStream | null = null
 let detectTimer: number | null = null
 
-function emitScan() {
+function guardScanIme(ev: KeyboardEvent) {
+  if (ev.isComposing || ev.key === 'Process') ev.preventDefault()
+}
+
+function emitScan(ev?: Event) {
+  const ke = ev as KeyboardEvent | undefined
+  if (ke && (ke.isComposing || ke.key === 'Process')) return
   const v = code.value.trim()
   if (!v) return
   emit('scan', v)

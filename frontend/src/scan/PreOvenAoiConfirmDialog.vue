@@ -1,7 +1,7 @@
 <template>
   <el-dialog
     v-model="visible"
-    title="炉前AOI真不良 · 产线复判"
+    title="插件AOI真不良 · 产线复判"
     width="92%"
     :style="{ maxWidth: '420px' }"
     :close-on-click-modal="false"

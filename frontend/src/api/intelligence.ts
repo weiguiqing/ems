@@ -42,9 +42,18 @@ export type ObjectIntel = {
   alerts: SmartAlert[]
 }
 
-export function fetchSmartTodos(limit = 40) {
+export function fetchSmartTodos(
+  limit = 20,
+  opts: { light?: boolean; timeoutMs?: number } = {},
+) {
+  const light = opts.light !== false
+  const qs = new URLSearchParams({
+    limit: String(limit),
+    light: light ? 'true' : 'false',
+  })
   return apiFetch<{ items: SmartTodo[]; total: number; counts: Record<string, number> }>(
-    `/intelligence/todos?limit=${limit}`,
+    `/intelligence/todos?${qs}`,
+    { timeoutMs: opts.timeoutMs ?? 45000 },
   )
 }
 

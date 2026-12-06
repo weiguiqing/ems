@@ -136,8 +136,8 @@ import {
   fetchPackBoxCurrent,
   onBoxLabelPrinted,
   openBoxLabelPrint,
+  printBoxLabelDirect,
   openPackBox,
-  promptNextBoxQty,
   sealPackBox,
   submitScan,
   type PackBoxInfo,
@@ -220,7 +220,7 @@ async function onSubmit() {
     let ok = true
     if (station.value === 'smt') {
       const res = await submitProcessScan({
-        station: 'W07',
+        station: 'smt',
         barcode: code,
         purchase_no: order.value.purchase_no,
         model_code: order.value.product_goods_no,
@@ -266,7 +266,7 @@ async function onSubmit() {
         operator,
       })
       if (res.pre_oven_confirm_required && res.barcode && station.value === 'post_solder') {
-        msg = res.message || '炉前AOI不良'
+        msg = res.message || '插件AOI不良'
         ok = false
         lastKind.value = 'warn'
         preOvenRescanCode.value = code
@@ -394,7 +394,6 @@ async function onOpenBox() {
 }
 
 function printLastSealed() {
-  if (lastSealedPrinted.value) return
   if (lastSealedNo.value) openBoxLabelPrint(lastSealedNo.value)
 }
 
@@ -403,12 +402,15 @@ async function afterFloorSealed(sealedNo: string, prevTarget: number) {
   lastSealedPrinted.value = false
   currentBox.value = null
   lastKind.value = 'ok'
-  lastMsg.value = `已封箱 ${sealedNo}，记录已保留`
-  const next = await promptNextBoxQty(sealedNo, prevTarget)
-  if (next && order.value?.line_key) {
+  lastMsg.value = `已封箱 ${sealedNo}，正在打印标签…`
+  await printBoxLabelDirect(sealedNo)
+  lastSealedPrinted.value = true
+  lastMsg.value = `已封箱 ${sealedNo}，标签已送打`
+  const next = Math.max(1, Number(prevTarget) || Number(qtyTarget.value) || 60)
+  if (order.value?.line_key) {
     qtyTarget.value = next
     currentBox.value = await openPackBox(order.value.line_key, next)
-    lastMsg.value = `已开下一箱 ${currentBox.value.box_no}`
+    lastMsg.value = `已开下一箱 ${currentBox.value.box_no}（每箱 ${next}）`
     return
   }
   try {

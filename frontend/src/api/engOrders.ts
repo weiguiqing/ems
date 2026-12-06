@@ -43,6 +43,8 @@ export type EngPendingOrder = SalesOrder & {
   eng_bom_check?: EngBomCheck
   /** 后端开关：是否强制坐标/Gerber 已导入才能核对通过 */
   require_placement_gerber?: boolean
+  /** 按销售行独立工序勾选；可含 *_scan_mode = single|bind */
+  line_process_steps?: Record<string, Record<string, boolean | string>>
   lines?: Array<SalesOrderLine & { eng_assets?: EngLineAssets }>
 }
 
@@ -98,13 +100,31 @@ export function confirmEngSalesOrder(
   soId: number,
   body: {
     process_steps: Record<string, boolean>
+    /** 按销售行独立工序，互不影响；可含 *_scan_mode */
+    line_process_steps?: Record<string, Record<string, boolean | string>>
     line_boms: Array<{ line_id: number; bom_model_id: number }>
     material_source: string
+    stencil_source?: string
+    wave_fixture_source?: string
+    test_fixture_source?: string
     bom_check: EngBomCheck
   },
 ) {
   return apiFetch<SalesOrder>(`/engineering/pending-sales-orders/${soId}/confirm`, {
     method: 'POST',
     body: JSON.stringify(body),
+  })
+}
+
+/** 按料号单独保存工序（已核/执行中可纠偏；只改提交的行） */
+export function saveEngLineProcesses(
+  soId: number,
+  line_process_steps: Record<string, Record<string, boolean | string>>,
+) {
+  return apiFetch<
+    SalesOrder & { line_process_steps?: Record<string, Record<string, boolean | string>> }
+  >(`/engineering/pending-sales-orders/${soId}/line-processes`, {
+    method: 'POST',
+    body: JSON.stringify({ line_process_steps }),
   })
 }

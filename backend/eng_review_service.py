@@ -496,6 +496,13 @@ def approve_bom_review(
         .update({"status": "done"}, synchronize_session=False)
     )
     db.flush()
+    # 审核通过后回绑未绑销售行（后补 BOM：文件名/机型号证据）
+    try:
+        from bom_erp_service import rebind_unbound_so_lines_for_bom
+
+        rebind_unbound_so_lines_for_bom(db, bom)
+    except Exception:
+        pass
     return bom
 
 

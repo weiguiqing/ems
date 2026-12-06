@@ -15,12 +15,18 @@ from aoi_yield_export import (
     build_aoi_yield_workbook,
     content_disposition_attachment,
 )
+from ate_report_export import (
+    build_ate_report_xlsx_by_id,
+    build_ate_reports_zip,
+    content_disposition_attachment as ate_content_disposition_attachment,
+)
 from ate_sync import (
     boards_for_ate_purchase,
     get_ate_report,
     get_ate_report_by_barcode,
     ingest_ate_upload,
     rematch_ate_to_orders,
+    repair_empty_ate_details_from_cache,
     sync_ate_from_shares,
 )
 from database import get_db
@@ -36,6 +42,7 @@ from laser_service import (
     list_laser_batches,
     rematch_aoi_to_laser,
 )
+from aoi_collector_service import boards_for_post_oven_purchase
 from pre_oven_aoi_sync import boards_for_pre_oven_purchase
 from tts_laser_sync import sync_laser_from_tts
 from system_auth import AuthPrincipal, require_admin_or_planner, require_system_auth
@@ -371,12 +378,39 @@ def api_ate_sync(
 
 @router.post("/ate/rematch")
 def api_ate_rematch(
+    limit: int = 100000,
     db: Session = Depends(get_db),
     _: AuthPrincipal = Depends(require_admin_or_planner),
 ):
-    result = rematch_ate_to_orders(db)
+    """按板码打印区间重挂 ATE（条码优先）。默认扫最近 10 万条。"""
+    result = rematch_ate_to_orders(db, limit=max(1, min(int(limit or 100000), 200000)))
+    try:
+        from board_progress import invalidate_device_count_maps_cache
+
+        invalidate_device_count_maps_cache()
+    except Exception:
+        pass
     db.commit()
     return result
+
+
+@router.post("/ate/repair-details")
+def api_ate_repair_details(
+    limit: int = Query(5000, ge=1, le=50000),
+    machine_id: str = "",
+    db: Session = Depends(get_db),
+    _: AuthPrincipal = Depends(require_admin_or_planner),
+):
+    """用机台 push 缓存重解析空明细（修 WPS dimension / 旧解析丢步骤）。"""
+    try:
+        result = repair_empty_ate_details_from_cache(
+            db, limit=limit, machine_id=machine_id or ""
+        )
+        db.commit()
+        return result
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.post("/ate/upload")
@@ -405,6 +439,10 @@ def api_order_ate_boards(
     result: str = "",
     include_items: bool = Query(True),
     limit: int = Query(5000, ge=1, le=20000),
+    kind: str = Query(
+        "ate",
+        description="ate=板级ATE；assy_fct=组装ATE/老化前；assy_aging=组装老化后",
+    ),
     db: Session = Depends(get_db),
 ):
     return boards_for_ate_purchase(
@@ -415,6 +453,7 @@ def api_order_ate_boards(
         result=result,
         include_items=include_items,
         limit=limit,
+        kind=kind,
     )
 
 
@@ -424,6 +463,53 @@ def api_ate_report(report_id: int, db: Session = Depends(get_db)):
         return get_ate_report(db, report_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
+
+
+@router.get("/ate/reports/{report_id}/export")
+def api_ate_report_export(report_id: int, db: Session = Depends(get_db)):
+    """单份 ATE 报告导出（一码一份 xlsx）。"""
+    try:
+        data, filename = build_ate_report_xlsx_by_id(db, report_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"导出失败: {e}") from e
+    return StreamingResponse(
+        BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": ate_content_disposition_attachment(filename)},
+    )
+
+
+@router.get("/orders/{purchase_no}/ate-reports-export")
+def api_order_ate_reports_export(
+    purchase_no: str,
+    keyword: str = "",
+    result: str = "",
+    limit: int = Query(5000, ge=1, le=20000),
+    db: Session = Depends(get_db),
+):
+    """整批导出本单 ATE 报告：每个编码一份 xlsx，打包 zip。支持按关键字/结果过滤。"""
+    pn = (purchase_no or "").strip()
+    if not pn:
+        raise HTTPException(status_code=400, detail="缺少采购单号")
+    try:
+        data, filename = build_ate_reports_zip(
+            db,
+            purchase_no=pn,
+            keyword=keyword,
+            result=result,
+            limit=limit,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"导出失败: {e}") from e
+    return StreamingResponse(
+        BytesIO(data),
+        media_type="application/zip",
+        headers={"Content-Disposition": ate_content_disposition_attachment(filename)},
+    )
 
 
 @router.get("/ate/by-barcode/{barcode}")
@@ -446,6 +532,29 @@ def api_order_pre_oven_aoi_boards(
     db: Session = Depends(get_db),
 ):
     return boards_for_pre_oven_purchase(
+        db,
+        purchase_no,
+        customer_id=customer_id,
+        model_code=model_code,
+        keyword=keyword,
+        result=result,
+        include_items=include_items,
+        limit=limit,
+    )
+
+
+@router.get("/orders/{purchase_no}/post-oven-aoi-boards")
+def api_order_post_oven_aoi_boards(
+    purchase_no: str,
+    customer_id: str = "",
+    model_code: str = "",
+    keyword: str = "",
+    result: str = "",
+    include_items: bool = Query(True),
+    limit: int = Query(5000, ge=1, le=20000),
+    db: Session = Depends(get_db),
+):
+    return boards_for_post_oven_purchase(
         db,
         purchase_no,
         customer_id=customer_id,
@@ -483,6 +592,10 @@ def api_order_boards(
     customer_id: str = "",
     keyword: str = "",
     result: str = "",
+    side: str = "",
+    model_code: str = "",
+    line_key: str = "",
+    batch_pur_qty: float | None = None,
     include_items: bool = Query(True),
     limit: int = Query(3000, ge=1, le=20000),
     db: Session = Depends(get_db),
@@ -493,6 +606,10 @@ def api_order_boards(
         customer_id=customer_id,
         keyword=keyword,
         result=result,
+        side=side,
+        model_code=model_code,
+        line_key=line_key,
+        batch_pur_qty=batch_pur_qty,
         include_items=include_items,
         limit=limit,
     )

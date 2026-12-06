@@ -14,6 +14,7 @@
       <div class="erp-page-body">
         <el-tabs v-model="activeTab">
           <el-tab-pane label="待确认领料" name="pending" />
+          <el-tab-pane label="已签收" name="confirmed" />
           <el-tab-pane label="退料记录" name="returns" />
           <el-tab-pane label="申请退料" name="apply-return" />
         </el-tabs>
@@ -28,6 +29,19 @@
             <div class="dept-card-actions">
               <el-button type="primary" class="btn-block" @click="onConfirmIssue(item.id)">确认签收</el-button>
               <el-button class="btn-block" @click="onRejectIssue(item.id)">拒收</el-button>
+            </div>
+          </div>
+        </div>
+
+        <div v-else-if="activeTab === 'confirmed'" v-loading="loading">
+          <p v-if="!confirmedIssues.length" class="empty-card">暂无已签收领料</p>
+          <div v-for="item in confirmedIssues" :key="item.id" class="dept-card">
+            <div class="dept-card-title">{{ item.material_code }}</div>
+            <div class="dept-card-meta">{{ item.customer_name }} · {{ item.material_name || '' }}</div>
+            <div class="dept-card-qty">数量 <strong>{{ item.qty }}</strong></div>
+            <div class="dept-card-meta">单号 {{ item.issue_no }}</div>
+            <div class="dept-card-actions">
+              <el-button v-if="canUnaudit" type="danger" class="btn-block" @click="onReverseIssue(item.id)">反审签收</el-button>
             </div>
           </div>
         </div>
@@ -70,6 +84,7 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -80,10 +95,15 @@ import {
   fetchMaterials,
   fetchReturns,
   rejectIssue,
+  reverseIssue,
 } from '@/api/warehouse'
 import { useAuthStore } from '@/stores/auth'
 import type { StockIssue, StockReturn, WarehouseMaterial } from '@/types/warehouse'
 import { issueStatusLabel } from '@/utils/warehouse'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport } = usePagePerms('prd-pick')
+
+
 
 const auth = useAuthStore()
 
@@ -96,6 +116,7 @@ const loading = ref(false)
 const submitting = ref(false)
 const summary = ref({ pending_issues: 0, pending_returns: 0 })
 const pendingIssues = ref<StockIssue[]>([])
+const confirmedIssues = ref<StockIssue[]>([])
 const deptReturns = ref<StockReturn[]>([])
 const materials = ref<WarehouseMaterial[]>([])
 const returnMaterialId = ref<number | undefined>()
@@ -104,6 +125,7 @@ const returnRemark = ref('')
 
 watch(activeTab, (tab) => {
   if (tab === 'pending') loadPending()
+  else if (tab === 'confirmed') loadConfirmed()
   else if (tab === 'returns') loadDeptReturns()
   else if (tab === 'apply-return') loadMaterialsForReturn()
 })
@@ -116,6 +138,17 @@ async function loadPending() {
   loading.value = true
   try {
     pendingIssues.value = await fetchIssues('pending_confirm')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '加载失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadConfirmed() {
+  loading.value = true
+  try {
+    confirmedIssues.value = await fetchIssues('confirmed')
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
@@ -149,6 +182,7 @@ async function loadMaterialsForReturn() {
 async function refresh() {
   await loadSummary()
   if (activeTab.value === 'pending') await loadPending()
+  else if (activeTab.value === 'confirmed') await loadConfirmed()
   else if (activeTab.value === 'returns') await loadDeptReturns()
 }
 
@@ -159,6 +193,25 @@ async function onConfirmIssue(id: number) {
     await refresh()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '操作失败')
+  }
+}
+
+async function onReverseIssue(id: number) {
+  try {
+    await ElMessageBox.confirm('反审签收后库存回库并重新锁定，单据回到待确认。', '反审签收', {
+      type: 'warning',
+      confirmButtonText: '确认反审',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  try {
+    await reverseIssue(id)
+    ElMessage.success('已反审签收')
+    await refresh()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
   }
 }
 

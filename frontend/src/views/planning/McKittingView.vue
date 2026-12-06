@@ -5,11 +5,16 @@
     :total="result?.line_count || 0"
     search-placeholder="单号/客户/外部PO（先搜列表，勾选销售单后再运算）"
     @refresh="onRefresh"
-    @search="loadPreview"
+    @search="onSearch"
+    @clear="onClearSearch"
   >
     <template #extra-actions>
-      <el-button size="small" :disabled="!canExport" @click="exportAll">导出Excel</el-button>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
+      <el-button v-if="canExportPerm" size="small" :disabled="!canExport" @click="exportAll">导出Excel</el-button>
       <el-button
+        v-if="canAudit"
         size="small"
         type="warning"
         :loading="batchLocking"
@@ -18,7 +23,14 @@
       >
         锁帐给选中订单
       </el-button>
-      <el-button size="small" type="primary" :loading="running" :disabled="!selectedSoIds.length" @click="runCompute">
+      <el-button
+        v-if="canEdit"
+        size="small"
+        type="primary"
+        :loading="running"
+        :disabled="!selectedSoIds.length"
+        @click="runCompute"
+      >
         开始运算
       </el-button>
     </template>
@@ -97,45 +109,46 @@
           </template>
         </template>
       </el-table-column>
-      <el-table-column prop="so_no" label="销售单号" width="140" />
-      <el-table-column prop="customer_name" label="客户" width="120" show-overflow-tooltip />
-      <el-table-column label="货主" width="100" show-overflow-tooltip>
+      <el-table-column
+        v-for="col in visibleCols"
+        :key="col.key"
+        :prop="col.prop"
+        :label="col.label"
+        v-bind="colSizeProps(col.key, col.width)"
+        :fixed="colFixed(col.key)"
+        :align="col.align || 'left'"
+        :show-overflow-tooltip="col.tooltip !== false"
+      >
         <template #default="{ row }">
-          <span class="muted">{{
+          <span v-if="col.key === 'stock_owners'" class="muted">{{
             (row.stock_owners || []).filter((o: string) => o !== 'internal' && o !== 'kgw').join('/') || '—'
           }}</span>
-        </template>
-      </el-table-column>
-      <el-table-column prop="material_code" label="成品料号" width="130" />
-      <el-table-column prop="material_name" label="品名" min-width="120" show-overflow-tooltip />
-      <el-table-column prop="qty" label="数量" width="80" />
-      <el-table-column prop="due_date" label="交期" width="110" />
-      <el-table-column label="齐套状态" width="100">
-        <template #default="{ row }">
-          <el-tag :type="kitTag(row.kitting_status)" size="small" effect="plain">
-            {{ row.kitting_status_label }}
-          </el-tag>
-        </template>
-      </el-table-column>
-      <el-table-column label="锁帐" width="110">
-        <template #default="{ row }">
           <el-tag
-            v-if="row.material_lock_status === 'posted'"
-            type="warning"
+            v-else-if="col.key === 'kitting_status'"
+            :type="kitTag(row.kitting_status)"
             size="small"
             effect="plain"
           >
-            {{ row.material_lock_status_label || '已锁帐' }}
+            {{ row.kitting_status_label }}
           </el-tag>
-          <span v-else class="muted">未锁</span>
+          <template v-else-if="col.key === 'lock'">
+            <el-tag
+              v-if="row.material_lock_status === 'posted'"
+              type="warning"
+              size="small"
+              effect="plain"
+            >
+              {{ row.material_lock_status_label || '已锁帐' }}
+            </el-tag>
+            <span v-else class="muted">未锁</span>
+          </template>
+          <span v-else>{{ col.prop ? row[col.prop as keyof McKittingItem] : '' }}</span>
         </template>
       </el-table-column>
-      <el-table-column prop="component_count" label="元件数" width="80" />
-      <el-table-column prop="shortage_count" label="缺料项" width="80" />
-      <el-table-column label="操作" width="140" fixed="right">
+      <el-table-column v-if="canOps" label="操作" width="140" fixed="right">
         <template #default="{ row }">
           <el-button
-            v-if="result?.mode === 'run' && row.material_lock_status !== 'posted'"
+            v-if="canAudit && result?.mode === 'run' && row.material_lock_status !== 'posted'"
             link
             type="warning"
             size="small"
@@ -145,7 +158,7 @@
             锁帐
           </el-button>
           <el-button
-            v-if="row.material_lock_status === 'posted'"
+            v-if="canUnaudit && row.material_lock_status === 'posted'"
             link
             type="danger"
             size="small"
@@ -157,15 +170,37 @@
         </template>
       </el-table-column>
     </el-table>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
   </KgwListPage>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
+
+const {
+  canEdit,
+  canAudit,
+  canUnaudit,
+  canExport: canExportPerm, canOps } = usePagePerms('plan-mc-kitting')
 import FlowBacklink from '@/components/FlowBacklink.vue'
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { downloadExcel } from '@/utils/exportExcel'
 import {
   fetchMcKittingPreview,
@@ -175,7 +210,53 @@ import {
   type McKittingItem,
   type McKittingResult,
 } from '@/api/planning'
-import { fetchSalesOrder } from '@/api/sales'
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'so_no', label: '销售单号', prop: 'so_no', width: 140, tooltip: false },
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 120, tooltip: true },
+  { key: 'stock_owners', label: '货主', width: 100, tooltip: true },
+  { key: 'material_code', label: '成品料号', prop: 'material_code', width: 130, tooltip: false },
+  { key: 'material_name', label: '品名', prop: 'material_name', width: 140, tooltip: true },
+  { key: 'qty', label: '数量', prop: 'qty', width: 80, tooltip: false },
+  { key: 'due_date', label: '交期', prop: 'due_date', width: 110, tooltip: false },
+  { key: 'kitting_status', label: '齐套状态', width: 100, tooltip: false },
+  { key: 'lock', label: '锁帐', width: 110, tooltip: false },
+  { key: 'component_count', label: '元件数', prop: 'component_count', width: 80, tooltip: false },
+  { key: 'shortage_count', label: '缺料项', prop: 'shortage_count', width: 80, tooltip: false },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'planning.mc-kitting',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -188,11 +269,11 @@ async function guideAfterLock(opts: { soNo?: string; externalPo?: string; soId?:
   const hasSo = Boolean(opts.soId && opts.soId > 0)
   try {
     await ElMessageBox.confirm(
-      '锁帐完成（已占库，未出库）。下一步：到生产计划下推加工单，领料时再真正扣库存。',
+      '锁帐完成（已占库，未出库）。下一步：到生产指挥台挂线下达加工单，领料时再真正扣库存。',
       '下一步',
       {
         type: 'success',
-        confirmButtonText: '去生产计划',
+        confirmButtonText: '去生产指挥台',
         cancelButtonText: hasSo ? '订单流程' : '稍后',
         distinguishCancelAndClose: true,
       },
@@ -201,7 +282,7 @@ async function guideAfterLock(opts: { soNo?: string; externalPo?: string; soId?:
     if (hasSo) query.so_id = String(opts.soId)
     const qv = (opts.externalPo || opts.soNo || '').trim()
     if (qv) query.q = qv
-    await router.push({ path: '/planning/production-plan', query })
+    await router.push({ path: '/planning/pmc-schedule', query })
   } catch (e) {
     if (e === 'cancel' && hasSo) {
       await router.push({ path: '/orders', query: { so_id: String(opts.soId), open: 'flow' } })
@@ -214,7 +295,11 @@ const running = ref(false)
 const batchLocking = ref(false)
 const lockingSoId = ref(0)
 const unlockingSoId = ref(0)
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id'],
+    seedFromSoId: true,
+  })
 const result = ref<McKittingResult | null>(null)
 const tableRef = ref<TableInstance>()
 const selectedRows = ref<McKittingItem[]>([])
@@ -333,6 +418,7 @@ function exportAll() {
 }
 
 async function loadPreview() {
+  await ensureInitialSeed()
   loading.value = true
   try {
     result.value = await fetchMcKittingPreview({
@@ -348,6 +434,17 @@ async function loadPreview() {
   } finally {
     loading.value = false
   }
+}
+
+async function onSearch() {
+  await syncRouteFromInput()
+  await loadPreview()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await loadPreview()
 }
 
 async function guideAfterCompute() {
@@ -372,7 +469,7 @@ async function guideAfterCompute() {
     await ElMessageBox.confirm('本单齐套已就绪。下一步：锁帐占库，再下推加工单；领料时出库。', '下一步', {
       type: 'success',
       confirmButtonText: '去锁帐',
-      cancelButtonText: '去生产计划',
+      cancelButtonText: '去生产指挥台',
       distinguishCancelAndClose: true,
     })
     await onLock(lines[0])
@@ -381,7 +478,7 @@ async function guideAfterCompute() {
       const query: Record<string, string> = { so_id: String(sid) }
       const qv = (lines[0].external_po_no || lines[0].so_no || '').trim()
       if (qv) query.q = qv
-      await router.push({ path: '/planning/production-plan', query })
+      await router.push({ path: '/planning/pmc-schedule', query })
     }
   }
 }
@@ -552,15 +649,6 @@ function onRefresh() {
 }
 
 async function bootstrapFromRoute() {
-  if (!String(route.query.q || '').trim() && routeSoId.value) {
-    try {
-      const so = await fetchSalesOrder(routeSoId.value)
-      const seed = (so.external_po_no || so.so_no || '').trim()
-      if (seed && seed !== q.value) q.value = seed
-    } catch {
-      /* 忽略 */
-    }
-  }
   await loadPreview()
   if (!routeSoId.value) return
   const hit = (result.value?.items || []).filter((r) => r.so_id === routeSoId.value)
@@ -573,8 +661,9 @@ async function bootstrapFromRoute() {
 
 watch(
   () => [route.query.so_id, route.query.q],
-  ([, qv]) => {
-    if (qv != null && String(qv) !== q.value) q.value = String(qv)
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
     void bootstrapFromRoute()
   },
   { immediate: true },

@@ -123,16 +123,45 @@ def post_stocktake(db: Session, sid: int, *, user: str) -> StocktakeDoc:
     row, lines = get_stocktake(db, sid)
     if row.status != "draft":
         raise ValueError(f"盘点单状态 {row.status} 不可过账")
+    owner = (row.stock_owner or "internal").strip() or "internal"
     for ln in lines:
-        diff = round(float(ln.count_qty or 0) - float(ln.book_qty or 0), 4)
+        code = (ln.material_code or "").strip()
+        mat = (
+            db.query(WarehouseMaterial)
+            .filter(WarehouseMaterial.customer_id == owner, WarehouseMaterial.material_code == code)
+            .first()
+        )
+        # 过账按当时账面，不用建单时抄下的 book_qty（期间可能已收发）。
+        book = round(float(mat.qty or 0), 4) if mat else 0.0
+        locked = round(float(mat.locked_qty or 0), 4) if mat else 0.0
+        count = round(float(ln.count_qty or 0), 4)
+        ln.book_qty = book
+        if count + 1e-9 < locked:
+            raise ValueError(
+                f"{code} 实盘 {count:g} 低于锁定量 {locked:g}，不能盘亏到锁下"
+            )
+        diff = round(count - book, 4)
         if abs(diff) < 1e-9:
             continue
-        mat = _get_or_create(db, owner=row.stock_owner, code=ln.material_code, name=ln.material_name)
+        if mat is None:
+            # 禁止盘点过账时新建陌生料号，避免打错料号变成盘盈建档
+            raise ValueError(
+                f"{code or '（空料号）'} 在货主「{owner}」下不存在，请先入库建档后再盘点"
+            )
         if diff > 0:
+            # 只改结存+ledger，不写 manual StockInRecord（避免物料入库页可反审导致双扣）
+            from warehouse_service import _append_ledger
+
             mat.qty = round(float(mat.qty or 0) + diff, 4)
             mat.updated_at = _now()
-            record_inbound(
-                db, mat, diff, "manual", operator=user, remark=f"盘盈 {row.stocktake_no}", ref_no=row.stocktake_no
+            _append_ledger(
+                db,
+                mat,
+                "stocktake_gain",
+                diff,
+                ref_no=row.stocktake_no,
+                operator=user,
+                remark=f"盘盈 {row.stocktake_no}",
             )
         else:
             record_outbound(
@@ -147,6 +176,65 @@ def post_stocktake(db: Session, sid: int, *, user: str) -> StocktakeDoc:
     row.status = "posted"
     row.posted_by = user
     row.posted_at = _now()
+    _touch(row)
+    db.flush()
+    return row
+
+
+def reverse_stocktake(db: Session, sid: int, *, user: str) -> StocktakeDoc:
+    """反审盘点：按过账时写入的 book/count 差额回滚结存，单据回草稿。"""
+    from warehouse_service import _append_ledger
+
+    row, lines = get_stocktake(db, sid)
+    if row.status != "posted":
+        raise ValueError(f"盘点单状态 {row.status} 不可反审，仅已过账可反审")
+    owner = (row.stock_owner or "internal").strip() or "internal"
+    for ln in lines:
+        code = (ln.material_code or "").strip()
+        book = round(float(ln.book_qty or 0), 4)
+        count = round(float(ln.count_qty or 0), 4)
+        diff = round(count - book, 4)
+        if abs(diff) < 1e-9:
+            continue
+        mat = (
+            db.query(WarehouseMaterial)
+            .filter(WarehouseMaterial.customer_id == owner, WarehouseMaterial.material_code == code)
+            .first()
+        )
+        if not mat:
+            raise ValueError(f"{code} 库存行不存在，无法反审盘点")
+        if diff > 0:
+            # 原盘盈：扣回
+            avail = round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
+            if diff > avail + 1e-9:
+                raise ValueError(f"{code} 可用不足（{avail:g}），不能反审盘盈")
+            mat.qty = round(float(mat.qty or 0) - diff, 4)
+            mat.updated_at = _now()
+            _append_ledger(
+                db,
+                mat,
+                "stock_out",
+                -diff,
+                ref_no=row.stocktake_no,
+                operator=user,
+                remark=f"盘点反审回滚盘盈 {row.stocktake_no}",
+            )
+        else:
+            # 原盘亏：加回
+            mat.qty = round(float(mat.qty or 0) + abs(diff), 4)
+            mat.updated_at = _now()
+            _append_ledger(
+                db,
+                mat,
+                "stock_in",
+                abs(diff),
+                ref_no=row.stocktake_no,
+                operator=user,
+                remark=f"盘点反审回滚盘亏 {row.stocktake_no}",
+            )
+    row.status = "draft"
+    row.posted_by = ""
+    row.posted_at = None
     _touch(row)
     db.flush()
     return row
@@ -246,21 +334,84 @@ def post_transfer(db: Session, tid: int, *, user: str) -> TransferDoc:
             ref_no=row.doc_no,
         )
         if row.kind == "transfer":
+            # 目标仓只改结存+ledger，不写 manual 入库流水（避免物料入库页反审双扣）
+            from warehouse_service import _append_ledger
+
             dst = _get_or_create(db, owner=row.to_owner, code=ln.material_code, name=ln.material_name)
             dst.qty = round(float(dst.qty or 0) + qty, 4)
             dst.updated_at = _now()
-            record_inbound(
+            _append_ledger(
                 db,
                 dst,
+                "transfer_in",
                 qty,
-                "manual",
+                ref_no=row.doc_no,
                 operator=user,
                 remark=f"调拨入 {row.doc_no} ← {row.from_owner}",
-                ref_no=row.doc_no,
             )
     row.status = "posted"
     row.posted_by = user
     row.posted_at = _now()
+    _touch(row)
+    db.flush()
+    return row
+
+
+def reverse_transfer(db: Session, tid: int, *, user: str) -> TransferDoc:
+    """反审调拨/库存出库：回滚结存，单据回草稿。"""
+    from warehouse_service import _append_ledger
+
+    row, lines = get_transfer(db, tid)
+    if row.status != "posted":
+        raise ValueError(f"单据状态 {row.status} 不可反审，仅已过账可反审")
+    for ln in lines:
+        qty = float(ln.qty or 0)
+        if qty <= 0:
+            continue
+        if row.kind == "transfer":
+            dst = _get_or_create(db, owner=row.to_owner, code=ln.material_code, name=ln.material_name)
+            avail = round(float(dst.qty or 0) - float(dst.locked_qty or 0), 4)
+            if qty > avail + 1e-9:
+                raise ValueError(f"{ln.material_code} 目标仓可用不足（{avail:g}），不能反审调拨")
+            dst.qty = round(float(dst.qty or 0) - qty, 4)
+            dst.updated_at = _now()
+            _append_ledger(
+                db,
+                dst,
+                "stock_out",
+                -qty,
+                ref_no=row.doc_no,
+                operator=user,
+                remark=f"调拨反审转出 {row.doc_no}",
+            )
+            src = _get_or_create(db, owner=row.from_owner, code=ln.material_code, name=ln.material_name)
+            src.qty = round(float(src.qty or 0) + qty, 4)
+            src.updated_at = _now()
+            _append_ledger(
+                db,
+                src,
+                "stock_in",
+                qty,
+                ref_no=row.doc_no,
+                operator=user,
+                remark=f"调拨反审转入 {row.doc_no}",
+            )
+        else:
+            src = _get_or_create(db, owner=row.from_owner, code=ln.material_code, name=ln.material_name)
+            src.qty = round(float(src.qty or 0) + qty, 4)
+            src.updated_at = _now()
+            _append_ledger(
+                db,
+                src,
+                "stock_in",
+                qty,
+                ref_no=row.doc_no,
+                operator=user,
+                remark=f"库存出库反审回库 {row.doc_no}",
+            )
+    row.status = "draft"
+    row.posted_by = ""
+    row.posted_at = None
     _touch(row)
     db.flush()
     return row

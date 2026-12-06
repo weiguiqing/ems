@@ -1,54 +1,107 @@
 <template>
-  <div class="erp-content">
-    <div class="erp-page-card">
-      <div class="erp-page-toolbar">
-        <div>
-          <h2 style="margin: 0; font-size: 18px">物料入库</h2>
-          <p style="margin: 4px 0 0; color: var(--erp-text-muted); font-size: 13px">
-            先选客户再扫码入库；库存按客户分库。已审核的单据不能修改，要改先反审核。
-          </p>
-        </div>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
-          <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
-          <el-select
-            v-model="filterOwner"
-            clearable
-            filterable
-            placeholder="全部客户"
-            style="width: 140px"
-            @change="load"
-          >
-            <el-option v-for="c in customers" :key="c.id" :label="c.name" :value="c.id" />
-          </el-select>
-          <el-input v-model="q" clearable placeholder="料号/单号" style="width: 160px" @keyup.enter="load" />
-          <el-button :loading="loading" @click="load">刷新</el-button>
-          <el-button v-if="hub?.hub_status === 'ready'" type="success" @click="goPreProduction">
-            预生产
-          </el-button>
-          <el-button @click="openEntry(false)">导入</el-button>
-          <el-button @click="openEntry(true)">手动入库</el-button>
-          <el-button type="primary" @click="openScan">扫码入库</el-button>
-          <el-button type="success" plain @click="openPdaInbound">PDA入库</el-button>
-        </div>
-      </div>
-      <div class="erp-page-body">
-        <div v-if="hub" class="summary">
+  <div class="erp-content erp-content--flush">
+    <KgwListPage :loading="loading" :total="docs.length" :show-search="false" @refresh="load">
+      <template #actions>
+        <span class="mih-title" title="先选客户再扫码入库；库存按客户分库。已审核的单据不能修改，要改先反审核。">物料入库</span>
+        <el-button size="small" :loading="loading" @click="load">刷新</el-button>
+        <el-button v-if="hub?.hub_status === 'ready'" size="small" type="success" @click="goMcWorkbench">MC齐套</el-button>
+        <el-button size="small" @click="openEntry(false)">导入</el-button>
+        <el-button size="small" @click="openEntry(true)">手动入库</el-button>
+        <el-button size="small" type="primary" @click="openScan">扫码入库</el-button>
+        <el-button size="small" type="success" plain @click="openPdaInbound">PDA入库</el-button>
+        <el-button
+          v-if="hub?.can_approve"
+          size="small"
+          type="warning"
+          :loading="batchApproving"
+          :disabled="!selectedPendingCount"
+          @click="onBatchApprove"
+        >
+          批量审核{{ selectedPendingCount ? `（${selectedPendingCount}）` : '' }}
+        </el-button>
+      </template>
+      <template #extra-actions>
+        <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
+        <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+          列设置
+        </el-button>
+      </template>
+      <template #filters>
+        <el-select
+          v-model="filterOwner"
+          clearable
+          filterable
+          :filter-method="filterCustomer"
+          size="small"
+          placeholder="客户码/名称"
+          style="width: 180px"
+          @change="load"
+          @visible-change="onCustomerDropdown"
+        >
+          <el-option
+            v-for="c in customerOptions"
+            :key="c.id"
+            :label="warehouseCustomerLabel(c)"
+            :value="c.id"
+          />
+        </el-select>
+        <el-input
+          v-model="q"
+          clearable
+          size="small"
+          placeholder="料号/单号"
+          style="width: 160px"
+          @keyup.enter="onSearch"
+          @clear="onClearSearch"
+        />
+        <el-button size="small" type="primary" plain :loading="loading" @click="onSearch">查询</el-button>
+      </template>
+      <template #footer>
+        <span v-if="hub" class="summary">
           <el-tag :type="hubTag(hub.hub_status)" size="large">{{ hub.hub_status_label }}</el-tag>
-          <el-tag>合计 {{ hub.summary.total_lines }} 笔</el-tag>
-          <el-tag type="success">采购 {{ hub.summary.purchase_lines }} / {{ hub.summary.purchase_qty }}</el-tag>
-          <el-tag type="warning">
+          <el-tag size="small">合计 {{ hub.summary.total_lines }} 笔</el-tag>
+          <el-tag size="small" type="success">采购 {{ hub.summary.purchase_lines }} / {{ hub.summary.purchase_qty }}</el-tag>
+          <el-tag size="small" type="warning">
             客供 {{ hub.summary.customer_supply_lines }} / {{ hub.summary.customer_supply_qty }}
           </el-tag>
-          <el-tag>总量 {{ hub.summary.total_qty }}</el-tag>
-        </div>
+          <el-tag size="small">总量 {{ hub.summary.total_qty }}</el-tag>
+        </span>
+        <span v-else>共 {{ docs.length }} 条</span>
+      </template>
 
-        <el-table v-loading="loading" :data="docs" row-key="doc_no" border stripe size="small" max-height="calc(100vh - 320px)">
+      <el-table
+          v-loading="loading"
+          :data="docs"
+          row-key="doc_no"
+          border
+          stripe
+          size="small"
+          height="100%"
+          @selection-change="onSelectionChange"
+        >
+          <el-table-column type="selection" width="42" :selectable="rowSelectable" />
+          <el-table-column type="index" label="序号" width="56" :index="(i: number) => i + 1" />
           <el-table-column type="expand">
             <template #default="{ row }">
               <div class="doc-edit">
                 <div class="doc-edit-bar">
                   <span>货主/客户</span>
-                  <el-tag size="small">{{ row.customer_name || row.customer_id || '—' }}</el-tag>
+                  <template v-if="canEditDoc(row)">
+                    <el-input
+                      v-model="draftOf(row.doc_no).customer_id"
+                      size="small"
+                      clearable
+                      placeholder="客户代码"
+                      style="width: 120px"
+                      :disabled="ownerLookupDoc === row.doc_no"
+                      @blur="onDraftOwnerLookup(row.doc_no)"
+                      @keyup.enter="onDraftOwnerLookup(row.doc_no)"
+                    />
+                    <span v-if="draftOf(row.doc_no).customer_name" class="owner-name">
+                      {{ draftOf(row.doc_no).customer_name }}
+                    </span>
+                  </template>
+                  <el-tag v-else size="small">{{ row.customer_name || row.customer_id || '—' }}</el-tag>
                   <span class="line-count">{{ draftOf(row.doc_no).lines.length }} 行</span>
                   <span v-if="!canEditDoc(row) && hub?.can_edit_owner" class="lock-hint">已审核不能修改，请先反审核</span>
                   <el-button size="small" @click="exportDocLines(row)">导出</el-button>
@@ -130,25 +183,30 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column prop="created_at" label="时间" width="160">
-            <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
-          </el-table-column>
-          <el-table-column prop="source_label" label="来源" width="120" />
-          <el-table-column prop="doc_no" label="单据号" width="170" />
-          <el-table-column label="货主/客户" min-width="140" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.customer_name || row.customer_id || '—' }}</template>
-          </el-table-column>
-          <el-table-column prop="line_count" label="行数" width="70" />
-          <el-table-column prop="qty" label="入库合计" width="100" />
-          <el-table-column prop="operator" label="操作人" width="100" />
-          <el-table-column label="状态" width="90">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <el-tag :type="row.status === 'approved' ? 'success' : row.status === 'pending' ? 'warning' : 'info'" size="small">
+              <span v-if="col.key === 'created_at'">{{ formatTime(row.created_at) }}</span>
+              <span v-else-if="col.key === 'owner'">{{ row.customer_name || row.customer_id || '—' }}</span>
+              <el-tag
+                v-else-if="col.key === 'status'"
+                :type="row.status === 'approved' ? 'success' : row.status === 'pending' ? 'warning' : 'info'"
+                size="small"
+              >
                 {{ row.status_label }}
               </el-tag>
+              <span v-else>{{ col.prop ? (row as Record<string, unknown>)[col.prop] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="220" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="220" fixed="right">
             <template #default="{ row }">
               <el-button
                 v-if="hub?.can_approve && row.has_pending"
@@ -192,20 +250,36 @@
             </template>
           </el-table-column>
         </el-table>
-      </div>
-    </div>
+      <TableLayoutDialog
+        v-model="layoutDialogOpen"
+        :order="layoutOrder"
+        :widths="layoutWidths"
+        :visible="layoutVisible"
+        :frozen="layoutFrozen"
+        :order-labels="ORDER_LABELS"
+        :default-order="DEFAULT_ORDER"
+        :default-widths="DEFAULT_WIDTHS"
+        @apply="applyLayout"
+      />
+    </KgwListPage>
   </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import {
   fetchMaterialInbounds,
   approveMaterialInbound,
+  approveMaterialInboundBatch,
   reverseMaterialInbound,
   updateMaterialInboundLines,
   deleteMaterialInbounds,
@@ -213,10 +287,60 @@ import {
   type MaterialInboundHub,
   type MaterialInboundItem } from '@/api/materialInbound'
 import { fetchWarehouseCustomers } from '@/api/warehouse'
+import { fetchCustomerByCode } from '@/api/master'
+import { ApiError } from '@/api/http'
 import { fetchSalesOrder } from '@/api/sales'
 import { downloadExcel } from '@/utils/exportExcel'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
 import { useTabsStore } from '@/stores/tabs'
 import type { WarehouseCustomer } from '@/types/warehouse'
+const { canOps } = usePagePerms('stock-inbound')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'created_at', label: '时间', prop: 'created_at', width: 160 },
+  { key: 'source_label', label: '来源', prop: 'source_label', width: 120 },
+  { key: 'doc_no', label: '单据号', prop: 'doc_no', width: 170 },
+  { key: 'owner', label: '货主/客户', width: 140, tooltip: true },
+  { key: 'line_count', label: '行数', prop: 'line_count', width: 70 },
+  { key: 'qty', label: '入库合计', prop: 'qty', width: 100 },
+  { key: 'operator', label: '操作人', prop: 'operator', width: 100 },
+  { key: 'status', label: '状态', width: 90 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'warehouse.material-inbound-hub',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+  flexKeys: ['source_label', 'doc_no', 'owner'],
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 type DraftLine = {
   record_id: number
@@ -225,7 +349,7 @@ type DraftLine = {
   qty: number
   min_pack_no: string
 }
-type Draft = { customer_id: string; lines: DraftLine[] }
+type Draft = { customer_id: string; customer_name: string; lines: DraftLine[] }
 type DocRow = {
   doc_no: string
   created_at: string
@@ -244,10 +368,24 @@ type DocRow = {
 
 const loading = ref(false)
 const approving = ref('')
+const batchApproving = ref(false)
+const selectedDocs = ref<DocRow[]>([])
 const reversing = ref('')
 const saving = ref('')
 const deleting = ref(0)
 const deletingDoc = ref('')
+const ownerLookupDoc = ref('')
+const selectedPendingCount = computed(
+  () => selectedDocs.value.filter((d) => d.has_pending).length,
+)
+
+function rowSelectable(row: DocRow) {
+  return !!(hub.value?.can_approve && row.has_pending)
+}
+
+function onSelectionChange(rows: DocRow[]) {
+  selectedDocs.value = rows || []
+}
 const router = useRouter()
 const route = useRoute()
 const tabs = useTabsStore()
@@ -255,7 +393,11 @@ const routeSoId = computed(() => {
   const n = Number(route.query.so_id || 0)
   return n > 0 ? n : undefined
 })
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id'],
+    seedFromSoId: true,
+  })
 const soNoFromRoute = ref('')
 const filterOwner = ref(String(route.params.ownerCode || '').trim().toUpperCase())
 const customers = ref<WarehouseCustomer[]>([])
@@ -271,9 +413,9 @@ function withSoQuery(path: string) {
   return parts.length ? `${path}?${parts.join('&')}` : path
 }
 
-function goPreProduction() {
-  const path = withSoQuery('/planning/pre-production')
-  tabs.openTab(path, '预生产计划')
+function goMcWorkbench() {
+  const path = withSoQuery('/planning/mc-workbench')
+  tabs.openTab(path, 'MC工作台')
   router.push(path)
 }
 
@@ -282,14 +424,25 @@ async function resolveSoNo() {
     soNoFromRoute.value = ''
     return
   }
-  if (soNoFromRoute.value && q.value && soNoFromRoute.value === q.value.trim()) return
+  if (soNoFromRoute.value) return
   try {
     const so = await fetchSalesOrder(routeSoId.value)
     soNoFromRoute.value = (so.external_po_no || so.so_no || '').trim()
-    if (!q.value.trim() && soNoFromRoute.value) q.value = soNoFromRoute.value
   } catch {
     soNoFromRoute.value = q.value.trim()
   }
+}
+
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  soNoFromRoute.value = ''
+  await syncRouteFromInput()
+  await load()
 }
 
 const docs = computed<DocRow[]>(() => {
@@ -371,13 +524,15 @@ function draftOf(docNo: string): Draft {
     const doc = docs.value.find((d) => d.doc_no === docNo)
     drafts.value[docNo] = {
       customer_id: doc?.customer_id || '',
+      customer_name: doc?.customer_name || '',
       lines: (doc?.lines || []).map((ln) => ({
         record_id: ln.record_id,
         material_code: ln.material_code,
         material_name: ln.material_name,
         qty: ln.qty,
         min_pack_no: ln.min_pack_no || '',
-      })) }
+      })),
+    }
   }
   return drafts.value[docNo]
 }
@@ -387,15 +542,52 @@ function rebuildDrafts() {
   for (const doc of docs.value) {
     next[doc.doc_no] = {
       customer_id: doc.customer_id || '',
+      customer_name: doc.customer_name || '',
       lines: doc.lines.map((ln) => ({
         record_id: ln.record_id,
         material_code: ln.material_code,
         material_name: ln.material_name,
         qty: ln.qty,
         min_pack_no: ln.min_pack_no || '',
-      })) }
+      })),
+    }
   }
   drafts.value = next
+}
+
+async function onDraftOwnerLookup(docNo: string) {
+  const draft = draftOf(docNo)
+  const code = (draft.customer_id || '').trim()
+  if (!code) {
+    draft.customer_name = ''
+    return
+  }
+  ownerLookupDoc.value = docNo
+  try {
+    const cust = await fetchCustomerByCode(code)
+    draft.customer_id = (cust.code || code).trim()
+    draft.customer_name = (cust.name || '').trim() || draft.customer_id
+    if (!customers.value.some((c) => c.id === draft.customer_id)) {
+      customers.value = [{ id: draft.customer_id, name: draft.customer_name }, ...customers.value]
+    }
+  } catch (e) {
+    const local = customers.value.find((c) => (c.id || '').toUpperCase() === code.toUpperCase())
+    if (local) {
+      draft.customer_id = local.id
+      draft.customer_name = local.name || local.id
+      return
+    }
+    draft.customer_name = ''
+    const msg =
+      e instanceof ApiError
+        ? e.message
+        : e instanceof Error
+          ? e.message
+          : `未找到客户代码：${code}`
+    ElMessage.warning(msg)
+  } finally {
+    ownerLookupDoc.value = ''
+  }
 }
 
 function openEntry(manual: boolean) {
@@ -420,11 +612,13 @@ function openPdaInbound() {
   void router.push('/pda/inbound')
 }
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     if (!customers.value.length) {
-      customers.value = await fetchWarehouseCustomers()
+      setCustomers(await fetchWarehouseCustomers())
     }
     await resolveSoNo()
     const owner = (filterOwner.value || routeOwner.value || '').trim()
@@ -438,7 +632,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -452,8 +646,10 @@ watch(
 
 watch(
   () => [route.query.q, route.query.so_id],
-  ([qv]) => {
-    if (qv != null) q.value = String(qv)
+  async () => {
+    if (isSyncingFromInput()) return
+    soNoFromRoute.value = ''
+    await seedFromRoute()
     void load()
   },
 )
@@ -462,19 +658,25 @@ usePageReload(load)
 
 async function saveDoc(docNo: string) {
   const draft = draftOf(docNo)
-  if (!draft.customer_id) {
-    ElMessage.warning('请选择货主')
+  const owner = (draft.customer_id || '').trim()
+  if (!owner) {
+    ElMessage.warning('请填写货主客户代码')
     return
+  }
+  if (!(draft.customer_name || '').trim()) {
+    await onDraftOwnerLookup(docNo)
+    if (!(draft.customer_id || '').trim()) return
   }
   saving.value = docNo
   try {
     const res = await updateMaterialInboundLines(
       draft.lines.map((ln) => ({
         record_id: ln.record_id,
-        customer_id: draft.customer_id,
+        customer_id: (draft.customer_id || '').trim(),
         material_code: ln.material_code,
         material_name: ln.material_name,
-        qty: Number(ln.qty || 0) })),
+        qty: Number(ln.qty || 0),
+      })),
     )
     ElMessage.success(`${docNo} 已保存，${res.line_count} 行`)
     await load()
@@ -500,6 +702,15 @@ function exportDocLines(row: DocRow) {
 
 async function onApprove(docNo: string) {
   if (!docNo) return
+  try {
+    await ElMessageBox.confirm(
+      `审核入库单 ${docNo}？审核后库存增加。`,
+      '审核入库',
+      { type: 'warning', confirmButtonText: '确认审核', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
   approving.value = docNo
   try {
     const res = await approveMaterialInbound(docNo)
@@ -521,26 +732,89 @@ async function onApprove(docNo: string) {
       /* 稍后打印 */
     }
     if (hub.value?.hub_status === 'ready') {
-      try {
-        await ElMessageBox.confirm('物料入库已汇合。下一步：生成预生产计划。', '下一步', {
-          type: 'success',
-          confirmButtonText: '去预生产',
-          cancelButtonText: routeSoId.value ? '订单流程' : '稍后',
-          distinguishCancelAndClose: true,
-        })
-        goPreProduction()
-      } catch (e) {
-        if (e === 'cancel' && routeSoId.value) {
-          const path = `/orders?so_id=${routeSoId.value}`
-          tabs.openTab(path, '流程')
-          router.push(path)
-        }
-      }
+      await offerNextStep(
+        router,
+        {
+          ...NextStepPresets.afterMaterialInboundApproved({
+            q: q.value.trim() || soNoFromRoute.value || undefined,
+            so_id: routeSoId.value ?? null,
+            readyPreProd: true,
+          }),
+          primary: { label: '去 MC 工作台', run: () => goMcWorkbench() },
+          ...(routeSoId.value
+            ? {
+                secondary: {
+                  label: '订单流程',
+                  run: () => {
+                    const path = `/orders?so_id=${routeSoId.value}`
+                    tabs.openTab(path, '流程')
+                    void router.push(path)
+                  },
+                },
+              }
+            : {}),
+        },
+      )
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '审核失败')
   } finally {
     approving.value = ''
+  }
+}
+
+async function onBatchApprove() {
+  const nos = selectedDocs.value.filter((d) => d.has_pending).map((d) => d.doc_no).filter(Boolean)
+  if (!nos.length) {
+    ElMessage.warning('请勾选待审核的入库单')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `一键批量审核勾选的 ${nos.length} 张入库单？审核后库存增加。`,
+      '批量审核',
+      { type: 'warning', confirmButtonText: '确认审核', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  batchApproving.value = true
+  try {
+    const res = await approveMaterialInboundBatch(nos)
+    selectedDocs.value = []
+    await load()
+    if (res.fail_count) {
+      const tip = (res.failed || [])
+        .slice(0, 3)
+        .map((f) => `${f.receipt_no}：${f.error}`)
+        .join('；')
+      ElMessage.warning(
+        `成功 ${res.success_count} 张（${res.line_count} 行），失败 ${res.fail_count} 张${tip ? `。${tip}` : ''}`,
+      )
+    } else {
+      ElMessage.success(`已批量审核 ${res.success_count} 张，共 ${res.line_count} 行入库存`)
+    }
+    if (res.success_count === 1 && res.items?.[0]?.receipt_no) {
+      try {
+        await ElMessageBox.confirm(
+          `已审核 ${res.line_count} 行。是否打印物料标签（50×30mm）？`,
+          '打印标签',
+          {
+            type: 'success',
+            confirmButtonText: '打印标签',
+            cancelButtonText: '稍后',
+            distinguishCancelAndClose: true,
+          },
+        )
+        openMaterialLabelPrint({ receiptNo: res.items[0].receipt_no })
+      } catch {
+        /* 稍后 */
+      }
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '批量审核失败')
+  } finally {
+    batchApproving.value = false
   }
 }
 
@@ -616,12 +890,17 @@ function formatTime(iso: string) {
 </script>
 
 <style scoped>
+.mih-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: 8px;
+  white-space: nowrap;
+}
 .summary {
-  display: flex;
+  display: inline-flex;
   gap: 8px;
   align-items: center;
   flex-wrap: wrap;
-  margin-bottom: 12px;
 }
 .doc-edit {
   padding: 8px 12px 12px 42px;
@@ -641,8 +920,15 @@ function formatTime(iso: string) {
 }
 .line-count,
 .lock-hint,
-.cell-muted {
+.cell-muted,
+.owner-name {
   color: var(--erp-text-muted);
+}
+.owner-name {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .empty-lines {
   color: var(--erp-text-muted);

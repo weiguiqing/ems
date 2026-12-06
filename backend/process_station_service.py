@@ -9,30 +9,24 @@ from sqlalchemy.orm import Session
 
 from models import ProcessStationRecord, ProductionOrder
 from mrs_master_service import find_route, list_process_routes, type_label
-
-# 兼容旧数据的精简工位
-_LEGACY_STATIONS: list[tuple[str, str]] = [
-    ("prep", "预加工"),
-    ("smt", "SMT"),
-    ("dip", "DIP"),
-    ("ict", "ICT"),
-    ("burn", "烧录"),
-    ("fct", "FCT"),
-    ("coat", "三防"),
-    ("assy", "组装"),
-    ("assy_fct", "整机测试"),
-]
+from plant_station import PLANT_CATALOG_ORDER, PLANT_STATION_LABELS, to_plant_station
 
 # MRS 工序类型顺序
 _TYPE_SEQ = ("SMT", "DIP", "ATE", "TF", "ZZ", "BZ")
 
 
 def _all_stations() -> list[tuple[str, str]]:
-    mrs = [(r["route_no"], r["route_name"]) for r in list_process_routes() if r.get("route_no")]
-    if not mrs:
-        return list(_LEGACY_STATIONS)
-    seen = {c for c, _ in mrs}
-    return mrs + [(c, n) for c, n in _LEGACY_STATIONS if c not in seen]
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for code in PLANT_CATALOG_ORDER:
+        if code in seen or code not in PLANT_STATION_LABELS:
+            continue
+        seen.add(code)
+        out.append((code, PLANT_STATION_LABELS[code]))
+    for code, name in PLANT_STATION_LABELS.items():
+        if code not in seen:
+            out.append((code, name))
+    return out
 
 
 STATIONS: list[tuple[str, str]] = _all_stations()
@@ -47,18 +41,16 @@ STATION_NAME = _station_name_map()
 
 def station_options() -> list[dict]:
     rows = list_process_routes()
-    if rows:
-        return [
-            {
-                "code": r["route_no"],
-                "name": r["route_name"],
-                "type": r.get("type") or "",
-                "type_label": r.get("type_label") or "",
-                "label": r.get("label") or r["route_no"],
-            }
-            for r in rows
-        ]
-    return [{"code": code, "name": name} for code, name in _LEGACY_STATIONS]
+    return [
+        {
+            "code": r["route_no"],
+            "name": r["route_name"],
+            "type": r.get("type") or "",
+            "type_label": r.get("type_label") or "",
+            "label": r.get("label") or r["route_no"],
+        }
+        for r in rows
+    ]
 
 
 def _now() -> datetime:
@@ -85,7 +77,14 @@ def _require_pass(db: Session, mo_id: int, station: str, label: str) -> None:
 
 
 def _type_has_pass(db: Session, mo_id: int, type_code: str) -> bool:
-    codes = {r["route_no"] for r in list_process_routes() if (r.get("type") or "") == type_code}
+    from plant_station import station_read_aliases
+
+    codes: set[str] = set()
+    for r in list_process_routes():
+        if (r.get("type") or "") != type_code:
+            continue
+        for a in station_read_aliases(str(r.get("route_no") or "")):
+            codes.add(a)
     if not codes:
         return False
     return (
@@ -102,9 +101,10 @@ def _type_has_pass(db: Session, mo_id: int, type_code: str) -> bool:
 
 def _assert_can_pass(db: Session, mo: ProductionOrder, station: str) -> None:
     issued = float(mo.issued_sets or 0)
-    route = find_route(station)
+    plant = to_plant_station(station) or (station or "").strip()
+    route = find_route(plant) or find_route(station)
 
-    # MRS 工序：按类型链卡控（同类型内可平行；允许跨类型跳过中间段若更早类型已有合格）
+    # 本厂工序：按大类链卡控（同类型内可平行；允许跨类型跳过中间段若更早类型已有合格）
     if route:
         t = (route.get("type") or "").strip()
         if t in ("SMT", "DIP") and issued <= 1e-6:
@@ -116,14 +116,15 @@ def _assert_can_pass(db: Session, mo: ProductionOrder, station: str) -> None:
                 if not earlier_ok:
                     prev = _TYPE_SEQ[idx - 1]
                     raise ValueError(
-                        f"{type_label(prev)}还没合格，不能做{route.get('route_name') or station}"
+                        f"{type_label(prev)}还没合格，不能做{route.get('route_name') or plant or station}"
                     )
         return
 
     if station in ("prep", "smt") and issued <= 1e-6:
         raise ValueError("还没领料，不能上线")
-    if station == "smt" and _has(db, mo.id, "prep"):
-        _require_pass(db, mo.id, "prep", "预加工")
+    # 成型在 SMT AOI 之后：做成型需先过 SMT AOI（若路线勾了）
+    if station == "prep" and _has(db, mo.id, "smt"):
+        _require_pass(db, mo.id, "smt", "SMT AOI")
     elif station == "dip":
         _require_pass(db, mo.id, "smt", "SMT")
     elif station == "ict":
@@ -323,10 +324,10 @@ def stuck_label(db: Session, mo: ProductionOrder) -> str:
     """空字符串表示测试已经合格，可以入库。否则返回卡着的工序名。"""
     if float(mo.issued_sets or 0) <= 1e-6:
         return "领料"
-    if _has(db, mo.id, "prep") and not _passed(db, mo.id, "prep"):
-        return "预加工"
     if not _passed(db, mo.id, "smt"):
         return "SMT"
+    if _has(db, mo.id, "prep") and not _passed(db, mo.id, "prep"):
+        return "成型"
     if _has(db, mo.id, "dip") and not _passed(db, mo.id, "dip"):
         return "DIP"
     if not _passed(db, mo.id, "ict"):
@@ -399,7 +400,7 @@ def list_station_board(db: Session, *, q: str = "", station: str = "", limit: in
         if want and code != want:
             continue
         if label == "领料":
-            action = "去领料"
+            action = "去发料"
         elif label:
             action = f"记{label}"
         elif done:

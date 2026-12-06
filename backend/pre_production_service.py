@@ -1,4 +1,4 @@
-"""预生产计划：物料入库汇合通过后，由销售订单生成，确认后可下推正式生产计划"""
+"""预生产计划：物料入库汇合通过后，由销售订单生成，确认后可下推正式排产计划"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -156,7 +156,7 @@ def create_from_so(db: Session, *, so_id: Optional[int] = None, so_no: str = "",
             raise ValueError(f"销售订单不存在: {so_no}")
         so, lines = get_sales_order(db, so.id)
     else:
-        raise ValueError("请指定 so_id 或 so_no")
+        raise ValueError("请指定销售订单（so_id 或 so_no），不能空单生成预生产计划")
 
     readiness = check_so_readiness(db, so.so_no)
     # ready 恒为 True（汇合非硬挡）；仍记录汇合状态供计划页展示

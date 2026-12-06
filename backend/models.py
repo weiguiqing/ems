@@ -5,6 +5,7 @@ from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, ForeignKey, I
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database import Base
+from timeutil import now_shanghai
 
 
 class SrmOrder(Base):
@@ -77,7 +78,7 @@ class OrderScan(Base):
     shipment_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     box_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     operator: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    scanned_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    scanned_at: Mapped[datetime] = mapped_column(DateTime, default=now_shanghai, index=True)
     shipped_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
@@ -131,6 +132,7 @@ class Shipment(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     shipment_no: Mapped[str] = mapped_column(String(32), unique=True, index=True)
     slip_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    ship_plan_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     line_key: Mapped[str] = mapped_column(String(128), index=True)
     purchase_no: Mapped[str] = mapped_column(String(64), index=True)
     customer_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
@@ -223,6 +225,36 @@ class ReceiveQtySnapshot(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class OrderProgressStationSnapshot(Base):
+    """订单进度工序列数量快照：列表首屏只读，扫码/推送事件回写。"""
+
+    __tablename__ = "order_progress_station_snapshots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    line_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    purchase_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    model_code: Mapped[str] = mapped_column(String(128), default="", index=True)
+    aoi_test_qty: Mapped[int] = mapped_column(Integer, default=0)
+    aoi_t_qty: Mapped[int] = mapped_column(Integer, default=0)
+    aoi_b_qty: Mapped[int] = mapped_column(Integer, default=0)
+    prep_qty: Mapped[int] = mapped_column(Integer, default=0)
+    plugin_qty: Mapped[int] = mapped_column(Integer, default=0)
+    pre_oven_aoi_qty: Mapped[int] = mapped_column(Integer, default=0)
+    post_oven_aoi_qty: Mapped[int] = mapped_column(Integer, default=0)
+    post_solder_qty: Mapped[int] = mapped_column(Integer, default=0)
+    ict_test_qty: Mapped[int] = mapped_column(Integer, default=0)
+    burn_qty: Mapped[int] = mapped_column(Integer, default=0)
+    ate_test_qty: Mapped[int] = mapped_column(Integer, default=0)
+    coating_load_qty: Mapped[int] = mapped_column(Integer, default=0)
+    coating_qty: Mapped[int] = mapped_column(Integer, default=0)
+    qa_qty: Mapped[int] = mapped_column(Integer, default=0)
+    packing_qty: Mapped[int] = mapped_column(Integer, default=0)
+    assy_qty: Mapped[int] = mapped_column(Integer, default=0)
+    assy_fct_qty: Mapped[int] = mapped_column(Integer, default=0)
+    assy_aging_qty: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
 class ReceiveQtyEvent(Base):
     """带日期的收货事件（看板月度对比底层数据）"""
 
@@ -273,6 +305,19 @@ class User(Base):
     # JSON：{"pages":["orders-list",...]}；空=按角色默认
     module_perms: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class UserUiPref(Base):
+    """按账号持久化的 UI 偏好（表格列序/列宽等）。"""
+
+    __tablename__ = "user_ui_prefs"
+    __table_args__ = (UniqueConstraint("user_id", "pref_key", name="uq_user_ui_prefs_user_key"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    pref_key: Mapped[str] = mapped_column(String(128), index=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class HrEmployee(Base):
@@ -846,6 +891,23 @@ class ModelProcessRoute(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class ModelProcessFlow(Base):
+    """机型工艺流程图（工程主数据；按料号唯一，扫码闸门只认料号）"""
+
+    __tablename__ = "model_process_flows"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    internal_code: Mapped[str] = mapped_column(String(16), index=True)
+    model_code: Mapped[str] = mapped_column(String(128), index=True)
+    model_name: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    bom_model_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    steps_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    remark: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    updated_by: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class ModelToolingEntry(Base):
     """机型工装登记（钢网 / 波峰治具 / ICT·FCT 测试工装）"""
 
@@ -1037,7 +1099,7 @@ class QuoteCostLine(Base):
 
 
 class ProductionSchedule(Base):
-    """SMT/DIP 排产行（计划员全编辑）"""
+    """SMT/DIP 排产行（计划员全编辑；对齐现场 Excel 日排产板）"""
 
     __tablename__ = "production_schedules"
 
@@ -1051,15 +1113,221 @@ class ProductionSchedule(Base):
     purchase_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     model_code: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     model_name: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
-    process: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    process: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     order_qty: Mapped[float] = mapped_column(Float, default=0)
     due_date: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    pick_date: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    std_uph: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    dispatch_ok: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     material_status: Mapped[str] = mapped_column(String(24), default="unknown")
-    daily_plan: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    # JSON: {"2026-11-19": 300, "2026-11-20": 200} —— 对齐 Excel 日期列产量
+    daily_plan: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     schedule_status: Mapped[str] = mapped_column(String(24), default="planned")
     remark: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
     updated_by: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class PmcScheduleTask(Base):
+    """PMC 生产指挥台任务：销售订单行 × 工序段（SMT/DIP/…）挂到线体后的调度单元。"""
+
+    __tablename__ = "pmc_schedule_tasks"
+    __table_args__ = (
+        UniqueConstraint("so_line_id", "stage", name="uq_pmc_task_so_line_stage"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # pool / scheduled / released / running / done / hold
+    status: Mapped[str] = mapped_column(String(24), default="pool", index=True)
+    # smt / dip / test / coating / assy
+    stage: Mapped[str] = mapped_column(String(16), default="smt", index=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, index=True)
+
+    so_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    so_line_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    so_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    external_po_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    customer_code: Mapped[str] = mapped_column(String(64), default="", index=True)
+    customer_name: Mapped[str] = mapped_column(String(128), default="")
+
+    material_code: Mapped[str] = mapped_column(String(128), default="", index=True)
+    material_name: Mapped[str] = mapped_column(String(256), default="")
+    process_text: Mapped[str] = mapped_column(String(256), default="")
+    order_qty: Mapped[float] = mapped_column(Float, default=0)
+    due_date: Mapped[str] = mapped_column(String(32), default="")
+    pick_date: Mapped[str] = mapped_column(String(32), default="")
+
+    line_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    line_name: Mapped[str] = mapped_column(String(64), default="")
+    std_uph: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # SMT 双面标产（块/H）；std_uph 仍保留为整板有效标产（兼容旧看板）
+    std_uph_t: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    std_uph_b: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    dispatch_ok: Mapped[str] = mapped_column(String(16), default="")
+    material_status: Mapped[str] = mapped_column(String(24), default="unknown")
+    # JSON {"YYYY-MM-DD": qty} 或 {"YYYY-MM-DD|08": qty} 小时槽
+    day_qty_json: Mapped[str] = mapped_column(Text, default="")
+
+    mo_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    mo_no: Mapped[str] = mapped_column(String(64), default="")
+    remark: Mapped[str] = mapped_column(String(256), default="")
+    updated_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class PmcAutoEvent(Base):
+    """生产指挥台自动处理履历 / 异常队列。"""
+
+    __tablename__ = "pmc_auto_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # ok / skip / error / resolved
+    status: Mapped[str] = mapped_column(String(16), default="ok", index=True)
+    # sort / lock / release / skip_shortage / skip_hold / error / tick
+    action: Mapped[str] = mapped_column(String(32), default="", index=True)
+    tick_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    task_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    so_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    so_line_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    mo_no: Mapped[str] = mapped_column(String(64), default="")
+    stage: Mapped[str] = mapped_column(String(16), default="")
+    line_no: Mapped[str] = mapped_column(String(64), default="")
+    message: Mapped[str] = mapped_column(String(512), default="")
+    detail_json: Mapped[str] = mapped_column(Text, default="")
+    resolved_by: Mapped[str] = mapped_column(String(64), default="")
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
+class PmcClearanceItem(Base):
+    """PMC 订单清尾：一单一料（销售行）一交接站的差额主档。"""
+
+    __tablename__ = "pmc_clearance_items"
+    __table_args__ = (
+        UniqueConstraint(
+            "purchase_no",
+            "model_code",
+            "from_station",
+            "to_station",
+            "line_key",
+            name="uq_pmc_clearance_pn_model_edge_line",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    so_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    purchase_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    model_code: Mapped[str] = mapped_column(String(128), default="", index=True)
+    # 销售行键：同单同料多行按数量拆开；旧数据可为空串
+    line_key: Mapped[str] = mapped_column(String(128), default="", index=True)
+    from_station: Mapped[str] = mapped_column(String(32), default="", index=True)
+    to_station: Mapped[str] = mapped_column(String(32), default="", index=True)
+    order_qty: Mapped[float] = mapped_column(Float, default=0)
+    universe_qty: Mapped[int] = mapped_column(Integer, default=0)
+    passed_qty: Mapped[int] = mapped_column(Integer, default=0)
+    remain_qty: Mapped[int] = mapped_column(Integer, default=0)
+    # open / done / closed
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    overdue_count: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    current_round: Mapped[int] = mapped_column(Integer, default=1)
+    due_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    owner_user: Mapped[str] = mapped_column(String(64), default="", index=True)
+    owner_dept: Mapped[str] = mapped_column(String(64), default="")
+    # l1 / l2 / l3
+    escalation_level: Mapped[str] = mapped_column(String(8), default="l1", index=True)
+    first_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    refreshed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    refresh_batch_id: Mapped[str] = mapped_column(String(36), default="")
+    remark: Mapped[str] = mapped_column(String(256), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class PmcClearanceRound(Base):
+    """清尾每一轮期限留档（1=默认3天，2/3=开会设定）。"""
+
+    __tablename__ = "pmc_clearance_rounds"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    round_no: Mapped[int] = mapped_column(Integer, default=1, index=True)
+    due_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    owner_user: Mapped[str] = mapped_column(String(64), default="")
+    set_by: Mapped[str] = mapped_column(String(64), default="")
+    set_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    note: Mapped[str] = mapped_column(String(256), default="")
+    # pending / cleared / overdue
+    result: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+
+
+class PmcClearanceBarcode(Base):
+    """清尾差额板码快照（刷新时替换 open 项清单；闭环保留最后一版）。"""
+
+    __tablename__ = "pmc_clearance_barcodes"
+    __table_args__ = (
+        UniqueConstraint("item_id", "barcode", name="uq_pmc_clearance_item_barcode"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    barcode: Mapped[str] = mapped_column(String(128), default="", index=True)
+    refresh_batch_id: Mapped[str] = mapped_column(String(36), default="", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class McShortageNotice(Base):
+    """MC 欠料通知：欠料下达后进入 MC 工作台跟进。"""
+
+    __tablename__ = "mc_shortage_notices"
+    __table_args__ = (
+        UniqueConstraint("so_line_id", "mo_id", name="uq_mc_shortage_so_line_mo"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # open / following / closed
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+
+    so_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    so_line_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    so_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    external_po_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    customer_code: Mapped[str] = mapped_column(String(64), default="", index=True)
+    customer_name: Mapped[str] = mapped_column(String(128), default="")
+
+    material_code: Mapped[str] = mapped_column(String(128), default="", index=True)
+    material_name: Mapped[str] = mapped_column(String(256), default="")
+    order_qty: Mapped[float] = mapped_column(Float, default=0)
+    due_date: Mapped[str] = mapped_column(String(32), default="")
+
+    mo_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    mo_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    plan_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    plan_no: Mapped[str] = mapped_column(String(64), default="")
+    task_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+
+    shortage_count: Mapped[int] = mapped_column(Integer, default=0)
+    shortage_summary: Mapped[str] = mapped_column(String(512), default="")
+    # JSON：缺料元件明细 [{material_code, material_name, need_qty, available_qty, shortage_qty, stock_location_label, ...}]
+    shortage_detail_json: Mapped[str] = mapped_column(Text, default="")
+    kit_status: Mapped[str] = mapped_column(String(24), default="")
+    kit_status_label: Mapped[str] = mapped_column(String(32), default="")
+    lock_no: Mapped[str] = mapped_column(String(64), default="")
+    # JSON 履历 [{at, by, action, note}]
+    events_json: Mapped[str] = mapped_column(Text, default="")
+
+    released_by: Mapped[str] = mapped_column(String(64), default="")
+    released_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    follow_by: Mapped[str] = mapped_column(String(64), default="")
+    follow_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    follow_note: Mapped[str] = mapped_column(String(256), default="")
+    closed_by: Mapped[str] = mapped_column(String(64), default="")
+    closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    close_reason: Mapped[str] = mapped_column(String(256), default="")
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -1132,9 +1400,12 @@ class AoiBoardResult(Base):
     side: Mapped[Optional[str]] = mapped_column(String(8), nullable=True)
     result: Mapped[str] = mapped_column(String(16), default="UNKNOWN", index=True)
     ori_result: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    manual_result: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     machine: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     line_name: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     site_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    operator_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    operator_name: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     prod_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     program_name: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
     main_pcb_seq: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
@@ -1155,6 +1426,7 @@ class AoiBoardResult(Base):
     purchase_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     customer_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     laser_batch_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    line_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     synced_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -1194,6 +1466,7 @@ class PreOvenAoiBoardResult(Base):
     purchase_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     customer_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     laser_batch_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    line_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     synced_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -1377,6 +1650,7 @@ class IctBoardResult(Base):
     purchase_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     customer_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     laser_batch_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    line_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     synced_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -1395,17 +1669,25 @@ class IctSyncFile(Base):
 
 
 class AteBoardResult(Base):
-    """ATE 单板测试结果（按序列号唯一，可归属采购单/加工单）"""
+    """ATE/组装机台结果：同板码可按阶段各一行（老化前=组装ATE测试，老化后=组装老化）。"""
 
     __tablename__ = "ate_board_results"
+    __table_args__ = (
+        UniqueConstraint(
+            "barcode",
+            "program_name",
+            name="uq_ate_board_results_barcode_phase",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    barcode: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    barcode: Mapped[str] = mapped_column(String(64), index=True)
     result: Mapped[str] = mapped_column(String(16), default="UNKNOWN", index=True)
     work_order_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     fixture_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     part_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
-    program_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    # 老化前/老化后写入固定阶段名；其它机台程序名原样存。空串表示无阶段（板级 ATE）
+    program_name: Mapped[str] = mapped_column(String(128), default="")
     operator: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
@@ -1419,6 +1701,7 @@ class AteBoardResult(Base):
     customer_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     mo_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     laser_batch_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    line_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     synced_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -1447,9 +1730,48 @@ class ProcessScanRecord(Base):
     purchase_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     customer_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     laser_batch_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    # 销售行键：同单同料多行按数量归类（与订单进度一致）
+    line_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     model_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     operator: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    scanned_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    scanned_at: Mapped[datetime] = mapped_column(DateTime, default=now_shanghai, index=True)
+    # DIP 炉后 AOI 推送：机台原始 / 人工复判 / 最终判定（普通扫码可空）
+    ori_result: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    manual_result: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    final_result: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+
+class PostOvenAoiBoardResult(Base):
+    """DIP 炉后 AOI 单板明细（与后焊过站并行；订单抽屉按 SMT-AOI 样式展示）。"""
+
+    __tablename__ = "post_oven_aoi_board_results"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    barcode: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    model_mid: Mapped[Optional[str]] = mapped_column(String(16), nullable=True, index=True)
+    model_ver: Mapped[Optional[str]] = mapped_column(String(8), nullable=True)
+    laser_date: Mapped[Optional[str]] = mapped_column(String(8), nullable=True, index=True)
+    seq: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    model_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    side: Mapped[Optional[str]] = mapped_column(String(8), nullable=True)
+    result: Mapped[str] = mapped_column(String(16), default="UNKNOWN", index=True)
+    ori_result: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    manual_result: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    machine: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    site_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    line_name: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    prod_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    program_name: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    point_qty: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    bad_point_qty: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    aoi_remark: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    defect_summary: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    defect_detail: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    tested_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    purchase_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    customer_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    laser_batch_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    line_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    synced_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class SmtBindRecord(Base):
@@ -1466,7 +1788,7 @@ class SmtBindRecord(Base):
     mo_no: Mapped[str] = mapped_column(String(64), default="", index=True)
     model_code: Mapped[str] = mapped_column(String(128), default="")
     operator: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    scanned_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    scanned_at: Mapped[datetime] = mapped_column(DateTime, default=now_shanghai, index=True)
 
 
 class BoardRepairTicket(Base):
@@ -1480,6 +1802,7 @@ class BoardRepairTicket(Base):
     # smt / dip / assy：按不良来源工序归段，三个维修台各自只看本段
     repair_segment: Mapped[str] = mapped_column(String(16), default="", index=True)
     purchase_no: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    line_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     model_code: Mapped[str] = mapped_column(String(128), default="")
     # open / repairing / closed
     status: Mapped[str] = mapped_column(String(16), default="open", index=True)
@@ -1492,8 +1815,25 @@ class BoardRepairTicket(Base):
     started_by: Mapped[str] = mapped_column(String(64), default="")
     closed_by: Mapped[str] = mapped_column(String(64), default="")
     opened_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
-    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    opened_at: Mapped[datetime] = mapped_column(DateTime, default=now_shanghai, index=True)
     closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class BoardRepairPart(Base):
+    """维修换料明细（可选）；据此开补料调拨。"""
+
+    __tablename__ = "board_repair_parts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ticket_id: Mapped[int] = mapped_column(Integer, index=True)
+    material_code: Mapped[str] = mapped_column(String(128), default="", index=True)
+    material_name: Mapped[str] = mapped_column(String(256), default="")
+    spec: Mapped[str] = mapped_column(String(512), default="")
+    refdes: Mapped[str] = mapped_column(String(128), default="")
+    qty: Mapped[float] = mapped_column(Float, default=1)
+    unit: Mapped[str] = mapped_column(String(16), default="PCS")
+    remark: Mapped[str] = mapped_column(String(256), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class OpsAuditLog(Base):
@@ -1508,6 +1848,26 @@ class OpsAuditLog(Base):
     target_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     detail_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
+class StationManualConfirm(Base):
+    """订单行级工序人工确认（成型等不做扫码的站）。"""
+
+    __tablename__ = "station_manual_confirms"
+    __table_args__ = (
+        UniqueConstraint("line_key", "station", name="uq_station_manual_confirm_line_station"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    line_key: Mapped[str] = mapped_column(String(128), index=True)
+    station: Mapped[str] = mapped_column(String(32), index=True)  # prep / ...
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending | done
+    purchase_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    model_code: Mapped[str] = mapped_column(String(128), default="")
+    confirmed_by: Mapped[str] = mapped_column(String(64), default="")
+    confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    remark: Mapped[str] = mapped_column(String(256), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
 
 class DipFirstArticleSession(Base):
@@ -1901,7 +2261,7 @@ class ErpSalesOrder(Base):
     total_amount: Mapped[float] = mapped_column(Float, default=0)
     kgw_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     # 下推计划前是否强制行绑定工程 BOM（可配置）
-    require_bom: Mapped[bool] = mapped_column(Boolean, default=False)
+    require_bom: Mapped[bool] = mapped_column(Boolean, default=True)
     # 工程确认工序（订单流程：销售确认后、MRP 前）
     eng_process_json: Mapped[str] = mapped_column(String(2048), default="")
     eng_process_confirmed: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
@@ -1915,6 +2275,9 @@ class ErpSalesOrder(Base):
     # 销售确认订单痕迹（流程窗口展示）
     so_confirmed_by: Mapped[str] = mapped_column(String(64), default="")
     so_confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # 商务提交财务审核痕迹（录单节点展示）
+    finance_submitted_by: Mapped[str] = mapped_column(String(64), default="")
+    finance_submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     # 财务审核订单
     finance_approved_by: Mapped[str] = mapped_column(String(64), default="")
     finance_approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
@@ -1959,8 +2322,10 @@ class ErpSalesOrderLine(Base):
     tax_rate: Mapped[float] = mapped_column(Float, default=0)
     bom_model_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     bom_no: Mapped[str] = mapped_column(String(64), default="")
-    # 商务按型号勾选的大工序码 JSON 数组，如 ["SMT","DIP","ICT","ASSY"]
+    # 商务按型号勾选的大工序码 JSON 数组，如 ["SMT","DIP","ICT","ASSY","PACK"]
     major_process_json: Mapped[str] = mapped_column(Text, default="")
+    # 客户工单号（A103 等同料号多行时用来区分，如 WWGD80-260912003）
+    customer_wo_no: Mapped[str] = mapped_column(String(64), default="", index=True)
     remark: Mapped[str] = mapped_column(String(256), default="")
 
 
@@ -2167,6 +2532,48 @@ class PurchasePlanLine(Base):
     remark: Mapped[str] = mapped_column(String(256), default="")
 
 
+class ShipPlan(Base):
+    """PMC 发货计划：确认后下推出货仓（半成品/成品仓待出）。"""
+
+    __tablename__ = "ship_plans"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    plan_no: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    # draft / confirmed / done / void
+    status: Mapped[str] = mapped_column(String(24), default="draft", index=True)
+    plan_date: Mapped[str] = mapped_column(String(16), default="", index=True)
+    customer_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    customer_name: Mapped[str] = mapped_column(String(128), default="")
+    # board | finished | mixed
+    category: Mapped[str] = mapped_column(String(24), default="", index=True)
+    remark: Mapped[str] = mapped_column(String(512), default="")
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    confirmed_by: Mapped[str] = mapped_column(String(64), default="")
+    confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class ShipPlanLine(Base):
+    __tablename__ = "ship_plan_lines"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    plan_id: Mapped[int] = mapped_column(Integer, index=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    line_key: Mapped[str] = mapped_column(String(128), default="", index=True)
+    purchase_no: Mapped[str] = mapped_column(String(64), default="", index=True)
+    customer_id: Mapped[str] = mapped_column(String(64), default="")
+    customer_name: Mapped[str] = mapped_column(String(128), default="")
+    model_code: Mapped[str] = mapped_column(String(128), default="")
+    model_name: Mapped[str] = mapped_column(String(256), default="")
+    unit: Mapped[str] = mapped_column(String(16), default="PCS")
+    category: Mapped[str] = mapped_column(String(24), default="")
+    plan_qty: Mapped[float] = mapped_column(Float, default=0)
+    shipped_qty: Mapped[float] = mapped_column(Float, default=0)
+    pending_snapshot: Mapped[float] = mapped_column(Float, default=0)
+    remark: Mapped[str] = mapped_column(String(256), default="")
+
+
 class ProductionPlan(Base):
     __tablename__ = "production_plans"
 
@@ -2195,6 +2602,8 @@ class ProductionPlanLine(Base):
     source_type: Mapped[str] = mapped_column(String(24), default="")
     source_no: Mapped[str] = mapped_column(String(64), default="")
     source_so_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # 同单同料多行：按销售订单行拆计划，禁止串挂
+    source_so_line_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     remark: Mapped[str] = mapped_column(String(256), default="")
 
 
@@ -2412,6 +2821,8 @@ class ProductionOrder(Base):
     source_plan_line_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     source_so_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     source_so_no: Mapped[str] = mapped_column(String(32), default="")
+    # 同单同料多行：按销售订单行拆加工单，禁止共用
+    source_so_line_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     bom_model_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     material_code: Mapped[str] = mapped_column(String(128), default="", index=True)
     material_name: Mapped[str] = mapped_column(String(256), default="")
@@ -2440,13 +2851,18 @@ class ProductionOrder(Base):
     route_steps: Mapped[str] = mapped_column(Text, default="")
     # 工单条码（WO:{mo_no}），扫码领料/过站绑定
     wo_barcode: Mapped[str] = mapped_column(String(64), default="", index=True)
+    # 进度卡点落库：列表只读，扫码/AOI/成型/领料/入库时回写
+    stuck_label: Mapped[str] = mapped_column(String(64), default="")
+    stuck_path: Mapped[str] = mapped_column(String(512), default="")
+    stuck_station: Mapped[str] = mapped_column(String(32), default="")
+    stuck_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class ProcessStationRecord(Base):
-    """工序记录：预加工 / SMT / DIP / ICT / 烧录 / FCT / 三防 / 组装 / 整机测试。"""
+    """工序记录：成型 / SMT / DIP / ICT / 烧录 / FCT / 三防 / 组装 / 整机测试 / 包装。"""
 
     __tablename__ = "process_station_records"
 
@@ -2505,11 +2921,54 @@ class ProdMaterialDoc(Base):
     received_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     # 目标线边仓 LS-SMT / LS-DIP / LS-ASSY；空=旧单未写死
     line_wh_code: Mapped[str] = mapped_column(String(16), default="")
+    # 来源：空=普通制令；shop_supp=车间申补（超损/坏料）；兼容旧 repair
+    source: Mapped[str] = mapped_column(String(24), default="", index=True)
+    # 关联维修单（维修坏料补料时）
+    ticket_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    # loss=生产超损补料 / repair_fail=维修坏料补料
+    supplement_category: Mapped[str] = mapped_column(String(24), default="", index=True)
+    # 工段：smt_repair / dip_solder / board_func / board_qa / assy_loss / assy_repair / mo_supp*
+    shop_segment: Mapped[str] = mapped_column(String(32), default="", index=True)
+    # 车间申补两级审：draft → l1_ok → audited(二级过=推仓)
+    l1_by: Mapped[str] = mapped_column(String(64), default="")
+    l1_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    l2_by: Mapped[str] = mapped_column(String(64), default="")
+    l2_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     # 部门（SMT/DIP/组装）点收：核对线边实发数量后确认已收到
     dept_received_by: Mapped[str] = mapped_column(String(64), default="")
     dept_received_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class AppSetting(Base):
+    """系统键值配置（如车间申补二级审核人名单）。"""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_by: Mapped[str] = mapped_column(String(64), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class SysTodo(Base):
+    """系统内审核/待办推送（按接收账号；顶栏角标）。"""
+
+    __tablename__ = "sys_todos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    biz_type: Mapped[str] = mapped_column(String(48), default="", index=True)
+    biz_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    to_user: Mapped[str] = mapped_column(String(64), default="", index=True)
+    from_user: Mapped[str] = mapped_column(String(64), default="")
+    title: Mapped[str] = mapped_column(String(128), default="")
+    summary: Mapped[str] = mapped_column(String(512), default="")
+    path: Mapped[str] = mapped_column(String(256), default="")
+    # unread / done
+    status: Mapped[str] = mapped_column(String(16), default="unread", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    done_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
 class ProdMaterialLine(Base):
@@ -3301,7 +3760,7 @@ class CustomerSupplyReturn(Base):
 
 
 class PreProductionPlan(Base):
-    """预生产计划（工序5：物料入库汇合后 → 正式生产计划前）"""
+    """预生产计划（工序5：物料入库汇合后 → 正式排产计划前）"""
 
     __tablename__ = "pre_production_plans"
 
@@ -3363,7 +3822,7 @@ class SoFinanceRecon(Base):
 
 
 class ProductionDispatch(Base):
-    """生产派工单（工序7：生产计划确认后 → 线体/班组派工 → 下推生产单）"""
+    """生产派工单（工序7：排产计划确认后 → 线体/班组派工 → 下推生产单）"""
 
     __tablename__ = "production_dispatches"
 
@@ -3900,3 +4359,89 @@ class ProdLineStop(Base):
     opened_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
     released_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     remark: Mapped[str] = mapped_column(String(256), default="")
+
+
+class EngStdWorkHour(Base):
+    """工程标准工时（客户产能表机型行）：供查询维护，并给 PMC 排线带出标产/人数。"""
+
+    __tablename__ = "eng_std_work_hours"
+    __table_args__ = (
+        UniqueConstraint(
+            "customer_code",
+            "model_key",
+            "source_file",
+            name="uq_eng_std_wh_cust_model_file",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    customer_code: Mapped[str] = mapped_column(String(32), default="", index=True)
+    model_name: Mapped[str] = mapped_column(String(512), default="", index=True)
+    model_key: Mapped[str] = mapped_column(String(256), default="", index=True)
+    plugin_heads: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    qc_heads: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    oven_heads: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    std_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # 工时(秒/件等，按表)
+    post_solder_heads: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    upc_per_hour: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # 每小时产能=标产
+    total_heads: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # 总人数
+    line_body: Mapped[str] = mapped_column(String(128), default="")
+    solder_paste_g: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    img_t_path: Mapped[str] = mapped_column(String(512), default="")
+    img_b_path: Mapped[str] = mapped_column(String(512), default="")
+    img_t_name: Mapped[str] = mapped_column(String(256), default="")
+    img_b_name: Mapped[str] = mapped_column(String(256), default="")
+    source_file: Mapped[str] = mapped_column(String(256), default="", index=True)
+    source_mtime: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    source_row: Mapped[int] = mapped_column(Integer, default=0)
+    extra_json: Mapped[str] = mapped_column(Text, default="")
+    remark: Mapped[str] = mapped_column(String(512), default="")
+    synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    updated_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class EngWorkInstruction(Base):
+    """工程作业指导书：视频/机型绑定，步骤可编辑，供出初稿。"""
+
+    __tablename__ = "eng_work_instructions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    title: Mapped[str] = mapped_column(String(256), default="")
+    customer_code: Mapped[str] = mapped_column(String(32), default="", index=True)
+    model_name: Mapped[str] = mapped_column(String(512), default="", index=True)
+    model_key: Mapped[str] = mapped_column(String(256), default="", index=True)
+    process_name: Mapped[str] = mapped_column(String(128), default="")
+    video_path: Mapped[str] = mapped_column(String(512), default="")
+    video_name: Mapped[str] = mapped_column(String(256), default="")
+    video_duration_sec: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="draft")
+    remark: Mapped[str] = mapped_column(String(512), default="")
+    updated_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class EngWorkInstructionStep(Base):
+    """作业指导书步骤行（开始/结束秒、说明、关键帧）。"""
+
+    __tablename__ = "eng_work_instruction_steps"
+    __table_args__ = (
+        UniqueConstraint("doc_id", "step_no", name="uq_eng_wi_step_doc_no"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    doc_id: Mapped[int] = mapped_column(Integer, index=True)
+    step_no: Mapped[int] = mapped_column(Integer, default=1)
+    start_sec: Mapped[float] = mapped_column(Float, default=0)
+    end_sec: Mapped[float] = mapped_column(Float, default=0)
+    duration_sec: Mapped[float] = mapped_column(Float, default=0)
+    step_label: Mapped[str] = mapped_column(String(256), default="")
+    step_desc: Mapped[str] = mapped_column(Text, default="")
+    key_action: Mapped[str] = mapped_column(String(256), default="")
+    img_start_path: Mapped[str] = mapped_column(String(512), default="")
+    img_end_path: Mapped[str] = mapped_column(String(512), default="")
+    img_ref_path: Mapped[str] = mapped_column(String(512), default="")
+    remark: Mapped[str] = mapped_column(String(256), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

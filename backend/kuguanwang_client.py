@@ -219,13 +219,20 @@ class KuguanwangClient:
     def get_bom_model(self, bom_id: int) -> dict:
         return self.result("/api/services/app/infoBom/GetModel", {"id": bom_id}) or {}
 
-    def iter_sells(self, page_size: int = 50, max_pages: int = 0, start_page: int = 1):
-        """销售订单列表（pageId=4002 / Sell）。"""
+    def iter_sells(
+        self,
+        page_size: int = 50,
+        max_pages: int = 0,
+        start_page: int = 1,
+        *,
+        order_by: str = "serialDate desc",
+    ):
+        """销售订单列表（pageId=4002 / Sell）。默认按开单日倒序，便于增量早停。"""
         return self.iter_pages(
             "/api/services/app/Sell/GetPage",
             {
                 "keyword": "",
-                "orderBy": "",
+                "orderBy": order_by or "",
                 "statusId": 0,
             },
             page_size=page_size,

@@ -3,13 +3,19 @@
     <div class="erp-page-card">
       <div class="erp-page-toolbar">
         <div>
-          <h2 style="margin: 0; font-size: 18px">仓库管理 · 成品库存</h2>
+          <h2 style="margin: 0; font-size: 18px">{{ pageTitle }}</h2>
           <p class="wh-path-info">
-            入库数 = 本系统包装扫码（不含旧站历史）；结存 = 订单数量 − 客户收货数 − 入库数；待出库
-            = 已入库未发货；发货生成出库单
+            仅显示库存数 &gt; 0 的订单（库存数=已封箱待发数量；只看库存）。
+            <template v-if="routeShipPlanId"> 当前计划 ID {{ routeShipPlanId }}。</template>
           </p>
         </div>
-        <el-button :loading="loading" @click="loadRows">刷新</el-button>
+        <div style="display: flex; gap: 8px; align-items: center">
+          <el-button v-if="routeShipPlanId" size="small" @click="clearShipPlanFilter">清除计划过滤</el-button>
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
+          <el-button :loading="loading" @click="loadRows">刷新</el-button>
+        </div>
       </div>
 
       <div class="erp-page-body">
@@ -18,11 +24,19 @@
             <el-select
               v-model="customerId"
               clearable
-              placeholder="全部客户"
-              style="width: 140px"
+              filterable
+              :filter-method="filterCustomer"
+              placeholder="客户名称（可搜索）"
+              style="width: 260px"
               @change="loadRows"
+              @visible-change="onCustomerDropdown"
             >
-              <el-option v-for="c in customers" :key="c.id" :label="c.name" :value="c.id" />
+              <el-option
+                v-for="c in customerOptions"
+                :key="c.id"
+                :label="warehouseCustomerLabel(c)"
+                :value="c.id"
+              />
             </el-select>
           </el-form-item>
           <el-form-item>
@@ -36,9 +50,6 @@
             />
           </el-form-item>
           <el-form-item>
-            <el-checkbox v-model="onlyWithInbound" @change="loadRows">仅有入库</el-checkbox>
-          </el-form-item>
-          <el-form-item>
             <el-checkbox v-model="includeCompleted" @change="loadRows">含已结案</el-checkbox>
           </el-form-item>
           <el-form-item>
@@ -46,80 +57,160 @@
           </el-form-item>
         </el-form>
 
-        <el-table v-loading="loading" :data="rows" border stripe size="small" empty-text="暂无成品库存数据">
-          <el-table-column prop="customer_name" label="客户" width="100" show-overflow-tooltip />
-          <el-table-column prop="purchase_no" label="订单号" min-width="140" show-overflow-tooltip />
-          <el-table-column prop="model_code" label="机型" min-width="130" show-overflow-tooltip />
-          <el-table-column prop="model_name" label="品名" min-width="120" show-overflow-tooltip />
-          <el-table-column label="订单数量" width="90" align="right">
-            <template #default="{ row }">{{ fmtNum(row.order_qty) }}</template>
-          </el-table-column>
-          <el-table-column label="客户收货数" width="100" align="right">
-            <template #default="{ row }">{{ fmtNum(row.receive_qty) }}</template>
-          </el-table-column>
-          <el-table-column label="入库数" width="80" align="right">
+        <el-table
+          v-loading="loading"
+          :data="rows"
+          border
+          stripe
+          size="small"
+          empty-text="暂无库存订单（仅显示库存数>0）"
+          row-key="line_key"
+        >
+          <el-table-column type="index" label="序号" width="52" :index="1" fixed />
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <span :title="`本系统：待出库 ${row.pending_qty} + 已出库 ${row.shipped_qty}（不含旧站迁移）`">
+              <span v-if="col.key === 'order_qty'">{{ fmtNum(row.order_qty) }}</span>
+              <span v-else-if="col.key === 'receive_qty'">{{ fmtNum(row.receive_qty) }}</span>
+              <span
+                v-else-if="col.key === 'inbound_qty'"
+                :title="`本系统：库存数 ${row.pending_qty} + 已出库 ${row.shipped_qty}（不含旧站迁移）`"
+              >
                 {{ row.inbound_qty }}
               </span>
-            </template>
-          </el-table-column>
-          <el-table-column label="订单结存数" width="100" align="right">
-            <template #default="{ row }">
-              <span :class="{ 'fg-balance-neg': row.balance_qty < 0 }">{{ fmtNum(row.balance_qty) }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="待出库" width="72" align="right">
-            <template #default="{ row }">{{ row.pending_qty }}</template>
-          </el-table-column>
-          <el-table-column v-if="canShip" label="操作" width="88" fixed="right" align="center">
-            <template #default="{ row }">
-              <el-button
-                link
-                type="primary"
-                size="small"
-                :disabled="!(row.pending_qty > 0 && !row.is_completed)"
-                @click="openShip(row)"
+              <span v-else-if="col.key === 'balance_qty'" :class="{ 'fg-balance-neg': row.balance_qty < 0 }">
+                {{ fmtNum(row.balance_qty) }}
+              </span>
+              <span v-else-if="col.key === 'pending_qty'">{{ row.pending_qty }}</span>
+              <span v-else-if="col.key === 'plan_qty'">{{ fmtNum(row.plan_qty || 0) }}</span>
+              <span v-else-if="col.key === 'packed_qty'">{{ row.packed_qty ?? row.inbound_qty ?? 0 }}</span>
+              <span v-else-if="col.key === 'box_count'">{{ row.box_count ?? 0 }}</span>
+              <span v-else-if="col.key === 'sealed_box_count'">{{ row.sealed_box_count ?? 0 }}</span>
+              <span
+                v-else-if="col.key === 'box_nos'"
+                :title="row.sealed_box_nos || row.box_nos || ''"
               >
-                发货
-              </el-button>
+                {{ row.box_nos || '—' }}
+              </span>
+              <span
+                v-else-if="col.key === 'plan_todo_qty'"
+                :class="{ 'fg-balance-neg': Number(row.plan_todo_qty || 0) > 0 }"
+              >
+                {{ fmtNum(row.plan_todo_qty || 0) }}
+              </span>
+              <span v-else-if="col.key === 'order_unpack_qty'">{{ fmtNum(row.order_unpack_qty || 0) }}</span>
+              <span v-else>{{ col.prop ? row[col.prop as keyof FinishedGoodsRow] : '' }}</span>
             </template>
           </el-table-column>
         </el-table>
       </div>
     </div>
 
-    <ShipDialog
-      v-model="shipOpen"
-      :line-key="shipTarget.lineKey"
-      :pending-qty="shipTarget.pendingQty"
-      @shipped="loadRows"
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
     />
+
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import ShipDialog from '@/components/orders/ShipDialog.vue'
+import { useTableLayout } from '@/composables/useTableLayout'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { fetchFinishedGoods, fetchWarehouseCustomers } from '@/api/warehouse'
-import { useAuthStore } from '@/stores/auth'
 import type { FinishedGoodsRow, WarehouseCustomer } from '@/types/warehouse'
 
-const auth = useAuthStore()
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 100, tooltip: true },
+  { key: 'purchase_no', label: '订单号', prop: 'purchase_no', width: 140, tooltip: true },
+  { key: 'model_code', label: '机型', prop: 'model_code', width: 130, tooltip: true },
+  { key: 'model_name', label: '品名', prop: 'model_name', width: 120, tooltip: true },
+  { key: 'order_qty', label: '订单数量', width: 90, align: 'right' },
+  { key: 'receive_qty', label: '客户收货数', width: 100, align: 'right' },
+  { key: 'inbound_qty', label: '已包装数', width: 88, align: 'right' },
+  { key: 'box_count', label: '箱数', width: 64, align: 'right' },
+  { key: 'sealed_box_count', label: '已封箱', width: 72, align: 'right' },
+  { key: 'box_nos', label: '箱号', prop: 'box_nos', width: 200, tooltip: true },
+  { key: 'balance_qty', label: '订单结存数', width: 100, align: 'right' },
+  { key: 'pending_qty', label: '库存数', width: 72, align: 'right' },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'warehouse.finished-goods',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
+
+const route = useRoute()
+const router = useRouter()
 const loading = ref(false)
 const rows = ref<FinishedGoodsRow[]>([])
 const customers = ref<WarehouseCustomer[]>([])
+const customerOptions = ref<WarehouseCustomer[]>([])
 const customerId = ref('')
 const keyword = ref('')
-const onlyWithInbound = ref(false)
 const includeCompleted = ref(false)
-const shipOpen = ref(false)
-const shipTarget = reactive({ lineKey: '', pendingQty: 0 })
 
-const canShip = computed(() => {
-  const role = auth.user?.role
-  return role === 'admin' || role === 'planner' || role === 'warehouse'
+const routeCategory = computed(() => {
+  const c = String(route.query.category || '').trim().toLowerCase()
+  if (c === 'board' || c === 'pcba') return 'board'
+  if (c === 'finished' || c === 'fg') return 'finished'
+  return ''
+})
+const routeShipPlanId = computed(() => {
+  const n = Number(route.query.ship_plan_id || 0)
+  return Number.isFinite(n) && n > 0 ? n : 0
+})
+const pageTitle = computed(() => {
+  const planBit = routeShipPlanId.value ? ' · 按发货计划' : ' · 有库存'
+  if (routeCategory.value === 'board') return `PCBA半成品仓${planBit}`
+  if (routeCategory.value === 'finished') return `整机成品仓${planBit}`
+  return `仓库管理 · 成品库存${planBit}`
 })
 
 function fmtNum(v: number) {
@@ -134,16 +225,37 @@ async function loadCustomers() {
   } catch {
     customers.value = []
   }
+  customerOptions.value = customers.value.slice()
+}
+
+function filterCustomer(query: string) {
+  const q = (query || '').trim().toLowerCase()
+  if (!q) {
+    customerOptions.value = customers.value.slice()
+    return
+  }
+  customerOptions.value = customers.value.filter((c) => {
+    const name = String(c.name || '').toLowerCase()
+    const code = String(c.code || c.id || '').toLowerCase()
+    return name.includes(q) || code.includes(q)
+  })
+}
+
+function onCustomerDropdown(open: boolean) {
+  if (open) customerOptions.value = customers.value.slice()
 }
 
 async function loadRows() {
   loading.value = true
   try {
+    // 仓模块固定：只放库存数 > 0 的订单
     rows.value = await fetchFinishedGoods({
       customerId: customerId.value,
       keyword: keyword.value.trim(),
       includeCompleted: includeCompleted.value,
-      onlyWithInbound: onlyWithInbound.value,
+      onlyWithInbound: true,
+      category: routeCategory.value || undefined,
+      shipPlanId: routeShipPlanId.value || undefined,
     })
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
@@ -153,16 +265,25 @@ async function loadRows() {
   }
 }
 
-function openShip(row: FinishedGoodsRow) {
-  shipTarget.lineKey = row.line_key
-  shipTarget.pendingQty = row.pending_qty || 0
-  shipOpen.value = true
+function clearShipPlanFilter() {
+  const q = { ...route.query } as Record<string, string>
+  delete q.ship_plan_id
+  delete q.only_with_inbound
+  delete q.pack_today
+  delete q.plan_date
+  void router.replace({ path: route.path, query: q })
 }
 
 onMounted(async () => {
   await loadCustomers()
   await loadRows()
 })
+watch(
+  () => [route.query.category, route.query.ship_plan_id],
+  () => {
+    void loadRows()
+  },
+)
 </script>
 
 <style scoped>
@@ -177,5 +298,11 @@ onMounted(async () => {
 .fg-balance-neg {
   color: var(--el-color-danger);
   font-weight: 600;
+}
+.cust-code {
+  float: right;
+  margin-left: 12px;
+  color: var(--erp-text-muted, #909399);
+  font-size: 12px;
 }
 </style>

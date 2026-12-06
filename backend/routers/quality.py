@@ -12,8 +12,10 @@ from sqlalchemy.orm import Session
 from barcode_trace_service import (
     batch_trace_barcodes,
     batch_trace_summary,
+    build_production_day_xlsx,
     lookup_barcode_trace,
     search_batch_trace_options,
+    trace_production_day,
 )
 from complaint_service import (
     dashboard_stats as complaint_dashboard_stats,
@@ -354,8 +356,77 @@ def api_barcode_trace(
     barcode: str = Query(..., min_length=4, max_length=128),
     db: Session = Depends(get_db),
 ):
-    """只读：本系统入库 + 旧站包装，不影响生产扫码。"""
+    """兼容旧入口：转发生产日追溯摘要。"""
     return lookup_barcode_trace(db, barcode)
+
+
+@router.get("/barcode-trace/production-day")
+def api_barcode_trace_production_day(
+    barcode: str = Query(..., min_length=4, max_length=128),
+    scope: str = Query("order", max_length=16, description="order=同日同工单；line=同日同线"),
+    db: Session = Depends(get_db),
+):
+    """板码追溯：序列号 → 生产日 → 同日同行序列号明细。"""
+    try:
+        return trace_production_day(db, barcode, scope=scope, include_items=True)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/barcode-trace/production-day/export")
+def api_barcode_trace_production_day_export(
+    barcode: str = Query(..., min_length=4, max_length=128),
+    scope: str = Query("order", max_length=16),
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_quality),
+):
+    """导出同日序列号明细 Excel，并记审计。"""
+    from io import BytesIO
+    from urllib.parse import quote
+
+    from fastapi.responses import StreamingResponse
+    from ops_audit_service import write_audit
+
+    try:
+        data = trace_production_day(db, barcode, scope=scope, include_items=True)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    if not data.get("can_list_peers"):
+        raise HTTPException(
+            status_code=400,
+            detail=data.get("peers_note") or "无过站实绩，不能导出同行明细",
+        )
+    if not (data.get("items") or []):
+        raise HTTPException(status_code=400, detail="同行明细为空，无需导出")
+
+    payload = build_production_day_xlsx(data)
+    target = data.get("target") or {}
+    actor = principal.display_name or principal.username or str(principal.user_id)
+    write_audit(
+        db,
+        action="qc_barcode_trace_export",
+        actor=actor,
+        target_type="barcode",
+        target_id=str(data.get("barcode") or barcode),
+        detail={
+            "production_day": target.get("production_day"),
+            "scope": data.get("scope"),
+            "scope_label": data.get("scope_label"),
+            "purchase_no": target.get("purchase_no"),
+            "work_line": target.get("work_line"),
+            "total": data.get("total"),
+        },
+    )
+    day = target.get("production_day") or "day"
+    scope_tag = "line" if (data.get("scope") == "line") else "order"
+    filename = f"板码追溯_{data.get('barcode') or barcode}_{day}_{scope_tag}.xlsx"
+    buf = BytesIO(payload)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
 
 
 @router.get("/barcode-trace/options")
@@ -647,6 +718,7 @@ def api_qa_monthly_repairs(
 
 @router.get("/monthly/lot-inspects")
 def api_qa_monthly_lot_inspects(
+    report_type: int = Query(4, ge=4, le=7),
     year_month: str = Query("", max_length=7),
     customer_code: str = Query("", max_length=32),
     judge: str = Query("", max_length=16),
@@ -660,6 +732,7 @@ def api_qa_monthly_lot_inspects(
 
     return list_lot_inspects(
         db,
+        report_type=report_type,
         year_month=year_month or "",
         customer_code=customer_code or "",
         judge=judge or "",

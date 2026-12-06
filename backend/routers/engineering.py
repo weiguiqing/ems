@@ -71,6 +71,14 @@ from process_route_service import (
     save_route,
     sync_from_workbook,
 )
+from model_process_flow_service import (
+    delete_flow,
+    flow_catalog,
+    list_flows,
+    list_model_picks,
+    lookup_flow,
+    save_flow,
+)
 from schemas import (
     BomImportResult,
     BomLineOut,
@@ -94,6 +102,9 @@ from schemas import (
     EngReviewInboxOut,
     EngIssuePrintLogIn,
     EngIssuePrintLogOut,
+    ProcessFlowMajorOut,
+    ProcessFlowOut,
+    ProcessFlowSaveIn,
     ProcessMapOut,
     ProcessRouteMetaOut,
     ProcessRouteOut,
@@ -147,12 +158,12 @@ def _require_planner(principal: AuthPrincipal) -> None:
 
 
 def _require_process_route_edit(principal: AuthPrincipal) -> None:
-    """工序对照保存/同步：管理员、计划、PMC、工程全局管理。"""
+    """工序对照/机型工艺流程图保存：管理员、计划、PMC、工程。"""
     from eng_push_config import is_eng_full_manager_user
 
     if is_eng_full_manager_user(principal.username):
         return
-    if principal.role not in ("admin", "planner", "pmc"):
+    if principal.role not in ("admin", "planner", "pmc", "engineering", "eng_importer", "eng_auditor"):
         raise HTTPException(status_code=403, detail="无工序对照编辑权限")
 
 
@@ -216,9 +227,20 @@ ENG_REQUIRE_PLACEMENT_GERBER = False
 
 class EngConfirmSoIn(BaseModel):
     process_steps: dict = Field(default_factory=dict)
+    # 按销售行独立工序：line_id → {站码: bool}；勾/取消互不影响
+    line_process_steps: dict[str, dict] = Field(default_factory=dict)
     line_boms: list[EngLineBomIn] = Field(default_factory=list)
     material_source: str = ""
+    stencil_source: str = ""
+    wave_fixture_source: str = ""
+    test_fixture_source: str = ""
     bom_check: EngBomCheckIn = Field(default_factory=EngBomCheckIn)
+
+
+class EngLineProcessIn(BaseModel):
+    """仅更新指定销售明细行的工序（按料号，互不影响；已核/执行中亦可纠偏）。"""
+
+    line_process_steps: dict[str, dict] = Field(default_factory=dict)
 
 
 def _line_eng_assets(db: Session, bom_model_id: int | None) -> dict:
@@ -294,7 +316,12 @@ def api_eng_pending_sales_order(
 ):
     _require_eng_confirm(principal)
     from sales_service import get_sales_order, sales_order_to_dict
-    from so_eng_process_service import order_process_options
+    from so_eng_process_service import (
+        loads_explicit_line_plants,
+        loads_line_plants,
+        order_process_options,
+        process_steps_payload_from_raw,
+    )
 
     try:
         so, lines = get_sales_order(db, so_id)
@@ -306,6 +333,26 @@ def api_eng_pending_sales_order(
     for ln in data.get("lines") or []:
         asset = _line_eng_assets(db, ln.get("bom_model_id"))
         ln["eng_assets"] = asset
+    # 按行细站：优先快照 line_process_steps；否则用行上 plants（不再用大工序展开）
+    snap = data.get("eng_confirm_snapshot") or {}
+    line_ps = snap.get("line_process_steps") if isinstance(snap, dict) else None
+    eng_done = bool(getattr(so, "eng_process_confirmed_at", None) or getattr(so, "eng_process_confirmed_by", None))
+    multi = len([ln for ln in lines if ln.id]) > 1
+    if not isinstance(line_ps, dict):
+        line_ps = {}
+    if (not line_ps) and not (multi and not eng_done):
+        line_ps = {}
+        for ln in lines:
+            if not ln.id:
+                continue
+            raw = getattr(ln, "major_process_json", "") or ""
+            plants = loads_explicit_line_plants(raw) or loads_line_plants(raw)
+            if plants:
+                line_ps[str(int(ln.id))] = process_steps_payload_from_raw(raw)
+    elif multi and not eng_done:
+        # 可编辑多机型：前端空白起步；不回填并集
+        line_ps = {}
+    data["line_process_steps"] = line_ps
     return data
 
 
@@ -353,8 +400,11 @@ def api_eng_confirm_sales_order(
 ):
     _require_eng_confirm(principal)
     from sales_service import (
+        DEFAULT_SO_SOURCE,
         SO_SOURCE_OPTIONS,
+        _process_aware_source_fields,
         apply_eng_bom_check,
+        assert_so_sources,
         auto_bind_so_line_boms,
         bind_sales_line_bom,
         get_sales_order,
@@ -362,47 +412,202 @@ def api_eng_confirm_sales_order(
         sales_order_to_dict,
         set_sales_order_status,
     )
-    from so_eng_process_service import apply_so_order_process
+    from so_eng_process_service import (
+        apply_line_process_steps,
+        apply_so_order_process,
+        majors_from_process_steps,
+        order_process_selection,
+    )
 
     user = _submitter_name(principal) or principal.username
     try:
+        from sales_service import (
+            _parse_confirm_snapshot,
+            save_eng_confirm_snapshot,
+        )
+
         so, _lines = get_sales_order(db, so_id)
-        if (so.status or "").strip() != "pending_eng":
-            raise ValueError("仅「待工程核对」订单可由工程核对（须先过财务审核）")
-        src = normalize_so_source(body.material_source) or normalize_so_source(
-            getattr(so, "material_source", None)
+        st = (so.status or "").strip()
+        prev_snap = _parse_confirm_snapshot(getattr(so, "eng_confirm_snapshot_json", "") or "") or {}
+        prev_conf_ids = {
+            int(x) for x in (prev_snap.get("confirmed_line_ids") or []) if int(x or 0) > 0
+        }
+        # 首次部分核对后 PMC 可能已把状态推到 executing；仍允许对「未进快照的已绑 BOM 行」补充核对
+        has_unconfirmed_ready = any(
+            getattr(ln, "bom_model_id", None) and int(ln.id or 0) not in prev_conf_ids
+            for ln in _lines
+            if int(ln.id or 0) > 0
+        )
+        is_supplement = bool(prev_snap) and st not in (
+            "draft",
+            "pending_finance",
+            "pending_eng",
+            "void",
+            "closed",
+            "done",
+            "",
+        ) and (
+            ((prev_snap.get("confirm_mode") or "").strip() == "partial" and bool(prev_snap.get("pending_line_ids")))
+            or has_unconfirmed_ready
+        )
+        if st != "pending_eng" and not is_supplement:
+            raise ValueError(
+                "仅「待工程核对」可首次核对；或部分已核订单可「补充核对」后补 BOM 的行"
+            )
+
+        # 物料/钢网/治具：核对页可改；空值按工序必填项默认「客供」（录单常漏填治具）
+        src = (
+            normalize_so_source(body.material_source)
+            or normalize_so_source(getattr(so, "material_source", None))
+            or DEFAULT_SO_SOURCE
         )
         if src not in SO_SOURCE_OPTIONS:
-            raise ValueError("请选择物料来源：客供 / 自购 / 部分采购")
+            raise ValueError("请选择物料来源：客供 / 采购 / 部分采购")
         so.material_source = src
+        for field, body_val in (
+            ("stencil_source", body.stencil_source),
+            ("wave_fixture_source", body.wave_fixture_source),
+            ("test_fixture_source", body.test_fixture_source),
+        ):
+            picked = normalize_so_source(body_val) or normalize_so_source(getattr(so, field, None))
+            if picked and picked not in SO_SOURCE_OPTIONS:
+                raise ValueError(f"{field} 来源只能是：客供 / 采购 / 部分采购")
+            if picked:
+                setattr(so, field, picked)
+        # 顺序卡控：库里已有 BOM 的行须先在 line_viewers 留痕，才允许给无 BOM 行新绑
+        check_preview = (
+            body.bom_check.model_dump()
+            if hasattr(body.bom_check, "model_dump")
+            else dict(body.bom_check or {})
+        )
+        viewers = check_preview.get("line_viewers") or {}
+
+        def _viewer_by(line_id: int) -> str:
+            key = str(line_id)
+            ent = viewers.get(key) if isinstance(viewers, dict) else None
+            if isinstance(ent, dict):
+                return str(ent.get("by") or "").strip()
+            if ent is not None:
+                return str(ent or "").strip()
+            return ""
+
+        pre_with = [ln for ln in _lines if getattr(ln, "bom_model_id", None)]
+        pre_without_ids = {
+            int(ln.id) for ln in _lines if not getattr(ln, "bom_model_id", None) and ln.id
+        }
+        new_bind_ids = {
+            int(item.line_id)
+            for item in (body.line_boms or [])
+            if int(getattr(item, "line_id", 0) or 0) in pre_without_ids
+            and int(getattr(item, "bom_model_id", 0) or 0) > 0
+        }
+        if pre_with and new_bind_ids:
+            unfinished = []
+            for ln in pre_with:
+                if not _viewer_by(int(ln.id)):
+                    unfinished.append(
+                        (ln.material_code or ln.material_name or str(ln.id)).strip() or str(ln.id)
+                    )
+            if unfinished:
+                raise ValueError(
+                    "请先完成有 BOM 机型的明细核对（查看明细），再为无 BOM 行选定 BOM："
+                    + "、".join(unfinished[:8])
+                )
         for item in body.line_boms or []:
             bind_sales_line_bom(db, so_id, int(item.line_id), int(item.bom_model_id))
         so, _lines = get_sales_order(db, so_id)
         apply_so_order_process(so, body.process_steps or {}, required=True, confirm=True, user=user)
+        # 按料号/行落大工序，避免整单并集写回每一行
+        apply_line_process_steps(db, so_id, body.line_process_steps or {})
         auto_bind_so_line_boms(db, so_id)
         so, lines = get_sales_order(db, so_id)
-        missing = [
-            (ln.material_code or ln.material_name or str(ln.id)).strip() or str(ln.id)
-            for ln in lines
-            if not ln.bom_model_id
-        ]
-        if missing:
-            raise ValueError(f"请先为每行选定 BOM：{', '.join(missing)}")
-        needs_assets = bool(getattr(so, "require_bom", False)) or (getattr(so, "order_category", None) or "") in (
+        # 按已确认工序补齐必填来源（空→客供），避免录单未填波峰治具卡死核对
+        must_fields = _process_aware_source_fields(
+            order_process_selection(so),
+            category=(getattr(so, "order_category", None) or ""),
+        )
+        sources = assert_so_sources(
+            {
+                "material_source": getattr(so, "material_source", "")
+                or normalize_so_source(body.material_source)
+                or DEFAULT_SO_SOURCE,
+                "stencil_source": getattr(so, "stencil_source", "")
+                or normalize_so_source(body.stencil_source),
+                "wave_fixture_source": getattr(so, "wave_fixture_source", "")
+                or normalize_so_source(body.wave_fixture_source),
+                "test_fixture_source": getattr(so, "test_fixture_source", "")
+                or normalize_so_source(body.test_fixture_source),
+            },
+            required=True,
+            required_fields=must_fields,
+        )
+        if must_fields is not None:
+            for field in (
+                "material_source",
+                "stencil_source",
+                "wave_fixture_source",
+                "test_fixture_source",
+            ):
+                setattr(so, field, sources.get(field, "") if field in must_fields else "")
+        else:
+            for field, val in sources.items():
+                setattr(so, field, val)
+
+        # 分批：已绑 BOM 行为本批核对方；无 BOM 行可留到补充核对
+        ready_lines = [ln for ln in lines if getattr(ln, "bom_model_id", None)]
+        pending_lines = [ln for ln in lines if not getattr(ln, "bom_model_id", None)]
+        if not ready_lines:
+            raise ValueError("至少需要一行已选定 BOM 才能核对通过（可先通过有 BOM 的行）")
+        unfinished = []
+        for ln in ready_lines:
+            if not _viewer_by(int(ln.id)):
+                unfinished.append(
+                    (ln.material_code or ln.material_name or str(ln.id)).strip() or str(ln.id)
+                )
+        if unfinished:
+            raise ValueError(
+                "请先查看已绑 BOM 行的明细后再核对通过：" + "、".join(unfinished[:8])
+            )
+        # 按行校验工序：每个已绑 BOM 机型至少勾一道（不能拿整单并集冒充）
+        line_steps_in = body.line_process_steps if isinstance(body.line_process_steps, dict) else {}
+        missing_proc: list[str] = []
+        for ln in ready_lines:
+            lid = int(ln.id or 0)
+            steps = line_steps_in.get(str(lid)) if lid else None
+            if not isinstance(steps, dict):
+                steps = {}
+            if not majors_from_process_steps(steps):
+                missing_proc.append(
+                    (ln.material_code or ln.material_name or str(lid)).strip() or str(lid)
+                )
+        if missing_proc:
+            raise ValueError(
+                "请为每个已绑 BOM 的机型单独勾选工序（按料号，不能整单共用）："
+                + "、".join(missing_proc[:8])
+            )
+        so._eng_line_process_steps = {  # type: ignore[attr-defined]
+            str(k): dict(v) for k, v in line_steps_in.items() if isinstance(v, dict)
+        }
+        needs_assets = bool(getattr(so, "require_bom", False)) or (
+            getattr(so, "order_category", None) or ""
+        ) in (
             "board",
             "finished",
         )
         if needs_assets:
             asset_errs: list[str] = []
-            for ln in lines:
+            for ln in ready_lines:
                 asset = _line_eng_assets(db, ln.bom_model_id)
                 code = (ln.material_code or ln.material_name or str(ln.id)).strip() or str(ln.id)
                 if int(asset.get("bom_line_count") or 0) <= 0:
                     asset_errs.append(f"{code}：BOM无明细行")
             if asset_errs:
                 raise ValueError("工程资料未就绪，无法完成核对：\n" + "\n".join(asset_errs))
-            check = body.bom_check.model_dump() if hasattr(body.bom_check, "model_dump") else dict(body.bom_check or {})
-            # 暂停期：坐标/Gerber 不卡控（恢复时把 ENG_REQUIRE_PLACEMENT_GERBER=True，并加回资产校验）
+            check = (
+                body.bom_check.model_dump()
+                if hasattr(body.bom_check, "model_dump")
+                else dict(body.bom_check or {})
+            )
             check["placement"] = True
             check["gerber"] = True
             apply_eng_bom_check(
@@ -412,10 +617,62 @@ def api_eng_confirm_sales_order(
                 confirm=True,
                 require_placement_gerber=False,
             )
-        set_sales_order_status(db, so_id, "confirmed", user=user)
+
+        prev_conf = {
+            int(x) for x in (prev_snap.get("confirmed_line_ids") or []) if int(x or 0) > 0
+        }
+        batch_ids = {int(ln.id) for ln in ready_lines if ln.id}
+        conf_ids = sorted(prev_conf | batch_ids) if is_supplement else sorted(batch_ids)
+        pend_ids = sorted(int(ln.id) for ln in pending_lines if ln.id)
+        mode = "partial" if pend_ids else "full"
+        so._eng_confirm_partial = {  # type: ignore[attr-defined]
+            "confirmed_line_ids": conf_ids,
+            "pending_line_ids": pend_ids,
+            "confirm_mode": mode,
+        }
+
+        if st == "pending_eng":
+            set_sales_order_status(db, so_id, "confirmed", user=user)
+        else:
+            # 补充核对：已是 confirmed，只合并快照
+            save_eng_confirm_snapshot(
+                so,
+                lines,
+                user=user,
+                confirmed_line_ids=conf_ids,
+                pending_line_ids=pend_ids,
+                confirm_mode=mode,
+                merge_previous=False,
+            )
+            so.eng_bom_checked = True
+            so.eng_bom_checked_by = (user or "").strip()[:64]
+            from datetime import datetime
+
+            so.eng_bom_checked_at = datetime.utcnow()
         db.commit()
         so, lines = get_sales_order(db, so_id)
         return sales_order_to_dict(so, lines, db=db)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/pending-sales-orders/{so_id}/line-processes")
+def api_eng_update_line_processes(
+    so_id: int,
+    body: EngLineProcessIn,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    """按料号改工序：只写入参中的行，并同步该料号加工单扫码路线。"""
+    _require_eng_confirm(principal)
+    from so_eng_process_service import update_so_line_processes
+
+    user = _submitter_name(principal) or principal.username
+    try:
+        data = update_so_line_processes(db, so_id, body.line_process_steps or {}, user=user)
+        db.commit()
+        return data
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -641,6 +898,80 @@ def process_route_delete(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     db.commit()
     return {"ok": True, "message": f"已删除工序对照 {info.get('internal_code')} · {info.get('model_code')}"}
+
+
+@router.get("/process-flows/catalog", response_model=list[ProcessFlowMajorOut])
+def process_flows_catalog():
+    """机型工艺流程图工序目录（按工艺表大类，与扫码隔离）。"""
+    return [ProcessFlowMajorOut(**g) for g in flow_catalog()]
+
+
+@router.get("/process-flows/models")
+def process_flows_models(
+    internal_code: str = "",
+    keyword: str = "",
+    db: Session = Depends(get_db),
+):
+    """机型候选：来自 BOM 机型库，便于无在制订单时也能建流程图。"""
+    return list_model_picks(db, internal_code=internal_code, keyword=keyword)
+
+
+@router.get("/process-flows", response_model=list[ProcessFlowOut])
+def process_flows_list(
+    internal_code: str = "",
+    keyword: str = "",
+    db: Session = Depends(get_db),
+):
+    return [ProcessFlowOut(**row) for row in list_flows(db, internal_code, keyword)]
+
+
+@router.get("/process-flows/lookup", response_model=ProcessFlowOut)
+def process_flows_lookup(
+    internal_code: str = Query(...),
+    model_code: str = Query(...),
+    db: Session = Depends(get_db),
+):
+    return ProcessFlowOut(**lookup_flow(db, internal_code, model_code))
+
+
+@router.put("/process-flows", response_model=ProcessFlowOut)
+def process_flows_save(
+    body: ProcessFlowSaveIn,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    _require_process_route_edit(principal)
+    try:
+        saved = save_flow(
+            db,
+            internal_code=body.internal_code,
+            model_code=body.model_code,
+            steps=body.steps,
+            modes=body.modes or {},
+            model_name=body.model_name,
+            bom_model_id=body.bom_model_id,
+            remark=body.remark,
+            operator=principal.username,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    return ProcessFlowOut(**saved)
+
+
+@router.delete("/process-flows/{flow_id}")
+def process_flows_delete(
+    flow_id: int,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    _require_process_route_edit(principal)
+    try:
+        info = delete_flow(db, flow_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    db.commit()
+    return {"ok": True, "message": f"已删除工艺流程图 {info.get('internal_code')} · {info.get('model_code')}"}
 
 
 @router.get("/tooling/catalog", response_model=list[ToolingCatalogOut])
@@ -1488,6 +1819,12 @@ async def models_import(
                     bom_model_id=bom.id,
                     model_code=bom.model_code,
                 )
+                try:
+                    from bom_erp_service import rebind_unbound_so_lines_for_bom
+
+                    rebind_unbound_so_lines_for_bom(db, bom)
+                except Exception:
+                    logger.exception("导入后按文件名证据回绑订单失败 bom_id=%s", bom_id)
         try:
             relink_asset_records(db)
         except OSError as exc:

@@ -60,13 +60,14 @@ function onClick(e: MouseEvent) {
 <style scoped>
 .selectable-doc-link {
   color: var(--el-color-primary);
-  cursor: pointer;
-  user-select: text;
-  -webkit-user-select: text;
+  cursor: text;
+  user-select: text !important;
+  -webkit-user-select: text !important;
   font-weight: 500;
   white-space: nowrap;
 }
 .selectable-doc-link:hover {
   text-decoration: underline;
+  cursor: pointer;
 }
 </style>

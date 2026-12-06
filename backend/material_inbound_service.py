@@ -49,7 +49,9 @@ def list_material_inbounds(
     items: list[dict] = []
 
     # 采购过账、客供过账、本页手工/导入入库
+    # 待审/驳回始终全量返回（上限 pending_cap），已过账历史才按 limit 截断，避免草稿被挤出列表无法审核
     inbound_sources = ("purchase", "customer_supply", "manual")
+    pending_cap = max(int(limit or 300), 2000)
     si_q = db.query(StockInRecord).filter(StockInRecord.source.in_(inbound_sources))
     if src in inbound_sources:
         si_q = si_q.filter(StockInRecord.source == src)
@@ -66,7 +68,22 @@ def list_material_inbounds(
                 StockInRecord.remark.ilike(like),
             )
         )
-    for row in si_q.order_by(StockInRecord.id.desc()).limit(limit).all():
+    open_q = si_q.filter(StockInRecord.status.in_(("pending", "rejected")))
+    done_q = si_q.filter(
+        or_(StockInRecord.status == "approved", StockInRecord.status.is_(None), StockInRecord.status == "")
+    )
+    open_rows = open_q.order_by(StockInRecord.id.desc()).limit(pending_cap).all()
+    done_rows = done_q.order_by(StockInRecord.id.desc()).limit(limit).all()
+    seen_ids: set[int] = set()
+    rows: list = []
+    for row in list(open_rows) + list(done_rows):
+        rid = int(row.id)
+        if rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        rows.append(row)
+    rows.sort(key=lambda r: int(r.id), reverse=True)
+    for row in rows:
         remark = row.remark or ""
         # 客供流水 remark 含 SO / KF 单号时可筛
         if so and so not in remark and row.source == "customer_supply":
@@ -173,7 +190,11 @@ def list_material_inbounds(
             "customer_supply_qty": round(supply_qty, 4),
             "total_qty": round(purchase_qty + supply_qty + manual_qty, 4),
         },
-        "items": items[:limit],
+        # 待审/驳回不截断；已过账按 limit 截历史
+        "items": (
+            [i for i in items if i.get("status") in ("pending", "rejected")]
+            + [i for i in items if i.get("status") not in ("pending", "rejected")][:limit]
+        ),
     }
 
 

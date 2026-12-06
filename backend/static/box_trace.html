@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>箱号追溯</title>
+  <style>
+    body { font-family: "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: #f5f7fa; color: #111; }
+    .wrap { max-width: 880px; margin: 0 auto; padding: 20px 16px 40px; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    .sub { color: #64748b; margin-bottom: 16px; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+    .grid { display: grid; grid-template-columns: 110px 1fr 110px 1fr; gap: 8px 10px; font-size: 14px; }
+    .k { color: #64748b; }
+    .box-no { font-size: 20px; font-weight: 700; letter-spacing: 0.02em; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { border-bottom: 1px solid #e2e8f0; padding: 8px 6px; text-align: left; }
+    th { color: #64748b; font-weight: 600; }
+    .err { color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; padding: 12px; border-radius: 8px; }
+    .search { display: flex; gap: 8px; margin-bottom: 14px; }
+    .search input { flex: 1; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 15px; }
+    .search button { padding: 10px 16px; border: 0; border-radius: 8px; background: #2563eb; color: #fff; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>箱号追溯</h1>
+    <div class="sub">扫箱号 JL-… 或输入板码，查出本箱订单 / 机型 / 编码清单</div>
+    <div class="search">
+      <input id="q" placeholder="箱号 JL-… 或板码" autocomplete="off" />
+      <button type="button" onclick="load()">查询</button>
+    </div>
+    <div id="err" class="err" style="display:none"></div>
+    <div id="main" style="display:none">
+      <div class="card">
+        <div class="box-no" id="box_no">—</div>
+        <div class="grid" style="margin-top:12px">
+          <div class="k">状态</div><div id="status">—</div>
+          <div class="k">数量</div><div id="qty">—</div>
+          <div class="k">订单号</div><div id="purchase_no">—</div>
+          <div class="k">机型</div><div id="goods_no">—</div>
+          <div class="k">品名</div><div id="goods_name">—</div>
+          <div class="k">客户</div><div id="customer_name">—</div>
+          <div class="k">出货日</div><div id="ship_date">—</div>
+          <div class="k">创建时间</div><div id="created_at">—</div>
+        </div>
+      </div>
+      <div class="card">
+        <div style="margin-bottom:8px;font-weight:600">本箱编码 <span id="bc_count"></span></div>
+        <table>
+          <thead><tr><th>#</th><th>编码</th><th>扫码时间</th><th>操作员</th></tr></thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const qEl = document.getElementById('q');
+    const initial = (params.get('no') || params.get('q') || '').trim();
+    if (initial) qEl.value = initial;
+
+    function set(id, v) { document.getElementById(id).textContent = v || '—'; }
+    function showErr(msg) {
+      const el = document.getElementById('err');
+      el.style.display = msg ? 'block' : 'none';
+      el.textContent = msg || '';
+      document.getElementById('main').style.display = msg ? 'none' : 'block';
+    }
+
+    async function load() {
+      const raw = (qEl.value || '').trim();
+      if (!raw) { showErr('请输入箱号或板码'); return; }
+      showErr('');
+      try {
+        let url;
+        const up = raw.toUpperCase();
+        if (up.startsWith('JL-') || up.startsWith('BX-')) {
+          url = `/api/packing/box/${encodeURIComponent(raw)}`;
+        } else {
+          url = `/api/packing/box-by-barcode?barcode=${encodeURIComponent(raw)}`;
+        }
+        const res = await fetch(url);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || data.message || '查询失败');
+        document.getElementById('main').style.display = 'block';
+        set('box_no', data.box_no);
+        set('status', data.status_label || data.pack_status_label || data.pack_status);
+        set('qty', `${data.qty || data.barcode_count || 0}${data.qty_target ? ' / ' + data.qty_target : ''}`);
+        set('purchase_no', data.purchase_no);
+        set('goods_no', data.goods_no);
+        set('goods_name', data.goods_name);
+        set('customer_name', data.customer_name);
+        set('ship_date', data.ship_date);
+        set('created_at', data.created_at);
+        const rows = data.barcodes || [];
+        document.getElementById('bc_count').textContent = `(${rows.length})`;
+        document.getElementById('tbody').innerHTML = rows.map((r, i) =>
+          `<tr><td>${i + 1}</td><td>${r.barcode || ''}</td><td>${r.scanned_at || ''}</td><td>${r.operator || ''}</td></tr>`
+        ).join('') || '<tr><td colspan="4">暂无编码</td></tr>';
+        const no = data.box_no || raw;
+        history.replaceState(null, '', `?no=${encodeURIComponent(no)}`);
+      } catch (e) {
+        showErr(e.message || String(e));
+      }
+    }
+
+    qEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') load(); });
+    if (initial) load();
+  </script>
+</body>
+</html>

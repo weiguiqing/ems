@@ -131,13 +131,32 @@ def issue_to_dict(row: SalesIssue, lines: list[SalesIssueLine] | None = None) ->
 
 
 def list_issues(db: Session, *, q: str = "", status: str = "", limit: int = 200) -> list[SalesIssue]:
+    """显式 status 时保持原过滤；否则草稿始终保留，历史按 limit 截断。"""
+    st = (status or "").strip()
     query = db.query(SalesIssue)
-    if status.strip():
-        query = query.filter(SalesIssue.status == status.strip())
     if q.strip():
         like = f"%{q.strip()}%"
-        query = query.filter((SalesIssue.issue_no.like(like)) | (SalesIssue.so_no.like(like)) | (SalesIssue.customer_name.like(like)))
-    return query.order_by(SalesIssue.id.desc()).limit(limit).all()
+        query = query.filter(
+            (SalesIssue.issue_no.like(like))
+            | (SalesIssue.so_no.like(like))
+            | (SalesIssue.customer_name.like(like))
+        )
+    if st:
+        return query.filter(SalesIssue.status == st).order_by(SalesIssue.id.desc()).limit(limit).all()
+    draft_cap = max(int(limit or 200), 500)
+    drafts = (
+        query.filter(SalesIssue.status == "draft")
+        .order_by(SalesIssue.id.desc())
+        .limit(draft_cap)
+        .all()
+    )
+    done = (
+        query.filter(SalesIssue.status != "draft")
+        .order_by(SalesIssue.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return list(drafts) + list(done)
 
 
 def get_issue(db: Session, issue_id: int) -> tuple[SalesIssue, list[SalesIssueLine]]:
@@ -785,10 +804,20 @@ def list_delivery_ready(db: Session) -> list[dict]:
 
 
 def list_deliveries(db: Session, *, limit: int = 100, include_void: bool = False) -> list[DeliveryNote]:
-    q = db.query(DeliveryNote)
+    """草稿始终保留；已确认等历史按 limit 截断。include_void 仅作用于历史切片。"""
+    draft_cap = max(int(limit or 100), 500)
+    drafts = (
+        db.query(DeliveryNote)
+        .filter(DeliveryNote.status == "draft")
+        .order_by(DeliveryNote.id.desc())
+        .limit(draft_cap)
+        .all()
+    )
+    done_q = db.query(DeliveryNote).filter(DeliveryNote.status != "draft")
     if not include_void:
-        q = q.filter(DeliveryNote.status != "void")
-    return q.order_by(DeliveryNote.id.desc()).limit(limit).all()
+        done_q = done_q.filter(DeliveryNote.status != "void")
+    done = done_q.order_by(DeliveryNote.id.desc()).limit(limit).all()
+    return list(drafts) + list(done)
 
 
 def get_delivery(db: Session, did: int) -> tuple[DeliveryNote, list[DeliveryNoteLine]]:
@@ -907,17 +936,35 @@ def confirm_delivery(db: Session, delivery_id: int, *, user: str) -> DeliveryNot
     if issue.status == "posted":
         issue.status = "delivered"
         _touch(issue)
-    db.add(
-        ArReceivableStub(
-            source_type="delivery_note",
-            source_id=doc.id,
-            source_no=doc.delivery_no,
-            customer_name=doc.customer_name or "",
-            amount=round(amount, 4),
-            status="pending",
-            remark="发货确认自动生成（阶段9正式启用）",
+    # 同一发货单只保留一张应收：反审后再确认时复用 void 行，避免翻倍
+    stub = (
+        db.query(ArReceivableStub)
+        .filter(
+            ArReceivableStub.source_type == "delivery_note",
+            ArReceivableStub.source_id == doc.id,
         )
+        .order_by(ArReceivableStub.id.desc())
+        .first()
     )
+    if stub:
+        stub.source_no = doc.delivery_no
+        stub.customer_name = doc.customer_name or ""
+        stub.amount = round(amount, 4)
+        stub.settled_amount = 0.0
+        stub.status = "pending"
+        stub.remark = "发货确认自动生成（复用原应收）"
+    else:
+        db.add(
+            ArReceivableStub(
+                source_type="delivery_note",
+                source_id=doc.id,
+                source_no=doc.delivery_no,
+                customer_name=doc.customer_name or "",
+                amount=round(amount, 4),
+                status="pending",
+                remark="发货确认自动生成（阶段9正式启用）",
+            )
+        )
     db.flush()
     try:
         from gl_service import voucher_from_delivery

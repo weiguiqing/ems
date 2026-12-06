@@ -28,6 +28,7 @@
             style="width: 220px"
             @update:model-value="$emit('update:keyword', $event)"
             @keyup.enter="$emit('search')"
+            @clear="$emit('clear')"
           />
           <el-button size="small" type="primary" plain @click="$emit('search')">查询</el-button>
         </slot>
@@ -83,6 +84,7 @@ defineEmits<{
   remove: []
   refresh: []
   search: []
+  clear: []
   'update:keyword': [string]
 }>()
 </script>
@@ -90,10 +92,12 @@ defineEmits<{
 <style scoped>
 .kgw-list-page {
   padding: 8px 10px 10px !important;
-  height: calc(100vh - 80px);
+  height: 100%;
+  max-height: var(--ems-content-h);
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  box-sizing: border-box;
 }
 .kgw-list-card {
   background: #fff;
@@ -127,13 +131,25 @@ defineEmits<{
   padding: 8px 10px;
   border-bottom: 1px solid #eef0f3;
 }
+/* 日期区间默认会吃满剩余宽度，筛选条里强制收窄 */
+.kgw-filter-bar :deep(.el-date-editor--daterange),
+.kgw-filter-bar :deep(.el-date-editor.el-range-editor) {
+  width: 220px !important;
+  max-width: 220px !important;
+  flex: 0 0 220px !important;
+  --el-date-editor-daterange-width: 220px;
+}
 .kgw-table-wrap {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
   padding: 0;
+  display: flex;
+  flex-direction: column;
 }
 .kgw-table-wrap :deep(.el-table) {
+  width: 100%;
+  flex: 1;
   --el-table-header-bg-color: #f5f7fa;
 }
 .kgw-table-wrap :deep(.el-table th.el-table__cell) {

@@ -75,8 +75,9 @@ const form = reactive({
   last_date: '',
   last_seq: 0 })
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const data = await fetchSalesOrderCode()
     form.name = data.name || '销售订单'
@@ -89,7 +90,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 

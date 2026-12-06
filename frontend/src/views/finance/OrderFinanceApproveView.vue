@@ -1,53 +1,69 @@
 <template>
-  <div class="erp-content">
-    <div class="erp-page-card">
-      <div class="erp-page-toolbar">
-        <div>
-          <h2 style="margin: 0; font-size: 18px">订单确认</h2>
-          <p style="margin: 4px 0 0; color: var(--erp-text-muted); font-size: 13px">
-            核对客户合同、金额计税、交期、物料来源与备注后确认；确认时系统留存当时订单明细快照。通过后到业务订单做「订单核对」（BOM/工序）。
-          </p>
-        </div>
-        <el-button :loading="loading" @click="load">刷新</el-button>
-      </div>
-
-      <div class="erp-page-body">
-        <el-radio-group v-model="listScope" size="small" style="margin-bottom: 10px" @change="onScopeChange">
+  <div class="erp-content erp-content--flush">
+    <KgwListPage :loading="loading" :total="total" :show-search="false" @refresh="load">
+      <template #actions>
+        <span class="fin-title" title="核对客户合同、金额计税、交期、物料来源与备注后确认；确认时系统留存当时订单明细快照。通过后到业务订单做「订单核对」（BOM/工序）。">订单确认</span>
+        <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+          列设置
+        </el-button>
+        <el-button size="small" :loading="loading" @click="load">刷新</el-button>
+      </template>
+      <template #filters>
+        <el-radio-group v-model="listScope" size="small" @change="onScopeChange">
           <el-radio-button value="pending">待确认</el-radio-button>
           <el-radio-button value="retained">已确认留存</el-radio-button>
         </el-radio-group>
+        <el-input
+          v-model="keyword"
+          clearable
+          size="small"
+          placeholder="单号 / 客户 / 料号"
+          style="width: 240px"
+          @keyup.enter="onSearch"
+        />
+        <el-button size="small" type="primary" plain @click="onSearch">查询</el-button>
+      </template>
+      <template #pager>
+        <el-pagination
+          :current-page="page"
+          :page-size="pageSize"
+          :total="total"
+          :page-sizes="[20, 50, 100]"
+          layout="total, sizes, prev, pager, next"
+          small
+          background
+          @current-change="onPageChange"
+          @size-change="onPageSizeChange"
+        />
+      </template>
 
-        <el-form :inline="true" @submit.prevent="onSearch">
-          <el-form-item>
-            <el-input
-              v-model="keyword"
-              clearable
-              placeholder="单号 / 客户 / 料号"
-              style="width: 240px"
-              @keyup.enter="onSearch"
-            />
-          </el-form-item>
-          <el-form-item>
-            <el-button type="primary" @click="onSearch">查询</el-button>
-          </el-form-item>
-        </el-form>
-
-        <el-table v-loading="loading" :data="rows" stripe border size="small" max-height="calc(100vh - 340px)">
-          <el-table-column prop="so_no" label="订单号" width="150" show-overflow-tooltip />
-          <el-table-column prop="order_category_name" label="类别" width="100" />
-          <el-table-column prop="customer_name" label="客户" min-width="140" show-overflow-tooltip />
-          <el-table-column prop="external_po_no" label="客户PO" width="120" show-overflow-tooltip />
-          <el-table-column prop="salesperson" label="业务员" width="90" />
-          <el-table-column prop="total_amount" label="金额" width="110" align="right">
-            <template #default="{ row }">{{ money(row.total_amount) }}</template>
+      <el-table
+          v-loading="loading"
+          :data="rows"
+          stripe
+          border
+          size="small"
+          style="width: 100%"
+          class="fin-approve-table"
+          height="100%"
+        >
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
+            <template #default="{ row }">
+              <span v-if="col.key === 'total_amount'">{{ money(row.total_amount) }}</span>
+              <span v-else-if="col.key === 'approved_by'">{{ row.finance_approved_by || row.finance_confirm_snapshot?.saved_by || '—' }}</span>
+              <span v-else>{{ col.prop ? row[col.prop as keyof SalesOrder] : '' }}</span>
+            </template>
           </el-table-column>
-          <el-table-column prop="delivery_date" label="交期" width="110" />
-          <el-table-column prop="material_source" label="物料来源" width="100" />
-          <el-table-column prop="status_name" label="状态" width="110" />
-          <el-table-column v-if="listScope === 'retained'" label="确认人" width="100" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.finance_approved_by || row.finance_confirm_snapshot?.saved_by || '—' }}</template>
-          </el-table-column>
-          <el-table-column label="操作" :width="listScope === 'retained' ? 260 : 100" fixed="right">
+          <el-table-column v-if="canOps" label="操作" :min-width="listScope === 'retained' ? 260 : 120" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" size="small" @click="openDetail(row.id)">
                 {{ listScope === 'retained' ? '查看留存' : '核对确认' }}
@@ -59,22 +75,7 @@
             </template>
           </el-table-column>
         </el-table>
-
-        <div style="margin-top: 10px; display: flex; justify-content: flex-end">
-          <el-pagination
-            v-model:current-page="page"
-            v-model:page-size="pageSize"
-            :total="total"
-            :page-sizes="[20, 50, 100]"
-            layout="total, sizes, prev, pager, next"
-            small
-            background
-            @current-change="load"
-            @size-change="onPageSizeChange"
-          />
-        </div>
-      </div>
-    </div>
+    </KgwListPage>
 
     <el-dialog v-model="open" :title="dialogTitle" width="92vw" top="4vh" destroy-on-close align-center>
       <div v-loading="detailLoading">
@@ -187,14 +188,31 @@
         </template>
       </template>
     </el-dialog>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { usePageReload } from '@/composables/usePageReload'
+import { usePersistedPager } from '@/composables/usePersistedPager'
+import { useTableLayout } from '@/composables/useTableLayout'
+import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import type { SalesOrder } from '@/api/sales'
 import {
   fetchFinanceOrderDetail,
@@ -204,6 +222,9 @@ import {
   financeRollbackOrder,
   financeVoidOrder,
 } from '@/api/financeOrderApprove'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
+const { canOps } = usePagePerms('fin-order-confirm')
+
 
 const route = useRoute()
 const router = useRouter()
@@ -211,8 +232,65 @@ const loading = ref(false)
 const acting = ref('')
 const keyword = ref('')
 const listScope = ref<'pending' | 'retained'>('pending')
-const page = ref(1)
-const pageSize = ref(50)
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  /** 可随表格拉宽，吃掉右侧空白 */
+  flex?: boolean
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'so_no', label: '订单号', prop: 'so_no', width: 150, flex: true, tooltip: true },
+  { key: 'order_category_name', label: '类别', prop: 'order_category_name', width: 90 },
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 160, flex: true, tooltip: true },
+  { key: 'external_po_no', label: '客户PO', prop: 'external_po_no', width: 140, flex: true, tooltip: true },
+  { key: 'salesperson', label: '业务员', prop: 'salesperson', width: 90 },
+  { key: 'total_amount', label: '金额', prop: 'total_amount', width: 110, align: 'right' },
+  { key: 'delivery_date', label: '交期', prop: 'delivery_date', width: 110 },
+  { key: 'material_source', label: '物料来源', prop: 'material_source', width: 120, flex: true },
+  { key: 'status_name', label: '状态', prop: 'status_name', width: 110 },
+  { key: 'approved_by', label: '确认人', width: 100, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'finance.order-approve',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+  flexKeys: COL_DEFS.filter((c) => c.flex).map((c) => c.key),
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value
+    .map((k) => colMeta[k])
+    .filter((c): c is ColDef => {
+      if (!c || !isColVisible(c.key)) return false
+      if (c.key === 'approved_by' && listScope.value !== 'retained') return false
+      return true
+    }),
+)
+const { page, pageSize, applyPageSize, applyCurrentPage } = usePersistedPager({
+  key: 'fin.order-approve',
+  defaultPageSize: 50,
+})
 const total = ref(0)
 const rows = ref<SalesOrder[]>([])
 const open = ref(false)
@@ -237,17 +315,16 @@ const lineAmountTotal = computed(() =>
   (detail.value?.lines || []).reduce((s, r) => s + Number(r.amount || 0), 0),
 )
 
-/** 硬阻断：缺客户 / 无明细 / 金额为 0 */
+/** 硬阻断：缺客户 / 无明细（金额可为 0，允许确认） */
 const blockReason = computed(() => {
   const d = detail.value
   if (!d) return '未加载订单'
   if (!(d.customer_name || '').trim()) return '缺少客户'
   if (!(d.lines || []).length) return '无订单明细'
-  if (Number(d.total_amount || 0) <= 0 && lineAmountTotal.value <= 0) return '订单金额为 0'
   return ''
 })
 
-/** 软提示：交期、物料来源、计税、客户PO 等 */
+/** 软提示：交期、物料来源、计税、客户PO 等（不含金额，0 元可确认） */
 const checkIssues = computed(() => {
   const d = detail.value
   if (!d) return [] as string[]
@@ -259,7 +336,6 @@ const checkIssues = computed(() => {
   if (!(d.material_source || '').trim()) issues.push('物料来源')
   if (!(d.tax_method || '').trim() && !Number(d.tax_rate || 0)) issues.push('计税方式/税率')
   if (!(d.lines || []).length) issues.push('订单明细')
-  if (Number(d.total_amount || 0) <= 0 && lineAmountTotal.value <= 0) issues.push('订单金额')
   const head = Number(d.total_amount || 0)
   const lines = lineAmountTotal.value
   if (head > 0 && lines > 0 && Math.abs(head - lines) > 0.05) {
@@ -286,8 +362,9 @@ function lineSummary({ columns, data }: { columns: { property?: string }[]; data
   })
 }
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const r = await fetchFinancePendingOrders({
       q: keyword.value.trim(),
@@ -312,7 +389,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -326,8 +403,13 @@ function onSearch() {
   void load()
 }
 
-function onPageSizeChange() {
-  page.value = 1
+function onPageChange(p: number) {
+  if (!applyCurrentPage(p)) return
+  void load()
+}
+
+function onPageSizeChange(size: number) {
+  if (!applyPageSize(size)) return
   void load()
 }
 
@@ -355,7 +437,7 @@ async function onApprove() {
     return
   }
   const soft = checkIssues.value.filter(
-    (x) => !['客户', '订单明细', '订单金额'].includes(x) && !x.includes('不一致'),
+    (x) => !['客户', '订单明细'].includes(x) && !x.includes('不一致'),
   )
   const mismatch = checkIssues.value.find((x) => x.includes('不一致'))
   let tip = `确认订单 ${detail.value.so_no}？\n将留存当前订单头与明细快照，并进入业务订单「订单核对」。`
@@ -371,11 +453,14 @@ async function onApprove() {
     return
   }
   acting.value = 'ok'
+  const soId = detail.value.id
+  const soNo = detail.value.so_no
   try {
-    await financeApproveOrder(detail.value.id)
+    await financeApproveOrder(soId)
     ElMessage.success('订单已确认并留存快照，请工程继续核对')
     open.value = false
     await load()
+    await offerNextStep(router, NextStepPresets.afterFinanceApprove({ so_id: soId, q: soNo }))
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '确认失败')
   } finally {
@@ -494,6 +579,15 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.fin-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: 8px;
+  white-space: nowrap;
+}
+.fin-approve-table {
+  width: 100%;
+}
 .so-source-title {
   margin: 4px 0 8px;
   font-size: 13px;

@@ -230,6 +230,54 @@ def migrate():
             "CREATE INDEX IF NOT EXISTS ix_production_schedules_line_type "
             "ON production_schedules (line_type, sort_order)"
         ))
+        sch_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(production_schedules)"))}
+        if "pick_date" not in sch_cols:
+            conn.execute(text("ALTER TABLE production_schedules ADD COLUMN pick_date VARCHAR(32)"))
+        if "std_uph" not in sch_cols:
+            conn.execute(text("ALTER TABLE production_schedules ADD COLUMN std_uph FLOAT"))
+        if "dispatch_ok" not in sch_cols:
+            conn.execute(text("ALTER TABLE production_schedules ADD COLUMN dispatch_ok VARCHAR(16)"))
+
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS pmc_schedule_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                status VARCHAR(24) DEFAULT 'pool',
+                stage VARCHAR(16) DEFAULT 'smt',
+                sort_order INTEGER DEFAULT 0,
+                so_id INTEGER,
+                so_line_id INTEGER,
+                so_no VARCHAR(64) DEFAULT '',
+                external_po_no VARCHAR(64) DEFAULT '',
+                customer_code VARCHAR(64) DEFAULT '',
+                customer_name VARCHAR(128) DEFAULT '',
+                material_code VARCHAR(128) DEFAULT '',
+                material_name VARCHAR(256) DEFAULT '',
+                process_text VARCHAR(256) DEFAULT '',
+                order_qty FLOAT DEFAULT 0,
+                due_date VARCHAR(32) DEFAULT '',
+                pick_date VARCHAR(32) DEFAULT '',
+                line_no VARCHAR(64) DEFAULT '',
+                line_name VARCHAR(64) DEFAULT '',
+                std_uph FLOAT,
+                dispatch_ok VARCHAR(16) DEFAULT '',
+                material_status VARCHAR(24) DEFAULT 'unknown',
+                day_qty_json TEXT DEFAULT '',
+                mo_id INTEGER,
+                mo_no VARCHAR(64) DEFAULT '',
+                remark VARCHAR(256) DEFAULT '',
+                updated_by VARCHAR(64) DEFAULT '',
+                created_at DATETIME,
+                updated_at DATETIME,
+                UNIQUE (so_line_id, stage)
+            )
+        """))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_pmc_tasks_stage_line "
+            "ON pmc_schedule_tasks (stage, line_no, sort_order)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_pmc_tasks_status ON pmc_schedule_tasks (status)"
+        ))
 
         sub_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(substitution_rules)"))}
         if not sub_cols:
@@ -826,6 +874,45 @@ def migrate():
                 {"gid": gid, "cid": cid},
             )
 
+        # 订单进度工序数量快照（列表首屏只读）
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS order_progress_station_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    line_key VARCHAR(128) NOT NULL UNIQUE,
+                    purchase_no VARCHAR(64) DEFAULT '',
+                    model_code VARCHAR(128) DEFAULT '',
+                    aoi_test_qty INTEGER DEFAULT 0,
+                    aoi_t_qty INTEGER DEFAULT 0,
+                    aoi_b_qty INTEGER DEFAULT 0,
+                    prep_qty INTEGER DEFAULT 0,
+                    plugin_qty INTEGER DEFAULT 0,
+                    pre_oven_aoi_qty INTEGER DEFAULT 0,
+                    post_oven_aoi_qty INTEGER DEFAULT 0,
+                    post_solder_qty INTEGER DEFAULT 0,
+                    ict_test_qty INTEGER DEFAULT 0,
+                    burn_qty INTEGER DEFAULT 0,
+                    ate_test_qty INTEGER DEFAULT 0,
+                    coating_load_qty INTEGER DEFAULT 0,
+                    coating_qty INTEGER DEFAULT 0,
+                    qa_qty INTEGER DEFAULT 0,
+                    packing_qty INTEGER DEFAULT 0,
+                    assy_qty INTEGER DEFAULT 0,
+                    assy_fct_qty INTEGER DEFAULT 0,
+                    assy_aging_qty INTEGER DEFAULT 0,
+                    updated_at DATETIME
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_ops_station_snap_pn "
+                "ON order_progress_station_snapshots (purchase_no)"
+            )
+        )
+
         # 收货累计日快照（菲利斯/恩玖看板月度增量）
         conn.execute(
             text(
@@ -1380,6 +1467,21 @@ def migrate():
         )
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_process_scan_purchase_no ON process_scan_records (purchase_no)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_process_scan_station ON process_scan_records (station)"))
+        ps_cols = {
+            row[1] for row in conn.execute(text("PRAGMA table_info(process_scan_records)")).fetchall()
+        }
+        if ps_cols:
+            for col in ("ori_result", "manual_result", "final_result"):
+                if col not in ps_cols:
+                    conn.execute(text(f"ALTER TABLE process_scan_records ADD COLUMN {col} VARCHAR(16)"))
+            if "line_key" not in ps_cols:
+                conn.execute(text("ALTER TABLE process_scan_records ADD COLUMN line_key VARCHAR(128)"))
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_process_scan_line_key "
+                        "ON process_scan_records (line_key)"
+                    )
+                )
 
         # AOI 多机：aoi_sync_files 增加 machine_id，去掉全局 filename 唯一
         aoi_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(aoi_sync_files)")).fetchall()}
@@ -2280,6 +2382,8 @@ def migrate():
                 "eng_bom_check_json": "VARCHAR(1024) DEFAULT ''",
                 "so_confirmed_by": "VARCHAR(64) DEFAULT ''",
                 "so_confirmed_at": "DATETIME",
+                "finance_submitted_by": "VARCHAR(64) DEFAULT ''",
+                "finance_submitted_at": "DATETIME",
                 "finance_approved_by": "VARCHAR(64) DEFAULT ''",
                 "finance_approved_at": "DATETIME",
                 "finance_confirm_snapshot_json": "TEXT DEFAULT ''",
@@ -2291,6 +2395,25 @@ def migrate():
             }.items():
                 if col not in so_cols:
                     conn.execute(text(f"ALTER TABLE erp_sales_orders ADD COLUMN {col} {typedef}"))
+            try:
+                conn.execute(
+                    text(
+                        """
+                        UPDATE erp_sales_orders
+                        SET finance_submitted_by = COALESCE(
+                              NULLIF(TRIM(created_by), ''),
+                              NULLIF(TRIM(salesperson), ''),
+                              '（历史提交）'
+                            ),
+                            finance_submitted_at = COALESCE(updated_at, created_at)
+                        WHERE COALESCE(finance_submitted_by, '') = ''
+                          AND status IS NOT NULL
+                          AND status NOT IN ('draft', 'void')
+                        """
+                    )
+                )
+            except Exception:
+                pass
             # 历史单按关键词归类（空/非法才写；行货品类别再补一轮）
             try:
                 conn.execute(
@@ -2351,6 +2474,7 @@ def migrate():
                         """
                     )
                 )
+                # 成品只认行货品类别（成品类/成品/组装/整机），不再用品名含「组装」误伤 PCBA 单
                 conn.execute(
                     text(
                         """
@@ -2359,11 +2483,54 @@ def migrate():
                         WHERE COALESCE(order_category,'board') = 'board'
                           AND id IN (
                           SELECT DISTINCT so_id FROM erp_sales_order_lines
-                          WHERE goods_category LIKE '%组装%'
-                             OR goods_category LIKE '%成品%'
-                             OR goods_category LIKE '%整机%'
-                             OR material_name LIKE '%组装%'
-                             OR material_name LIKE '%整机%'
+                          WHERE goods_category IN ('成品类', '成品', '组装', '整机', '组装成品')
+                             OR goods_category LIKE '%成品类%'
+                        )
+                        """
+                    )
+                )
+                # 货品类别明确为 PCBA/单板的，从成品纠正回单板
+                conn.execute(
+                    text(
+                        """
+                        UPDATE erp_sales_orders
+                        SET order_category = 'board'
+                        WHERE order_category = 'finished'
+                          AND id IN (
+                          SELECT so_id FROM erp_sales_order_lines
+                          GROUP BY so_id
+                          HAVING SUM(CASE WHEN goods_category IN ('PCBA','单板','pcba')
+                                            OR lower(goods_category)='pcba' THEN 1 ELSE 0 END) > 0
+                             AND SUM(CASE WHEN goods_category IN ('成品类','成品','组装','整机','组装成品')
+                                            OR goods_category LIKE '%成品类%' THEN 1 ELSE 0 END) = 0
+                        )
+                        """
+                    )
+                )
+                # 品名「成品板/半成品」覆盖目录「成品类」：纠正进错成品订单的 PCBA 单
+                conn.execute(
+                    text(
+                        """
+                        UPDATE erp_sales_orders
+                        SET order_category = 'board'
+                        WHERE order_category = 'finished'
+                          AND id IN (
+                          SELECT so_id FROM erp_sales_order_lines
+                          GROUP BY so_id
+                          HAVING SUM(CASE
+                                WHEN material_name LIKE '%成品板%'
+                                  OR material_name LIKE '%半成品板%'
+                                  OR material_name LIKE '%半成品%'
+                                  OR material_name LIKE '%PCB板%'
+                                  OR lower(material_name) LIKE '%pcba%'
+                                THEN 1 ELSE 0 END) > 0
+                             AND SUM(CASE
+                                WHEN (material_name LIKE '%整机%' OR material_name LIKE '%成品机%')
+                                 AND material_name NOT LIKE '%成品板%'
+                                  OR material_name LIKE '%成品组装%'
+                                  OR material_name LIKE '%成品包装%'
+                                  OR material_name LIKE '%组装成品%'
+                                THEN 1 ELSE 0 END) = 0
                         )
                         """
                     )
@@ -2387,6 +2554,7 @@ def migrate():
                 "bom_model_id": "INTEGER",
                 "bom_no": "VARCHAR(64) DEFAULT ''",
                 "major_process_json": "TEXT DEFAULT ''",
+                "customer_wo_no": "VARCHAR(64) DEFAULT ''",
             }.items():
                 if col not in sol_cols:
                     conn.execute(text(f"ALTER TABLE erp_sales_order_lines ADD COLUMN {col} {typedef}"))
@@ -2528,12 +2696,12 @@ def migrate():
                 """
                 CREATE TABLE IF NOT EXISTS ate_board_results (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    barcode VARCHAR(64) UNIQUE,
+                    barcode VARCHAR(64) NOT NULL,
                     result VARCHAR(16) DEFAULT 'UNKNOWN',
                     work_order_no VARCHAR(64),
                     fixture_no VARCHAR(64),
                     part_no VARCHAR(64),
-                    program_name VARCHAR(128),
+                    program_name VARCHAR(128) DEFAULT '',
                     operator VARCHAR(64),
                     started_at DATETIME,
                     ended_at DATETIME,
@@ -2547,7 +2715,8 @@ def migrate():
                     customer_id VARCHAR(64),
                     mo_no VARCHAR(64),
                     laser_batch_id INTEGER,
-                    synced_at DATETIME
+                    synced_at DATETIME,
+                    UNIQUE (barcode, program_name)
                 )
                 """
             )
@@ -2715,6 +2884,7 @@ def migrate():
                 ("code_seq_to", "INTEGER DEFAULT 0"),
                 ("code_suffix", "VARCHAR(16) DEFAULT ''"),
                 ("source_plan_line_id", "INTEGER"),
+                ("source_so_line_id", "INTEGER"),
                 ("work_line", "VARCHAR(128) DEFAULT ''"),
                 ("work_line_smt", "VARCHAR(128) DEFAULT ''"),
                 ("work_line_dip", "VARCHAR(128) DEFAULT ''"),
@@ -2752,6 +2922,24 @@ def migrate():
             conn.execute(
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_mo_plan_line ON production_orders (source_plan_line_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_mo_so_line ON production_orders (source_so_line_id)"
+                )
+            )
+
+        ppl_cols = {
+            row[1] for row in conn.execute(text("PRAGMA table_info(production_plan_lines)")).fetchall()
+        }
+        if ppl_cols and "source_so_line_id" not in ppl_cols:
+            conn.execute(text("ALTER TABLE production_plan_lines ADD COLUMN source_so_line_id INTEGER"))
+        if ppl_cols:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_prod_plan_lines_so_line "
+                    "ON production_plan_lines (source_so_line_id)"
                 )
             )
 
@@ -3033,6 +3221,12 @@ def migrate():
             for col, typedef in (
                 ("audited_by", "VARCHAR(64) DEFAULT ''"),
                 ("audited_at", "DATETIME"),
+                ("supplement_category", "VARCHAR(24) DEFAULT ''"),
+                ("shop_segment", "VARCHAR(24) DEFAULT ''"),
+                ("l1_by", "VARCHAR(64) DEFAULT ''"),
+                ("l1_at", "DATETIME"),
+                ("l2_by", "VARCHAR(64) DEFAULT ''"),
+                ("l2_at", "DATETIME"),
                 ("received_by", "VARCHAR(64) DEFAULT ''"),
                 ("received_at", "DATETIME"),
             ):
@@ -3052,6 +3246,63 @@ def migrate():
             ):
                 if col not in mat_doc_cols3:
                     conn.execute(text(f"ALTER TABLE prod_material_docs ADD COLUMN {col} {typedef}"))
+        mat_doc_cols4 = {row[1] for row in conn.execute(text("PRAGMA table_info(prod_material_docs)")).fetchall()}
+        if mat_doc_cols4:
+            for col, typedef in (
+                ("source", "VARCHAR(24) DEFAULT ''"),
+                ("ticket_id", "INTEGER"),
+            ):
+                if col not in mat_doc_cols4:
+                    conn.execute(text(f"ALTER TABLE prod_material_docs ADD COLUMN {col} {typedef}"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_prod_mat_docs_source ON prod_material_docs (source)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_prod_mat_docs_ticket ON prod_material_docs (ticket_id)"))
+
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS board_repair_parts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER NOT NULL,
+                material_code VARCHAR(128) DEFAULT '',
+                material_name VARCHAR(256) DEFAULT '',
+                spec VARCHAR(512) DEFAULT '',
+                refdes VARCHAR(128) DEFAULT '',
+                qty FLOAT DEFAULT 1,
+                unit VARCHAR(16) DEFAULT 'PCS',
+                remark VARCHAR(256) DEFAULT '',
+                created_at DATETIME
+            )
+        """))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_board_repair_parts_ticket ON board_repair_parts (ticket_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_board_repair_parts_mat ON board_repair_parts (material_code)"))
+        brp_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(board_repair_parts)"))}
+        if "spec" not in brp_cols:
+            conn.execute(text("ALTER TABLE board_repair_parts ADD COLUMN spec VARCHAR(512) DEFAULT ''"))
+
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS station_manual_confirms (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                line_key VARCHAR(128) NOT NULL,
+                station VARCHAR(32) NOT NULL,
+                status VARCHAR(16) DEFAULT 'pending',
+                purchase_no VARCHAR(64) DEFAULT '',
+                model_code VARCHAR(128) DEFAULT '',
+                confirmed_by VARCHAR(64) DEFAULT '',
+                confirmed_at DATETIME,
+                remark VARCHAR(256) DEFAULT '',
+                updated_at DATETIME
+            )
+        """))
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_station_manual_confirm_line_station "
+            "ON station_manual_confirms (line_key, station)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_station_manual_confirms_line_key "
+            "ON station_manual_confirms (line_key)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_station_manual_confirms_station "
+            "ON station_manual_confirms (station)"
+        ))
 
         # AOI 采集报文全字段（编码明细展示）
         aoi_extra = {
@@ -3090,9 +3341,105 @@ def migrate():
                         text(f"ALTER TABLE aoi_board_results_archive ADD COLUMN {col} {typedef}")
                     )
 
+        conn.execute(
+            text(
+                """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key VARCHAR(64) PRIMARY KEY,
+                value_json TEXT DEFAULT '{}',
+                updated_by VARCHAR(64) DEFAULT '',
+                updated_at DATETIME
+            )
+            """
+            )
+        )
+
+        conn.execute(
+            text(
+                """
+            CREATE TABLE IF NOT EXISTS sys_todos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                biz_type VARCHAR(48) DEFAULT '',
+                biz_id VARCHAR(64) DEFAULT '',
+                to_user VARCHAR(64) DEFAULT '',
+                from_user VARCHAR(64) DEFAULT '',
+                title VARCHAR(128) DEFAULT '',
+                summary VARCHAR(512) DEFAULT '',
+                path VARCHAR(256) DEFAULT '',
+                status VARCHAR(16) DEFAULT 'unread',
+                created_at DATETIME,
+                done_at DATETIME
+            )
+            """
+            )
+        )
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_sys_todos_to_user ON sys_todos (to_user)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_sys_todos_status ON sys_todos (status)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_sys_todos_biz ON sys_todos (biz_type, biz_id)"))
+
+        # 机型工艺流程图（工程主数据，与扫码隔离）
+        flow_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(model_process_flows)"))}
+        if not flow_cols:
+            conn.execute(
+                text(
+                    """
+                CREATE TABLE model_process_flows (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    internal_code VARCHAR(16),
+                    model_code VARCHAR(128),
+                    model_name VARCHAR(256),
+                    bom_model_id INTEGER,
+                    steps_json TEXT,
+                    remark VARCHAR(256),
+                    updated_by VARCHAR(64),
+                    updated_at DATETIME,
+                    created_at DATETIME
+                )
+                """
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_model_process_flows_code "
+                    "ON model_process_flows (internal_code, model_code)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_model_process_flows_bom "
+                    "ON model_process_flows (bom_model_id)"
+                )
+            )
+
+        # 有条码模块：销售行 line_key（同单同料多行按数量归类）
+        for _tbl, _ix in (
+            ("process_scan_records", "ix_process_scan_line_key"),
+            ("board_repair_tickets", "ix_board_repair_line_key"),
+            ("aoi_board_results", "ix_aoi_board_line_key"),
+            ("ict_board_results", "ix_ict_board_line_key"),
+            ("ate_board_results", "ix_ate_board_line_key"),
+            ("pre_oven_aoi_board_results", "ix_pre_oven_aoi_line_key"),
+            ("post_oven_aoi_board_results", "ix_post_oven_aoi_line_key"),
+        ):
+            try:
+                cols = {row[1] for row in conn.execute(text(f"PRAGMA table_info({_tbl})")).fetchall()}
+            except Exception:
+                cols = set()
+            if cols and "line_key" not in cols:
+                conn.execute(text(f"ALTER TABLE {_tbl} ADD COLUMN line_key VARCHAR(128)"))
+                conn.execute(
+                    text(f"CREATE INDEX IF NOT EXISTS {_ix} ON {_tbl} (line_key)")
+                )
+
         conn.commit()
 
 
 if __name__ == "__main__":
+    # 发布/重启脚本在拉起 uvicorn 前单次执行；勿与多 worker 启动并发跑
+    logging.basicConfig(level=logging.INFO)
+    from database import Base, engine
+    import models  # noqa: F401 — 注册 ORM 元数据
+
+    Base.metadata.create_all(bind=engine)
     migrate()
     print("迁移完成")

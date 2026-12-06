@@ -5,6 +5,7 @@ import logging
 from datetime import datetime
 from typing import Any, Optional
 
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from kuguanwang_client import KuguanwangClient
@@ -12,6 +13,50 @@ from models import BomModel, ErpCustomer, ErpSalesOrder, ErpSalesOrderLine
 from sales_service import apply_so_category_from_lines, infer_so_category
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_sales_sync_min_doc_date(
+    db: Session,
+    bootstrap_min: str = "2026-11-23",
+    *,
+    incremental: bool = True,
+) -> dict[str, str]:
+    """销售同步起点：首次用 bootstrap；其后按本地已有库管王单的最大开单日做增量。
+
+    列表按 serialDate 倒序，遇到 < min_doc_date 早停。
+    增量取本地 max(doc_date)：当天及更新的单会再扫一遍（同日晚到的新单也能进），更早的旧单不再全量重拉。
+    """
+    boot = _s(bootstrap_min)[:10] or "2026-11-23"
+    if not incremental:
+        return {
+            "min_doc_date": boot,
+            "mode": "bootstrap",
+            "local_max_doc_date": "",
+            "bootstrap_min": boot,
+        }
+    local_max = (
+        db.query(func.max(ErpSalesOrder.doc_date))
+        .filter(
+            ErpSalesOrder.order_kind == "kgw_import",
+            ErpSalesOrder.doc_date.isnot(None),
+            ErpSalesOrder.doc_date != "",
+        )
+        .scalar()
+    )
+    local_max_s = _s(local_max)[:10]
+    if local_max_s and local_max_s >= boot:
+        return {
+            "min_doc_date": local_max_s,
+            "mode": "incremental",
+            "local_max_doc_date": local_max_s,
+            "bootstrap_min": boot,
+        }
+    return {
+        "min_doc_date": boot,
+        "mode": "bootstrap",
+        "local_max_doc_date": local_max_s,
+        "bootstrap_min": boot,
+    }
 
 
 def _now() -> datetime:
@@ -55,18 +100,18 @@ def _date(v: Any) -> str:
 
 
 def _map_status(status_id: Any, is_closed: Any, status_name: Any = "") -> str:
+    """库管王状态 → 本系统。
+
+    生效/待审等不得直接 confirmed：须工程核对后才进待排池。
+    """
     name = _s(status_name, 64)
     if is_closed or name in {"已出库", "已完成", "结案", "已关闭", "完成", "关闭", "已结案"}:
         return "closed"
     sid = int(status_id or 0)
-    # 库管王常见：1草稿 2待审 8生效
+    # 库管王常见：1草稿 2待审 8生效 —— 非草稿一律先待工程核对
     if sid == 1:
         return "draft"
-    if sid in (2, 3, 4):
-        return "confirmed"
-    if sid == 8:
-        return "executing"
-    return "confirmed"
+    return "pending_eng"
 
 
 # 库管王销售单扩展列「客户订单号」
@@ -142,15 +187,17 @@ def _apply_header(
     if po:
         row.external_po_no = po
     row.source_srm_line_key = f"kgw:{kgw_id or ''}"
-    row.require_bom = False
+    row.require_bom = True
     mapped = _map_status(detail.get("statusId"), detail.get("isClosed"), detail.get("statusName"))
-    # 已关账/已完成的本系统状态，不被库管王「生效中」映射打回执行中
+    # 本系统已走完工程门/已关账：同步不得降回待工程；仅允许库管王关单打到 closed
     from sales_service import SO_STATUS_RANK, apply_so_status_name
 
     cur = (getattr(row, "status", None) or "").strip()
-    if SO_STATUS_RANK.get(cur, 0) >= SO_STATUS_RANK.get("done", 5) and SO_STATUS_RANK.get(mapped, 0) < SO_STATUS_RANK.get(
-        cur, 0
-    ):
+    cur_rank = SO_STATUS_RANK.get(cur, 0)
+    map_rank = SO_STATUS_RANK.get(mapped, 0)
+    if cur_rank >= SO_STATUS_RANK.get("confirmed", 3) and map_rank < cur_rank and mapped != "closed":
+        mapped = cur
+    elif cur_rank >= SO_STATUS_RANK.get("done", 5) and map_rank < cur_rank:
         mapped = cur
     row.status = mapped
     row.doc_date = _date(detail.get("serialDate") or detail.get("dataCreated"))
@@ -203,6 +250,7 @@ def backfill_so_customer_codes(db: Session) -> dict[str, int]:
     from sqlalchemy import text
 
     # 1) 有 customer_id：直接取主数据代码（最快、最准）
+    # COALESCE：兼容 Postgres / SQLite（勿用 IFNULL）
     r1 = db.execute(
         text(
             """
@@ -210,14 +258,14 @@ def backfill_so_customer_codes(db: Session) -> dict[str, int]:
             SET customer_code = (
               SELECT c.code FROM erp_customers c
               WHERE c.id = erp_sales_orders.customer_id
-                AND IFNULL(c.code, '') != ''
+                AND COALESCE(c.code, '') != ''
             )
-            WHERE IFNULL(customer_code, '') = ''
+            WHERE COALESCE(customer_code, '') = ''
               AND customer_id IS NOT NULL
               AND EXISTS (
                 SELECT 1 FROM erp_customers c
                 WHERE c.id = erp_sales_orders.customer_id
-                  AND IFNULL(c.code, '') != ''
+                  AND COALESCE(c.code, '') != ''
               )
             """
         )
@@ -232,21 +280,21 @@ def backfill_so_customer_codes(db: Session) -> dict[str, int]:
             SET customer_id = (
                   SELECT c.id FROM erp_customers c
                   WHERE c.name = erp_sales_orders.customer_name
-                    AND IFNULL(c.code, '') != ''
+                    AND COALESCE(c.code, '') != ''
                   LIMIT 1
                 ),
                 customer_code = (
                   SELECT c.code FROM erp_customers c
                   WHERE c.name = erp_sales_orders.customer_name
-                    AND IFNULL(c.code, '') != ''
+                    AND COALESCE(c.code, '') != ''
                   LIMIT 1
                 )
-            WHERE IFNULL(customer_code, '') = ''
-              AND IFNULL(customer_name, '') != ''
+            WHERE COALESCE(customer_code, '') = ''
+              AND COALESCE(customer_name, '') != ''
               AND EXISTS (
                 SELECT 1 FROM erp_customers c
                 WHERE c.name = erp_sales_orders.customer_name
-                  AND IFNULL(c.code, '') != ''
+                  AND COALESCE(c.code, '') != ''
               )
             """
         )
@@ -506,6 +554,65 @@ def backfill_tax_rates_from_kgw(
     return {"fetched": fetched, "updated": updated, "skipped": skipped, "failed": failed}
 
 
+def rebind_unbound_sales_lines(
+    db: Session,
+    *,
+    min_doc_date: str = "",
+    limit: int = 3000,
+) -> dict[str, int]:
+    """本地已有工程 BOM 时：未绑行补 bom_model_id；已绑缺编号行补 bom_no。"""
+    min_d = _s(min_doc_date)[:10]
+    q = (
+        db.query(ErpSalesOrderLine, ErpSalesOrder)
+        .join(ErpSalesOrder, ErpSalesOrder.id == ErpSalesOrderLine.so_id)
+        .filter(
+            ErpSalesOrder.status.notin_(("void", "closed", "done")),
+            or_(
+                ErpSalesOrderLine.bom_model_id.is_(None),
+                ErpSalesOrderLine.bom_no == None,  # noqa: E711
+                ErpSalesOrderLine.bom_no == "",
+            ),
+        )
+        .order_by(ErpSalesOrder.id.desc(), ErpSalesOrderLine.id.asc())
+    )
+    if min_d:
+        # doc_date 存 YYYY-MM-DD；空日期不挡（偶发）
+        q = q.filter(
+            (ErpSalesOrder.doc_date == None)  # noqa: E711
+            | (ErpSalesOrder.doc_date == "")
+            | (ErpSalesOrder.doc_date >= min_d)
+        )
+    rows = q.limit(max(1, int(limit or 3000))).all()
+    scanned = bound = filled_no = skipped = 0
+    for ln, _so in rows:
+        scanned += 1
+        # 已绑缺编号：只补显示编号
+        if ln.bom_model_id and not (ln.bom_no or "").strip():
+            bom = db.query(BomModel).filter(BomModel.id == int(ln.bom_model_id)).first()
+            if bom:
+                ln.bom_no = _s(bom.purchase_no or bom.model_code, 64)
+                if ln.bom_no:
+                    filled_no += 1
+                    continue
+            skipped += 1
+            continue
+        if ln.bom_model_id:
+            skipped += 1
+            continue
+        bom_id = _resolve_bom_id(db, _s(ln.bom_no, 64), _s(ln.material_code, 128))
+        if not bom_id:
+            skipped += 1
+            continue
+        ln.bom_model_id = bom_id
+        if not (ln.bom_no or "").strip():
+            bom = db.query(BomModel).filter(BomModel.id == bom_id).first()
+            if bom:
+                ln.bom_no = _s(bom.purchase_no or bom.model_code, 64)
+        bound += 1
+    db.flush()
+    return {"scanned": scanned, "bound": bound, "filled_no": filled_no, "skipped": skipped}
+
+
 def sync_sales_orders(
     db: Session,
     client: Optional[KuguanwangClient] = None,
@@ -515,13 +622,37 @@ def sync_sales_orders(
     start_page: int = 1,
     with_details: bool = True,
     commit_every: int = 20,
+    min_doc_date: str = "",
 ) -> dict[str, int]:
+    """同步库管王销售单到 ErpSalesOrder。
+
+    min_doc_date: YYYY-MM-DD；列表按 serialDate 倒序时，遇到更早单据即早停（API 日期筛选无效）。
+    """
     client = client or KuguanwangClient()
     if not client.token:
         raise RuntimeError("缺少库管王 Token")
 
-    created = updated = fetched = line_count = skipped = 0
-    for raw in client.iter_sells(page_size=page_size, max_pages=max_pages, start_page=start_page):
+    min_d = _s(min_doc_date)[:10]
+    created = updated = fetched = line_count = skipped = stopped_early = 0
+    for raw in client.iter_sells(
+        page_size=page_size,
+        max_pages=max_pages,
+        start_page=start_page,
+        order_by="serialDate desc",
+    ):
+        doc_d = (_date(raw.get("serialDate") or raw.get("dataCreated")) or "")[:10]
+        if min_d and doc_d and doc_d < min_d:
+            # 倒序列表：本单及之后均早于窗口
+            stopped_early = 1
+            logger.info(
+                "销售订单同步早停: so=%s doc_date=%s < min_doc_date=%s fetched=%s",
+                raw.get("serialNo"),
+                doc_d,
+                min_d,
+                fetched,
+            )
+            break
+
         fetched += 1
         so_no = _s(raw.get("serialNo"), 32)
         if not so_no:
@@ -615,6 +746,8 @@ def sync_sales_orders(
         "updated": updated,
         "lines": line_count,
         "skipped": skipped,
+        "stopped_early": stopped_early,
+        "min_doc_date": min_d or "",
         "start_page": start_page,
     }
 
@@ -639,6 +772,69 @@ def backfill_customer_po(
             updated += 1
     db.flush()
     return {"fetched": len(rows), "updated": updated, "skipped": len(rows) - updated}
+
+
+def repair_kgw_skip_eng_gate(db: Session) -> dict[str, int]:
+    """把误同步成已确认、但从未工程核对、也无下游生产的库管王单收回待工程核对。
+
+    已有加工单/排程任务的不收回，避免打断在制。
+    """
+    from models import ProductionOrder, PmcScheduleTask
+    from sales_service import apply_so_status_name
+
+    rows = (
+        db.query(ErpSalesOrder)
+        .filter(
+            ErpSalesOrder.order_kind == "kgw_import",
+            ErpSalesOrder.status.in_(("confirmed", "planning", "executing")),
+        )
+        .all()
+    )
+    scanned = repaired = skipped_downstream = skipped_real_eng = 0
+    for so in rows:
+        scanned += 1
+        real_eng = bool(
+            (getattr(so, "so_confirmed_by", None) or "").strip()
+            or getattr(so, "eng_process_confirmed", False)
+            or getattr(so, "so_confirmed_at", None)
+            or getattr(so, "eng_process_confirmed_at", None)
+        )
+        if real_eng:
+            skipped_real_eng += 1
+            continue
+        has_mo = (
+            db.query(ProductionOrder.id)
+            .filter(ProductionOrder.source_so_id == so.id, ProductionOrder.status != "void")
+            .first()
+        )
+        has_task = (
+            db.query(PmcScheduleTask.id)
+            .filter(
+                PmcScheduleTask.so_id == so.id,
+                PmcScheduleTask.status.in_(("scheduled", "released", "running", "done", "hold")),
+            )
+            .first()
+        )
+        if has_mo or has_task:
+            skipped_downstream += 1
+            continue
+        so.status = "pending_eng"
+        apply_so_status_name(so)
+        if hasattr(so, "eng_confirm_snapshot_json"):
+            so.eng_confirm_snapshot_json = ""
+        so.eng_process_confirmed = False
+        so.eng_process_confirmed_by = ""
+        so.eng_process_confirmed_at = None
+        so.so_confirmed_by = ""
+        so.so_confirmed_at = None
+        repaired += 1
+    db.flush()
+    return {
+        "scanned": scanned,
+        "repaired": repaired,
+        "skipped_downstream": skipped_downstream,
+        "skipped_real_eng": skipped_real_eng,
+    }
 
 
 def backfill_goods_category(

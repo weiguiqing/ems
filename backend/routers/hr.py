@@ -33,6 +33,7 @@ from hr_service import (
     delete_leave,
     ensure_employee_sys_account,
     index_sys_users,
+    is_scan_role_locked,
     is_sys_account_locked,
     list_leaves,
     match_sys_user,
@@ -45,13 +46,19 @@ from hr_service import (
     update_employee,
 )
 from models import HrEmployee, HrLeaveRecord, User
-from system_auth import AuthPrincipal, require_hr
+from system_auth import (
+    AuthPrincipal,
+    deny_unless_action,
+    require_hr_attendance,
+    require_hr_staff,
+    require_system_auth,
+)
 from user_service import is_foreign_company_account, is_local_unmatched_account
 
 router = APIRouter(
     prefix="/api/hr",
     tags=["hr"],
-    dependencies=[Depends(require_hr)],
+    dependencies=[Depends(require_system_auth)],
 )
 
 
@@ -89,6 +96,7 @@ class HrEmployeeOut(BaseModel):
     account_role: Optional[str] = None
     account_role_name: Optional[str] = None
     account_locked: bool = False
+    account_scan_locked: bool = False
     account_only: bool = False
     account_created: bool = False
     account_initial_password: Optional[str] = None
@@ -101,6 +109,25 @@ class HrEmployeeOut(BaseModel):
 class HrEmployeesPage(BaseModel):
     total: int
     items: list[HrEmployeeOut]
+
+
+class HrEmployeePickOut(BaseModel):
+    """请假选人：仅工号/姓名/部门，不含档案敏感字段。"""
+
+    id: int
+    employee_no: str
+    name: str
+    department: Optional[str] = None
+
+
+class HrEmployeePickPage(BaseModel):
+    total: int
+    items: list[HrEmployeePickOut]
+
+
+class HrLeaveMetaOut(BaseModel):
+    leave_types: list[str] = list(LEAVE_TYPES)
+    leave_reason_presets: list[str] = list(LEAVE_REASONS_PRESET)
 
 
 class HrAccountRoleOpt(BaseModel):
@@ -241,6 +268,7 @@ def _account_fields(user: Optional[User], labels: dict[str, str]) -> dict:
             "account_role": None,
             "account_role_name": None,
             "account_locked": False,
+            "account_scan_locked": False,
             "account_only": False,
         }
     code = (user.role or "").strip() or None
@@ -250,6 +278,7 @@ def _account_fields(user: Optional[User], labels: dict[str, str]) -> dict:
         "account_role": code,
         "account_role_name": labels.get(code or "", code),
         "account_locked": is_sys_account_locked(user),
+        "account_scan_locked": is_scan_role_locked(user),
         "account_only": False,
     }
 
@@ -308,6 +337,7 @@ def _account_only_out(user: User, labels: dict[str, str]) -> HrEmployeeOut:
         account_role=code,
         account_role_name=labels.get(code or "", code),
         account_locked=is_sys_account_locked(user),
+        account_scan_locked=is_scan_role_locked(user),
         account_only=True,
     )
 
@@ -330,7 +360,10 @@ def _leave_out(row: HrLeaveRecord) -> HrLeaveOut:
 
 
 @router.get("/employees/meta", response_model=HrMetaOut)
-def employees_meta(db: Session = Depends(get_db)):
+def employees_meta(
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_hr_staff),
+):
     path = get_roster_path()
     last = (
         db.query(HrEmployee.synced_at)
@@ -352,6 +385,52 @@ def employees_meta(db: Session = Depends(get_db)):
         work_teams=_merged_work_teams(db),
         work_lines=_merged_work_lines(db),
         account_roles=catalog,
+    )
+
+
+@router.get("/employees/pick", response_model=HrEmployeePickPage)
+def pick_employees(
+    keyword: str = "",
+    page: int = Query(1, ge=1),
+    page_size: int = Query(30, ge=1, le=100),
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    """考勤请假选人：仅返回在职 id/工号/姓名/部门（有考勤或档案查看权即可）。"""
+    if not (
+        principal.has_action("hr-attendance", "view")
+        or principal.has_action("hr-staff", "view")
+    ):
+        raise HTTPException(status_code=403, detail="无此操作权限")
+    q = db.query(HrEmployee).filter(HrEmployee.is_active.is_(True))
+    kw = (keyword or "").strip()
+    if kw:
+        like = f"%{kw}%"
+        q = q.filter(
+            or_(
+                HrEmployee.employee_no.ilike(like),
+                HrEmployee.name.ilike(like),
+                HrEmployee.department.ilike(like),
+            )
+        )
+    total = q.count()
+    rows = (
+        q.order_by(HrEmployee.employee_no.asc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return HrEmployeePickPage(
+        total=total,
+        items=[
+            HrEmployeePickOut(
+                id=r.id,
+                employee_no=r.employee_no or "",
+                name=r.name or "",
+                department=r.department or "",
+            )
+            for r in rows
+        ],
     )
 
 
@@ -430,6 +509,7 @@ def list_employees(
     page: int = Query(1, ge=1),
     page_size: int = Query(100, ge=1, le=5000),
     db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_hr_staff),
 ):
     q = db.query(HrEmployee)
     kw = (keyword or "").strip()
@@ -512,8 +592,9 @@ def list_employees(
 def api_set_account_role(
     body: HrAccountRoleBody,
     db: Session = Depends(get_db),
-    principal: AuthPrincipal = Depends(require_hr),
+    principal: AuthPrincipal = Depends(require_system_auth),
 ):
+    deny_unless_action(principal, "hr-staff", "edit")
     labels = {x["code"]: x["name"] for x in account_role_catalog(db)}
     created = False
     user = None
@@ -563,8 +644,9 @@ def api_set_account_role(
 def api_reset_account_password(
     body: HrAccountResetBody,
     db: Session = Depends(get_db),
-    principal: AuthPrincipal = Depends(require_hr),
+    principal: AuthPrincipal = Depends(require_system_auth),
 ):
+    deny_unless_action(principal, "hr-staff", "edit")
     labels = {x["code"]: x["name"] for x in account_role_catalog(db)}
     user = None
     emp = None
@@ -588,7 +670,12 @@ def api_reset_account_password(
         raise HTTPException(status_code=400, detail="请指定员工或系统账号")
     if not user:
         raise HTTPException(status_code=404, detail="该人员尚未开通系统账号")
-    user = reset_sys_account_password(db, user, actor_username=principal.username)
+    user = reset_sys_account_password(
+        db,
+        user,
+        actor_username=principal.username,
+        actor_role=principal.role or "",
+    )
     if emp:
         out = _to_out(emp, user, labels)
     else:
@@ -599,7 +686,11 @@ def api_reset_account_password(
 
 
 @router.post("/employees/sync", response_model=HrSyncResult)
-def sync_employees(db: Session = Depends(get_db)):
+def sync_employees(
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    deny_unless_action(principal, "hr-staff", "edit")
     try:
         result = sync_hr_roster(db)
     except FileNotFoundError as exc:
@@ -610,7 +701,11 @@ def sync_employees(db: Session = Depends(get_db)):
 
 
 @router.get("/employees/{employee_id}", response_model=HrEmployeeOut)
-def get_employee_detail(employee_id: int, db: Session = Depends(get_db)):
+def get_employee_detail(
+    employee_id: int,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_hr_staff),
+):
     row = db.query(HrEmployee).filter(HrEmployee.id == employee_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="员工不存在")
@@ -618,19 +713,36 @@ def get_employee_detail(employee_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/employees", response_model=HrEmployeeOut)
-def api_create_employee(body: HrEmployeeCreate, db: Session = Depends(get_db)):
+def api_create_employee(
+    body: HrEmployeeCreate,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    deny_unless_action(principal, "hr-staff", "add")
     row = create_employee(db, body.model_dump())
     return _to_out(row)
 
 
 @router.patch("/employees/{employee_id}", response_model=HrEmployeeOut)
-def api_update_employee(employee_id: int, body: HrEmployeeUpdate, db: Session = Depends(get_db)):
+def api_update_employee(
+    employee_id: int,
+    body: HrEmployeeUpdate,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    deny_unless_action(principal, "hr-staff", "edit")
     row = update_employee(db, employee_id, body.model_dump(exclude_unset=True))
     return _to_out(row)
 
 
 @router.post("/employees/{employee_id}/resign", response_model=HrEmployeeOut)
-def api_resign(employee_id: int, body: HrResignBody, db: Session = Depends(get_db)):
+def api_resign(
+    employee_id: int,
+    body: HrResignBody,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    deny_unless_action(principal, "hr-staff", "edit")
     row = resign_employee(
         db,
         employee_id,
@@ -641,7 +753,13 @@ def api_resign(employee_id: int, body: HrResignBody, db: Session = Depends(get_d
 
 
 @router.post("/employees/{employee_id}/rehire", response_model=HrEmployeeOut)
-def api_rehire(employee_id: int, body: HrRehireBody = HrRehireBody(), db: Session = Depends(get_db)):
+def api_rehire(
+    employee_id: int,
+    body: HrRehireBody = HrRehireBody(),
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    deny_unless_action(principal, "hr-staff", "edit")
     row = rehire_employee(
         db,
         employee_id,
@@ -657,14 +775,20 @@ async def api_upload_employee_photo(
     employee_id: int,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
 ):
+    deny_unless_action(principal, "hr-staff", "edit")
     raw = await file.read()
     row = save_employee_photo(db, employee_id, raw, file.filename or "photo.jpg")
     return _to_out(row)
 
 
 @router.get("/employees/{employee_id}/photo")
-def api_get_employee_photo(employee_id: int, db: Session = Depends(get_db)):
+def api_get_employee_photo(
+    employee_id: int,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_hr_staff),
+):
     row = db.query(HrEmployee).filter(HrEmployee.id == employee_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="员工不存在")
@@ -672,6 +796,11 @@ def api_get_employee_photo(employee_id: int, db: Session = Depends(get_db)):
     if not path:
         raise HTTPException(status_code=404, detail="尚未导入照片")
     return FileResponse(path, media_type="image/jpeg", filename=f"{row.employee_no}.jpg")
+
+
+@router.get("/leaves/meta", response_model=HrLeaveMetaOut)
+def leaves_meta(principal: AuthPrincipal = Depends(require_hr_attendance)):
+    return HrLeaveMetaOut()
 
 
 @router.get("/leaves", response_model=HrLeavesPage)
@@ -684,6 +813,7 @@ def api_list_leaves(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=5000),
     db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_hr_attendance),
 ):
     total, rows = list_leaves(
         db,
@@ -702,8 +832,9 @@ def api_list_leaves(
 def api_create_leave(
     body: HrLeaveCreate,
     db: Session = Depends(get_db),
-    principal: AuthPrincipal = Depends(require_hr),
+    principal: AuthPrincipal = Depends(require_system_auth),
 ):
+    deny_unless_action(principal, "hr-attendance", "add")
     row = create_leave(
         db,
         body.model_dump(),
@@ -713,11 +844,21 @@ def api_create_leave(
 
 
 @router.post("/leaves/{leave_id}/cancel", response_model=HrLeaveOut)
-def api_cancel_leave(leave_id: int, db: Session = Depends(get_db)):
+def api_cancel_leave(
+    leave_id: int,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    deny_unless_action(principal, "hr-attendance", "edit")
     return _leave_out(cancel_leave(db, leave_id))
 
 
 @router.delete("/leaves/{leave_id}")
-def api_delete_leave(leave_id: int, db: Session = Depends(get_db)):
+def api_delete_leave(
+    leave_id: int,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    deny_unless_action(principal, "hr-attendance", "delete")
     delete_leave(db, leave_id)
     return {"ok": True}

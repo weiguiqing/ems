@@ -62,6 +62,17 @@ class CoordCandidate:
     source_label: str
 
 
+def _looks_like_idf_pack(root: Path) -> bool:
+    """IDF 三维/外壳包：常见 .emn / .emp（可附带 .dxf），不是贴片坐标。"""
+    try:
+        for p in root.rglob("*"):
+            if p.is_file() and p.suffix.lower() in (".emn", ".emp"):
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def _coord_candidate(path: Path) -> CoordCandidate:
     return CoordCandidate(path=path, mtime=path.stat().st_mtime, source_label=str(path.resolve()))
 
@@ -553,6 +564,21 @@ def import_placement_bytes(
             )
             best = _pick_importable_coord(candidates)
             if not best:
+                if _looks_like_idf_pack(extract_root):
+                    return {
+                        "status": "failed",
+                        "message": (
+                            "这是 IDF 三维/外壳资料（含 .emn/.emp），不是贴片坐标包。"
+                            "请改上传 Altium Pick&Place（.csv/.txt）、AIS 坐标或 ASC 坐标；"
+                            "IDF 请勿走「坐标导入」。"
+                        ),
+                        "lines": 0,
+                        "placement_file_id": 0,
+                        "internal_code": internal_code,
+                        "model_code": model_code,
+                        "file": safe_name,
+                        "reject_kind": "idf",
+                    }
                 detail = ""
                 last = getattr(_pick_importable_coord, "last_errors", None)
                 if last:

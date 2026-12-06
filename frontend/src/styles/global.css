@@ -1,11 +1,4 @@
-:root {
-  --erp-primary: #2563eb;
-  --erp-primary-dark: #1d4ed8;
-  --erp-bg-page: #f0f2f5;
-  --erp-border: #e5e7eb;
-  --erp-text: #1f2937;
-  --erp-text-muted: #6b7280;
-}
+/* 设计令牌以 erp-theme.css 的 :root 为准（后加载）。此处不再重复 --erp-*，避免两套色值互相覆盖。 */
 
 html,
 body,
@@ -192,4 +185,109 @@ body {
 .el-table__inner-wrapper:before,
 .el-table--border .el-table__inner-wrapper:after {
   display: none !important;
+}
+
+/* 表格横向/纵向滚动条加粗、加深，便于拖动 */
+.el-table .el-table__body-wrapper,
+.el-table .el-table__header-wrapper,
+.el-table .el-table__footer-wrapper,
+.el-table .el-scrollbar__wrap {
+  scrollbar-width: auto;
+  scrollbar-color: #64748b #e2e8f0;
+}
+
+.el-table .el-table__body-wrapper::-webkit-scrollbar,
+.el-table .el-table__header-wrapper::-webkit-scrollbar,
+.el-table .el-table__footer-wrapper::-webkit-scrollbar,
+.el-table .el-scrollbar__wrap::-webkit-scrollbar {
+  width: 14px;
+  height: 14px;
+}
+
+.el-table .el-table__body-wrapper::-webkit-scrollbar-track,
+.el-table .el-table__header-wrapper::-webkit-scrollbar-track,
+.el-table .el-table__footer-wrapper::-webkit-scrollbar-track,
+.el-table .el-scrollbar__wrap::-webkit-scrollbar-track {
+  background: #e2e8f0;
+  border-radius: 8px;
+}
+
+.el-table .el-table__body-wrapper::-webkit-scrollbar-thumb,
+.el-table .el-table__header-wrapper::-webkit-scrollbar-thumb,
+.el-table .el-table__footer-wrapper::-webkit-scrollbar-thumb,
+.el-table .el-scrollbar__wrap::-webkit-scrollbar-thumb {
+  background: #64748b;
+  border-radius: 8px;
+  border: 2px solid #e2e8f0;
+}
+
+.el-table .el-table__body-wrapper::-webkit-scrollbar-thumb:hover,
+.el-table .el-table__header-wrapper::-webkit-scrollbar-thumb:hover,
+.el-table .el-table__footer-wrapper::-webkit-scrollbar-thumb:hover,
+.el-table .el-scrollbar__wrap::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+.el-table .el-table__body-wrapper::-webkit-scrollbar-corner,
+.el-table .el-scrollbar__wrap::-webkit-scrollbar-corner {
+  background: #e2e8f0;
+}
+
+/* Element Plus 自定义滚动条（部分表格走这套） */
+.el-table .el-scrollbar__bar {
+  z-index: 4;
+  opacity: 1 !important;
+  background: #e2e8f0;
+  border-radius: 8px;
+}
+
+.el-table .el-scrollbar__bar.is-horizontal {
+  height: 14px !important;
+}
+
+.el-table .el-scrollbar__bar.is-vertical {
+  width: 14px !important;
+}
+
+.el-table .el-scrollbar__thumb {
+  background: #64748b !important;
+  border-radius: 8px;
+  opacity: 1 !important;
+}
+
+.el-table .el-scrollbar__thumb:hover {
+  background: #475569 !important;
+}
+
+/* 全系统日期框：合理默认宽，筛选栏禁止被 flex 拉满（弹窗 width:100% 不受影响） */
+.el-date-editor.el-input,
+.el-date-editor.el-input__wrapper,
+.el-date-editor.el-range-editor.el-input__wrapper {
+  flex-grow: 0;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.el-form--inline .el-date-editor.el-input,
+.el-form--inline .el-date-editor.el-input__wrapper,
+.el-form--inline .el-date-editor.el-range-editor.el-input__wrapper,
+.erp-page-toolbar .el-date-editor,
+.toolbar-filters .el-date-editor,
+.toolbar-top .el-date-editor,
+.bp-filter .el-date-editor {
+  flex: 0 0 auto !important;
+}
+
+.el-form--inline .el-date-editor.el-range-editor.el-input__wrapper,
+.toolbar-filters .el-date-editor.el-range-editor.el-input__wrapper,
+.erp-page-toolbar .el-date-editor.el-range-editor.el-input__wrapper {
+  width: var(--el-date-editor-daterange-width) !important;
+  max-width: var(--el-date-editor-daterange-width) !important;
+}
+
+.el-form--inline .el-date-editor.el-input:not(.el-range-editor),
+.toolbar-filters .el-date-editor.el-input:not(.el-range-editor),
+.erp-page-toolbar .el-date-editor.el-input:not(.el-range-editor) {
+  width: var(--el-date-editor-width) !important;
+  max-width: var(--el-date-editor-width) !important;
 }

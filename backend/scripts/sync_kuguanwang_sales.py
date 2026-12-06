@@ -25,6 +25,7 @@ from kuguanwang_sales_sync import (
     backfill_customer_po,
     backfill_goods_category,
     backfill_so_customer_codes,
+    rebind_unbound_sales_lines,
     sync_sales_orders,
 )
 from models import ErpSalesOrder
@@ -38,12 +39,26 @@ def main() -> None:
     ap.add_argument("--max-pages", type=int, default=0, help="0=全部")
     ap.add_argument("--start-page", type=int, default=1)
     ap.add_argument("--page-size", type=int, default=50)
+    ap.add_argument(
+        "--min-doc-date",
+        default="",
+        help="仅同步开单日≥该日（YYYY-MM-DD）；空则读 srm_config.kuguanwang_sales.min_doc_date",
+    )
     ap.add_argument("--no-details", action="store_true", help="只同步单头，不拉明细")
     ap.add_argument("--keep-retrying", action="store_true")
     ap.add_argument("--po-only", action="store_true", help="只回填客户订单号")
     ap.add_argument("--category-only", action="store_true", help="只回填货品类别(catalogName)")
     ap.add_argument("--tax-only", action="store_true", help="只回填税率")
     args = ap.parse_args()
+
+    min_doc_date = (args.min_doc_date or "").strip()[:10]
+    if not min_doc_date:
+        try:
+            from config import load_config
+
+            min_doc_date = ((load_config().get("kuguanwang_sales") or {}).get("min_doc_date") or "").strip()[:10]
+        except Exception:
+            min_doc_date = ""
 
     client = KuguanwangClient(timeout=90)
     print(f"Token loaded: {bool(client.token)} len={len(client.token)}")
@@ -82,12 +97,15 @@ def main() -> None:
                 max_pages=args.max_pages,
                 start_page=start,
                 with_details=not args.no_details,
+                min_doc_date=min_doc_date,
             )
             bf = backfill_bom_customers_from_sales(db)
             cc = backfill_so_customer_codes(db)
+            rb = rebind_unbound_sales_lines(db, min_doc_date=min_doc_date)
             db.commit()
             result["bom_backfill"] = bf
             result["customer_code_backfill"] = cc
+            result["rebind"] = rb
             print(json.dumps(result, ensure_ascii=False, indent=2))
             break
         except Exception as e:

@@ -38,10 +38,14 @@ router = APIRouter(
 WRITE_ROLES = frozenset({"admin", "pmc"})
 
 
-def _require_write(principal: AuthPrincipal, page: str = "org-roles") -> None:
-    if principal.has_action(page, "add", "edit"):
+def _require_write(principal: AuthPrincipal, page: str = "org-roles", *actions: str) -> None:
+    """组织写：矩阵动作优先；无矩阵时 admin/pmc 角色回退。无独立 org-departments/positions 页键。"""
+    acts = actions or ("add", "edit", "delete")
+    if principal.is_admin or principal.has_action(page, *acts):
         return
-    if principal.role in WRITE_ROLES:
+    if principal.role in WRITE_ROLES and not (principal.actions or {}):
+        return
+    if principal.role in WRITE_ROLES and page not in (principal.actions or {}):
         return
     raise HTTPException(status_code=403, detail="无组织架构维护权限")
 
@@ -123,7 +127,7 @@ def api_create_dept(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, "org-roles", "add")
     try:
         row = create_department(
             db,
@@ -148,7 +152,7 @@ def api_patch_dept(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, "org-roles", "edit")
     try:
         row = update_department(
             db,
@@ -174,7 +178,7 @@ def api_del_dept(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, "org-roles", "delete")
     try:
         delete_department(db, dept_id)
         db.commit()
@@ -205,7 +209,7 @@ def api_create_pos(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, "org-roles", "add")
     try:
         row = create_position(
             db,
@@ -229,7 +233,7 @@ def api_patch_pos(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, "org-roles", "edit")
     try:
         row = update_position(
             db,
@@ -254,7 +258,7 @@ def api_del_pos(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, "org-roles", "delete")
     try:
         delete_position(db, pos_id)
         db.commit()
@@ -283,7 +287,7 @@ def api_create_role(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, "org-roles", "add")
     try:
         row = create_role(
             db,
@@ -311,7 +315,7 @@ def api_patch_role(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, "org-roles", "edit")
     try:
         row = update_role(
             db,
@@ -339,7 +343,7 @@ def api_del_role(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, "org-roles", "delete")
     try:
         delete_role(db, role_id)
         db.commit()
@@ -347,6 +351,20 @@ def api_del_role(
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/page-action-registry")
+def api_page_action_registry(principal: AuthPrincipal = Depends(require_system_auth)):
+    """角色管理：各页按钮→MRS 动作说明（只读）。"""
+    if not (
+        principal.has_page("org-roles", "settings-account-perms")
+        or principal.role in WRITE_ROLES
+        or principal.is_admin
+    ):
+        raise HTTPException(status_code=403, detail="无角色权限")
+    from page_action_registry import serialize_registry
+
+    return serialize_registry()
 
 
 @router.get("/account-perms")

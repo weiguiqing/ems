@@ -9,6 +9,9 @@
           </p>
         </div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap">
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
           <el-button @click="load">刷新</el-button>
           <el-button @click="oiOpen = true">其他收入</el-button>
           <el-button type="primary" :disabled="!selected.length" @click="onReceipt">生成并过账收款</el-button>
@@ -28,13 +31,30 @@
           size="small"
           @selection-change="(rows: ArItem[]) => (selected = rows)"
         >
-          <el-table-column type="selection" width="42" :selectable="(r: ArItem) => r.open_amount > 0" />
-          <el-table-column prop="source_no" label="来源单号" width="140" />
-          <el-table-column prop="source_type" label="类型" width="130" />
-          <el-table-column prop="customer_name" label="客户" width="140" />
-          <el-table-column prop="amount" label="金额" width="100" />
-          <el-table-column prop="open_amount" label="未收" width="100" />
-          <el-table-column prop="status" label="状态" width="90" />
+          <el-table-column type="selection" width="42" :selectable="(r: ArItem) => r.open_amount > 0 && r.status !== 'void'" />
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          />
+          <el-table-column v-if="canOps" label="操作" width="90" fixed="right">
+            <template #default="{ row }">
+              <el-button
+                v-if="canVoidAr(row)"
+                link
+                type="danger"
+                size="small"
+                @click="onVoidAr(row)"
+              >
+                作废
+              </el-button>
+            </template>
+          </el-table-column>
         </el-table>
 
         <h3 style="font-size: 14px; margin: 20px 0 8px">收款单</h3>
@@ -43,6 +63,11 @@
           <el-table-column prop="customer_name" label="客户" width="140" />
           <el-table-column prop="amount" label="金额" width="100" />
           <el-table-column prop="status" label="状态" width="90" />
+          <el-table-column v-if="canOps" label="操作" width="100" fixed="right">
+            <template #default="{ row }">
+              <el-button v-if="(row.status === 'posted') && canUnaudit" link type="danger" @click="onReverseRc(row)">反审</el-button>
+            </template>
+          </el-table-column>
         </el-table>
       </div>
     </div>
@@ -55,25 +80,87 @@
       </el-form>
       <template #footer>
         <el-button @click="oiOpen = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onOther">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onOther">保存</el-button>
       </template>
     </el-dialog>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { computed, reactive, ref } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
-import { ElMessage } from 'element-plus'
+import { useTableLayout } from '@/composables/useTableLayout'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import {
-  createOtherIncome,
+    createOtherIncome,
   createReceipt,
   fetchAccounts,
   fetchAr,
   fetchReceipts,
   postReceipt,
+  reverseReceipt,
+  voidAr,
   type ArItem,
-  type ReceiptDoc } from '@/api/finance'
+  type ReceiptDoc 
+} from '@/api/finance'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('fin-order-confirm')
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'source_no', label: '来源单号', prop: 'source_no', width: 140 },
+  { key: 'source_type', label: '类型', prop: 'source_type', width: 130 },
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 140 },
+  { key: 'amount', label: '金额', prop: 'amount', width: 100 },
+  { key: 'open_amount', label: '未收', prop: 'open_amount', width: 100 },
+  { key: 'status', label: '状态', prop: 'status', width: 90 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'finance.ar',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const loading = ref(false)
 const saving = ref(false)
@@ -85,8 +172,9 @@ const bankId = ref(0)
 const oiOpen = ref(false)
 const oi = reactive({ customer_name: '', amount: 100, remark: '' })
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const [ar, rc, acc] = await Promise.all([fetchAr(), fetchReceipts(), fetchAccounts()])
     items.value = ar.items || []
@@ -96,7 +184,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -113,6 +201,16 @@ async function onReceipt() {
   }
 }
 
+async function onReverseRc(row: ReceiptDoc) {
+  try {
+    await reverseReceipt(row.id)
+    ElMessage.success('收款已反审，单据回草稿')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
+  }
+}
+
 async function onOther() {
   saving.value = true
   try {
@@ -124,6 +222,29 @@ async function onOther() {
     ElMessage.error(e instanceof Error ? e.message : '失败')
   } finally {
     saving.value = false
+  }
+}
+
+function canVoidAr(row: ArItem) {
+  return (row.status || '') !== 'void' && Number(row.settled_amount || 0) <= 0
+}
+
+async function onVoidAr(row: ArItem) {
+  try {
+    await ElMessageBox.confirm(`作废应收 ${row.source_no}？未核销才可作废。`, '作废应收', {
+      type: 'warning',
+      confirmButtonText: '作废',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  try {
+    await voidAr(row.id)
+    ElMessage.success('已作废')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '作废失败')
   }
 }
 

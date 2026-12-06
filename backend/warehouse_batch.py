@@ -33,16 +33,22 @@ def ensure_stock_product(
     code = (material_code or "").strip()
     if not code:
         raise ValueError("物料编码不能为空")
+    from material_display import is_placeholder_material_name, sanitize_material_name_for_store
+
+    name = sanitize_material_name_for_store(
+        code=code, name=material_name or "", spec=spec or ""
+    )
     row = db.query(ErpStockProduct).filter(ErpStockProduct.material_code == code).first()
     if row:
-        if material_name and not (row.material_name or "").strip():
-            row.material_name = material_name.strip()
+        cur = (row.material_name or "").strip()
+        if name and (not cur or is_placeholder_material_name(cur, code)):
+            row.material_name = name
         if spec and not (row.spec or "").strip():
             row.spec = spec.strip()
         return row
     row = ErpStockProduct(
         material_code=code,
-        material_name=(material_name or code).strip(),
+        material_name=name or code,
         spec=(spec or "").strip(),
         unit=(unit or "PCS").strip() or "PCS",
         category="",
@@ -125,9 +131,12 @@ def _resolve_or_create_material(
     if not cid:
         raise HTTPException(status_code=400, detail="请选择客户")
 
+    from material_display import is_placeholder_material_name, sanitize_material_name_for_store
+
     name = (material_name or "").strip()
     spec_val = (spec or "").strip()
     unit_val = (unit or "").strip() or "PCS"
+    name = sanitize_material_name_for_store(code=code, name=name, spec=spec_val)
 
     try:
         mat = _resolve_material(db, cid, code)
@@ -135,7 +144,8 @@ def _resolve_or_create_material(
         if (mat.customer_id or "").strip() != cid:
             mat.customer_id = cid
             mat.customer_name = _customer_display_name(db, cid) or cid
-        if name and not (mat.material_name or "").strip():
+        cur_name = (mat.material_name or "").strip()
+        if name and (not cur_name or is_placeholder_material_name(cur_name, code)):
             mat.material_name = name
         if spec_val and not (mat.spec or "").strip():
             mat.spec = spec_val
@@ -350,6 +360,9 @@ def _merge_inbound_items(items: list[dict], batch_remark: str = "") -> tuple[lis
     return [merged[k] for k in order_keys], errors
 
 
+_MANUAL_CS_OWNERS = frozenset({"客供", "customer", "customer_supply", "cust", "cus"})
+
+
 def batch_inbound(
     db: Session,
     customer_id: str,
@@ -361,10 +374,25 @@ def batch_inbound(
     giver: str = "",
     receiver: str = "",
     so_id: int | None = None,
+    entry: str = "",
 ) -> dict:
-    from customer_supply_service import lock_inbound_owner_for_so
+    from customer_supply_service import is_customer_supply_source, lock_inbound_owner_for_so
     from planning_service import resolve_stock_owner_code
 
+    # 订单物料核实入口已改到物料入库。手工入库不能再选客供货主，避免绕过扫码锁定。
+    if (entry or "").strip().lower() == "manual":
+        raw_owner = (customer_id or "").strip()
+        if raw_owner.lower() in _MANUAL_CS_OWNERS:
+            raise HTTPException(status_code=400, detail="手工入库不能选择客供货主，请改用扫码入库")
+        if so_id:
+            from models import ErpSalesOrder
+
+            so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(so_id)).first()
+            if so and is_customer_supply_source(getattr(so, "material_source", None)):
+                raise HTTPException(
+                    status_code=400,
+                    detail="客供订单不能走手工入库。请改用扫码入库，货主锁定为订单客户",
+                )
     try:
         owner = lock_inbound_owner_for_so(db, customer_id=customer_id, so_id=so_id)
     except ValueError as e:
@@ -458,6 +486,38 @@ def batch_inbound(
     }
 
 
+def approve_inbound_receipts_batch(db: Session, receipt_nos: list[str], operator: str) -> dict:
+    """批量审核多张入库单；逐单提交，单张失败不拖累其余。"""
+    seen: set[str] = set()
+    nos: list[str] = []
+    for raw in receipt_nos or []:
+        no = (raw or "").strip()
+        if not no or no in seen:
+            continue
+        seen.add(no)
+        nos.append(no)
+    if not nos:
+        raise HTTPException(status_code=400, detail="请勾选待审核的入库单")
+    ok: list[dict] = []
+    failed: list[dict] = []
+    for no in nos:
+        try:
+            item = approve_inbound_receipt(db, no, operator)
+            db.commit()
+            ok.append(item)
+        except Exception as exc:
+            db.rollback()
+            detail = getattr(exc, "detail", None)
+            failed.append({"receipt_no": no, "error": str(detail or exc)})
+    return {
+        "success_count": len(ok),
+        "fail_count": len(failed),
+        "line_count": sum(int(x.get("line_count") or 0) for x in ok),
+        "items": ok,
+        "failed": failed,
+    }
+
+
 def approve_inbound_receipt(db: Session, receipt_no: str, operator: str) -> dict:
     """审核通过整张手工入库单：此时才加可用库存。"""
     from warehouse_service import _append_ledger
@@ -506,6 +566,14 @@ def approve_inbound_receipt(db: Session, receipt_no: str, operator: str) -> dict
         row.approved_by = operator
         row.approved_at = now
     db.flush()
+    # 审核加库存与 MC 欠料刷新同一事务：失败则回滚，不留下「已入库但欠料未刷新」。
+    try:
+        from mc_workbench_service import refresh_mc_shortage_after_inbound
+
+        codes = [str(r.material_code or "").strip() for r in rows if (r.material_code or "").strip()]
+        refresh_mc_shortage_after_inbound(db, material_codes=codes, operator=operator or "入库审核")
+    except Exception as exc:
+        raise ValueError(f"欠料刷新失败，本次审核已回滚：{exc}") from exc
     return {"receipt_no": no, "line_count": len(rows), "status": "approved"}
 
 
@@ -535,12 +603,27 @@ def _owner_label(db: Session, customer_id: str) -> str:
 
 
 def reverse_inbound_receipt(db: Session, receipt_no: str, operator: str) -> dict:
-    """反审核整张入库单：扣回尚未领走的库存，单据回到待审核，才能再改。"""
+    """反审核整张手工入库单：扣回尚未领走的库存，单据回到待审核，才能再改。
+
+    采购/客供来源须走各自单据反审，禁止在此把应付/已收数量甩下。
+    """
     from warehouse_service import _append_ledger
 
     rows = [r for r in _inbound_rows(db, receipt_no) if (r.status or "") == "approved"]
     if not rows:
         raise HTTPException(status_code=400, detail="没有已审核的入库行")
+    bad = sorted(
+        {
+            (r.source or "").strip() or "unknown"
+            for r in rows
+            if (r.source or "").strip() not in ("", "manual")
+        }
+    )
+    if bad:
+        raise HTTPException(
+            status_code=400,
+            detail=f"来源为 { '、'.join(bad) } 的入库请到对应单据反审（采购入库/客供），不能在物料入库页直接反审核",
+        )
     now = datetime.utcnow()
     for row in rows:
         qty = float(row.qty or 0)
@@ -573,6 +656,13 @@ def reverse_inbound_receipt(db: Session, receipt_no: str, operator: str) -> dict
         row.approved_by = None
         row.approved_at = None
     db.flush()
+    try:
+        from mc_workbench_service import refresh_mc_shortage_after_inbound
+
+        codes = [str(r.material_code or "").strip() for r in rows if (r.material_code or "").strip()]
+        refresh_mc_shortage_after_inbound(db, material_codes=codes, operator=operator or "入库反审")
+    except Exception as exc:
+        raise ValueError(f"欠料/齐套刷新失败，本次反审已回滚：{exc}") from exc
     return {"receipt_no": (receipt_no or "").strip(), "line_count": len(rows), "status": "pending"}
 
 

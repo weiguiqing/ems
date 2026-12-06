@@ -457,7 +457,23 @@ def inspect_to_dict(row: PurchaseInspect, lines: list[PurchaseInspectLine] | Non
 
 
 def list_inspects(db: Session, *, limit: int = 100) -> list[PurchaseInspect]:
-    return db.query(PurchaseInspect).order_by(PurchaseInspect.id.desc()).limit(limit).all()
+    """待判定草稿始终保留；已判定历史按 limit 截断。"""
+    draft_cap = max(int(limit or 100), 500)
+    drafts = (
+        db.query(PurchaseInspect)
+        .filter(PurchaseInspect.status == "draft")
+        .order_by(PurchaseInspect.id.desc())
+        .limit(draft_cap)
+        .all()
+    )
+    done = (
+        db.query(PurchaseInspect)
+        .filter(PurchaseInspect.status != "draft")
+        .order_by(PurchaseInspect.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return list(drafts) + list(done)
 
 
 def judge_inspect(db: Session, iid: int, judgments: list[dict], *, user: str) -> PurchaseInspect:
@@ -501,6 +517,36 @@ def judge_inspect(db: Session, iid: int, judgments: list[dict], *, user: str) ->
     insp.result = result
     insp.judged_by = user
     insp.judged_at = _now()
+    _touch(insp)
+    db.flush()
+    return insp
+
+
+def reverse_inspect(db: Session, iid: int, *, user: str = "") -> PurchaseInspect:
+    """反审 IQC 判定：回退采购行 pass/fail，送检回草稿。已有入库/退货下游则禁止。"""
+    insp, lines = get_inspect(db, iid)
+    if insp.status != "judged":
+        raise ValueError(f"送检单状态 {insp.status} 不可反审判定，仅已判定可反审")
+    downstream = db.query(PurchaseReceipt).filter(PurchaseReceipt.inspect_id == insp.id).first()
+    if downstream:
+        raise ValueError(f"已生成入库单 {downstream.receipt_no}，请先处理/删除该入库单后再反审判定")
+    ret_dn = db.query(PurchaseReturn).filter(PurchaseReturn.inspect_id == insp.id).first()
+    if ret_dn:
+        raise ValueError(f"已生成退货单 {ret_dn.return_no}，请先反审退货后再反审判定")
+    for ln in lines:
+        pass_qty = float(ln.pass_qty or 0)
+        fail_qty = float(ln.fail_qty or 0)
+        if ln.po_line_id and (pass_qty > 0 or fail_qty > 0):
+            po_ln = db.query(PurchaseOrderLine).filter(PurchaseOrderLine.id == ln.po_line_id).first()
+            if po_ln:
+                po_ln.pass_qty = max(0.0, round(float(po_ln.pass_qty or 0) - pass_qty, 4))
+                po_ln.fail_qty = max(0.0, round(float(po_ln.fail_qty or 0) - fail_qty, 4))
+        ln.pass_qty = 0.0
+        ln.fail_qty = 0.0
+    insp.status = "draft"
+    insp.result = ""
+    insp.judged_by = ""
+    insp.judged_at = None
     _touch(insp)
     db.flush()
     return insp
@@ -591,7 +637,23 @@ def receipt_to_dict(row: PurchaseReceipt, lines: list[PurchaseReceiptLine] | Non
 
 
 def list_receipts(db: Session, *, limit: int = 100) -> list[PurchaseReceipt]:
-    return db.query(PurchaseReceipt).order_by(PurchaseReceipt.id.desc()).limit(limit).all()
+    """草稿始终保留（上限 draft_cap）；已过账/其它状态按 limit 截历史，避免草稿被挤出无法过账。"""
+    draft_cap = max(int(limit or 100), 500)
+    drafts = (
+        db.query(PurchaseReceipt)
+        .filter(PurchaseReceipt.status == "draft")
+        .order_by(PurchaseReceipt.id.desc())
+        .limit(draft_cap)
+        .all()
+    )
+    done = (
+        db.query(PurchaseReceipt)
+        .filter(PurchaseReceipt.status != "draft")
+        .order_by(PurchaseReceipt.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return list(drafts) + list(done)
 
 
 def post_receipt(db: Session, rid: int, *, user: str) -> PurchaseReceipt:
@@ -662,18 +724,35 @@ def post_receipt(db: Session, rid: int, *, user: str) -> PurchaseReceipt:
             po.status = "partial"
     _touch(po)
 
-    # 应付挂钩点
-    db.add(
-        ApPayableStub(
-            source_type="purchase_receipt",
-            source_id=rec.id,
-            source_no=rec.receipt_no,
-            supplier_name=po.supplier_name or "",
-            amount=round(amount, 4),
-            status="pending",
-            remark="采购入库过账自动生成（阶段9正式启用）",
+    # 应付挂钩点：反审后再过账复用 void 行，避免翻倍
+    stub = (
+        db.query(ApPayableStub)
+        .filter(
+            ApPayableStub.source_type == "purchase_receipt",
+            ApPayableStub.source_id == rec.id,
         )
+        .order_by(ApPayableStub.id.desc())
+        .first()
     )
+    if stub:
+        stub.source_no = rec.receipt_no
+        stub.supplier_name = po.supplier_name or ""
+        stub.amount = round(amount, 4)
+        stub.settled_amount = 0.0
+        stub.status = "pending"
+        stub.remark = "采购入库过账自动生成（复用原应付）"
+    else:
+        db.add(
+            ApPayableStub(
+                source_type="purchase_receipt",
+                source_id=rec.id,
+                source_no=rec.receipt_no,
+                supplier_name=po.supplier_name or "",
+                amount=round(amount, 4),
+                status="pending",
+                remark="采购入库过账自动生成（阶段9正式启用）",
+            )
+        )
     db.flush()
     try:
         from gl_service import voucher_from_purchase_receipt
@@ -683,6 +762,98 @@ def post_receipt(db: Session, rid: int, *, user: str) -> PurchaseReceipt:
         )
     except Exception:
         pass
+    # 欠料刷新与过账同一事务：失败抛出，由路由回滚，避免库存已加而 MC 仍显示欠料。
+    try:
+        from mc_workbench_service import refresh_mc_shortage_after_inbound
+
+        codes = [str(ln.material_code or "").strip() for ln in lines if (ln.material_code or "").strip()]
+        refresh_mc_shortage_after_inbound(db, material_codes=codes, operator=user or "采购入库")
+    except Exception as exc:
+        raise ValueError(f"欠料刷新失败，本次过账已回滚：{exc}") from exc
+    return rec
+
+
+def reverse_receipt(db: Session, rid: int, *, user: str) -> PurchaseReceipt:
+    """反审采购入库：扣回库存、作废入库流水、回退已收、应付 void，单据回草稿。"""
+    from models import StockInRecord
+    from warehouse_service import _append_ledger
+
+    rec, lines = get_receipt(db, rid)
+    if rec.status != "posted":
+        raise ValueError(f"入库单状态 {rec.status} 不可反审，仅已过账可反审")
+    stubs = (
+        db.query(ApPayableStub)
+        .filter(ApPayableStub.source_type == "purchase_receipt", ApPayableStub.source_id == rec.id)
+        .all()
+    )
+    for stub in stubs:
+        st = (stub.status or "").strip()
+        if st and st not in ("pending", "open", "draft"):
+            raise ValueError(f"应付已处理（{st}），不能反审采购入库")
+    po, _ = get_purchase_order(db, rec.po_id)
+    si_rows = (
+        db.query(StockInRecord)
+        .filter(
+            StockInRecord.source == "purchase",
+            StockInRecord.receipt_no == rec.receipt_no,
+            StockInRecord.status != "void",
+        )
+        .all()
+    )
+    now = _now()
+    for row in si_rows:
+        qty = float(row.qty or 0)
+        if qty <= 0:
+            row.status = "void"
+            continue
+        mat = db.query(WarehouseMaterial).filter(WarehouseMaterial.id == int(row.material_id)).first()
+        if not mat:
+            raise ValueError(f"{row.material_code} 库存行不存在，无法反审")
+        avail = round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
+        if qty > avail + 1e-9:
+            raise ValueError(f"{row.material_code} 可用不足（{avail:g}），可能已领走，不能反审")
+        mat.qty = round(float(mat.qty or 0) - qty, 4)
+        mat.updated_at = now
+        _append_ledger(
+            db,
+            mat,
+            "stock_in_reverse",
+            -qty,
+            ref_no=rec.receipt_no,
+            operator=user,
+            remark=f"采购入库反审 {rec.receipt_no}",
+        )
+        row.status = "void"
+    for ln in lines:
+        qty = float(ln.qty or 0)
+        if qty <= 0 or not ln.po_line_id:
+            continue
+        po_ln = db.query(PurchaseOrderLine).filter(PurchaseOrderLine.id == ln.po_line_id).first()
+        if po_ln:
+            po_ln.received_qty = max(0.0, round(float(po_ln.received_qty or 0) - qty, 4))
+    for stub in stubs:
+        stub.status = "void"
+        stub.remark = ((stub.remark or "") + f" · 采购入库反审 {user}").strip(" ·")
+    rec.status = "draft"
+    rec.posted_by = ""
+    rec.posted_at = None
+    _touch(rec)
+    _, po_lines = get_purchase_order(db, po.id)
+    if any(float(ln.received_qty or 0) > 1e-6 for ln in po_lines):
+        if po.status == "closed":
+            po.status = "partial"
+    else:
+        if po.status in ("closed", "partial"):
+            po.status = "confirmed"
+    _touch(po)
+    db.flush()
+    try:
+        from mc_workbench_service import refresh_mc_shortage_after_inbound
+
+        codes = [str(ln.material_code or "").strip() for ln in lines if (ln.material_code or "").strip()]
+        refresh_mc_shortage_after_inbound(db, material_codes=codes, operator=user or "采购入库反审")
+    except Exception as exc:
+        raise ValueError(f"欠料刷新失败，本次反审已回滚：{exc}") from exc
     return rec
 
 
@@ -766,7 +937,23 @@ def return_to_dict(row: PurchaseReturn, lines: list[PurchaseReturnLine] | None =
 
 
 def list_returns(db: Session, *, limit: int = 100) -> list[PurchaseReturn]:
-    return db.query(PurchaseReturn).order_by(PurchaseReturn.id.desc()).limit(limit).all()
+    """退货草稿始终保留；已确认历史按 limit 截断。"""
+    draft_cap = max(int(limit or 100), 500)
+    drafts = (
+        db.query(PurchaseReturn)
+        .filter(PurchaseReturn.status == "draft")
+        .order_by(PurchaseReturn.id.desc())
+        .limit(draft_cap)
+        .all()
+    )
+    done = (
+        db.query(PurchaseReturn)
+        .filter(PurchaseReturn.status != "draft")
+        .order_by(PurchaseReturn.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return list(drafts) + list(done)
 
 
 def confirm_return(db: Session, rid: int, *, user: str = "") -> PurchaseReturn:
@@ -787,6 +974,30 @@ def confirm_return(db: Session, rid: int, *, user: str = "") -> PurchaseReturn:
     if all(float(ln.received_qty or 0) + float(ln.returned_qty or 0) >= float(ln.qty or 0) - 1e-6 for ln in po_lines):
         if po.status in ("confirmed", "partial"):
             po.status = "closed"
+            _touch(po)
+    db.flush()
+    return ret
+
+
+def reverse_return(db: Session, rid: int, *, user: str = "") -> PurchaseReturn:
+    """反审采购退货：回退 returned_qty，单据回草稿；若 PO 因退货被关闭则重开。"""
+    ret, lines = get_return(db, rid)
+    if ret.status != "confirmed":
+        raise ValueError(f"退货单状态 {ret.status} 不可反审，仅已确认可反审")
+    for ln in lines:
+        if ln.po_line_id:
+            po_ln = db.query(PurchaseOrderLine).filter(PurchaseOrderLine.id == ln.po_line_id).first()
+            if po_ln:
+                po_ln.returned_qty = max(0.0, round(float(po_ln.returned_qty or 0) - float(ln.qty or 0), 4))
+    ret.status = "draft"
+    _touch(ret)
+    po, po_lines = get_purchase_order(db, ret.po_id)
+    if po.status == "closed":
+        # 反审后退货量减少，若尚未全收则回到 confirmed/partial
+        all_recv = all(float(ln.received_qty or 0) >= float(ln.qty or 0) - 1e-6 for ln in po_lines)
+        if not all_recv:
+            any_recv = any(float(ln.received_qty or 0) > 1e-9 for ln in po_lines)
+            po.status = "partial" if any_recv else "confirmed"
             _touch(po)
     db.flush()
     return ret

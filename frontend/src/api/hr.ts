@@ -34,6 +34,8 @@ export interface HrEmployee {
   account_role?: string | null
   account_role_name?: string | null
   account_locked?: boolean
+  /** 产线/包装扫码专户：普通人事不可改，管理员可改 */
+  account_scan_locked?: boolean
   account_only?: boolean
   account_created?: boolean
   account_initial_password?: string | null
@@ -118,6 +120,35 @@ export interface HrLeavesPage {
 
 export function fetchHrMeta() {
   return apiFetch<HrMeta>('/hr/employees/meta')
+}
+
+export interface HrEmployeePick {
+  id: number
+  employee_no: string
+  name: string
+  department?: string | null
+}
+
+export interface HrEmployeePickPage {
+  total: number
+  items: HrEmployeePick[]
+}
+
+export interface HrLeaveMeta {
+  leave_types: string[]
+  leave_reason_presets?: string[]
+}
+
+export function fetchHrLeaveMeta() {
+  return apiFetch<HrLeaveMeta>('/hr/leaves/meta')
+}
+
+export function fetchHrEmployeePick(params: { keyword?: string; page?: number; page_size?: number }) {
+  const q = new URLSearchParams()
+  Object.entries(params).forEach(([k, v]) => {
+    if (v != null && v !== '') q.set(k, String(v))
+  })
+  return apiFetch<HrEmployeePickPage>(`/hr/employees/pick?${q}`)
 }
 
 export function fetchHrEmployees(params: {

@@ -12,6 +12,7 @@ from aftersales_service import (
     branch_reissue,
     branch_replenish,
     branch_rework,
+    reverse_return_branch,
     complaint_to_dict,
     confirm_return,
     convert_loan_to_so,
@@ -23,6 +24,8 @@ from aftersales_service import (
     list_returns,
     return_loan,
     return_to_dict,
+    reverse_loan_return,
+    reverse_return,
     set_complaint_status,
     set_return_defect_kind,
 )
@@ -147,6 +150,30 @@ def api_r_confirm(rid: int, db: Session = Depends(get_db), principal: AuthPrinci
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+@router.post("/returns/{rid}/reverse")
+def api_r_reverse(rid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_as)):
+    try:
+        reverse_return(db, rid, user=principal.username)
+        db.commit()
+        row, lines = get_return(db, rid)
+        return return_to_dict(row, lines)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/returns/{rid}/branch/reverse")
+def api_r_branch_reverse(rid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_as)):
+    try:
+        reverse_return_branch(db, rid, user=principal.username)
+        db.commit()
+        row, lines = get_return(db, rid)
+        return return_to_dict(row, lines)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 class DefectIn(BaseModel):
     defect_kind: str
 
@@ -220,6 +247,17 @@ def api_loans(db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_
 def api_loan_ret(lid: int, body: ReturnLoanIn = ReturnLoanIn(), db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_as)):
     try:
         row = return_loan(db, lid, user=principal.username, restock=body.restock)
+        db.commit()
+        return loan_to_dict(row)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/sample-loans/{lid}/return/reverse")
+def api_loan_ret_rev(lid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_as)):
+    try:
+        row = reverse_loan_return(db, lid, user=principal.username)
         db.commit()
         return loan_to_dict(row)
     except ValueError as e:

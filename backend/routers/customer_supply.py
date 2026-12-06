@@ -16,6 +16,8 @@ from customer_supply_service import (
     list_supplies,
     post_supply_pass,
     preview_from_so,
+    reverse_supply_pass,
+    reverse_supply_return,
     set_supply_status,
     supply_to_dict,
 )
@@ -190,11 +192,42 @@ def api_post_pass(sid: int, db: Session = Depends(get_db), principal: AuthPrinci
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+@router.post("/orders/{sid}/post-pass/reverse")
+def api_reverse_post_pass(sid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_system_auth)):
+    _require_write(principal)
+    try:
+        reverse_supply_pass(db, sid, user=principal.username)
+        db.commit()
+        row, lines = get_supply(db, sid)
+        return supply_to_dict(row, lines)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 @router.post("/orders/{sid}/return")
 def api_return(sid: int, body: ReturnIn = ReturnIn(), db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_system_auth)):
     _require_write(principal)
     try:
         ret = confirm_supply_return(db, sid, user=principal.username, remark=body.remark or "")
+        db.commit()
+        return {
+            "id": ret.id,
+            "return_no": ret.return_no,
+            "cs_no": ret.cs_no,
+            "total_qty": ret.total_qty,
+            "status": ret.status,
+        }
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/returns/{rid}/reverse")
+def api_reverse_return(rid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_system_auth)):
+    _require_write(principal)
+    try:
+        ret = reverse_supply_return(db, rid, user=principal.username)
         db.commit()
         return {
             "id": ret.id,

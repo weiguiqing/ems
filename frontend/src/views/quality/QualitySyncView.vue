@@ -14,6 +14,7 @@
           <el-checkbox v-model="forceAll">强制全量</el-checkbox>
           <el-button type="primary" :loading="running" @click="runSync">立即同步</el-button>
           <el-button :loading="loading" @click="load">刷新状态</el-button>
+          <el-button title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">列设置</el-button>
         </div>
       </div>
 
@@ -76,25 +77,45 @@
 
         <h3 class="section-title">最近同步文件</h3>
         <el-table :data="status?.recent_files || []" size="small" border>
-          <el-table-column prop="year_month" label="月份" width="88" />
-          <el-table-column prop="report_type" label="类型" width="56" />
-          <el-table-column prop="rel_path" label="文件" min-width="220" show-overflow-tooltip />
-          <el-table-column prop="row_count" label="行数" width="72" align="right" />
-          <el-table-column prop="status" label="状态" width="80" />
-          <el-table-column prop="message" label="说明" min-width="120" show-overflow-tooltip />
-          <el-table-column prop="synced_at" label="同步时间" width="160" />
-          <el-table-column label="操作" width="88" fixed="right">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
+            <template #default="{ row }">
+              <span>{{ col.prop ? row[col.prop] : '' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="canOps" label="操作" width="88" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" @click="openType(row.report_type)">总结</el-button>
             </template>
           </el-table-column>
         </el-table>
+
+        <TableLayoutDialog
+          v-model="layoutDialogOpen"
+          :order="layoutOrder"
+          :widths="layoutWidths"
+          :visible="layoutVisible"
+          :frozen="layoutFrozen"
+          :order-labels="ORDER_LABELS"
+          :default-order="DEFAULT_ORDER"
+          :default-widths="DEFAULT_WIDTHS"
+          @apply="applyLayout"
+        />
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -106,6 +127,54 @@ import {
 } from '@/api/quality'
 import { useTabsStore } from '@/stores/tabs'
 import { usePageReload } from '@/composables/usePageReload'
+import { useTableLayout } from '@/composables/useTableLayout'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+const { canOps } = usePagePerms('qc-monthly-sync')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'year_month', label: '月份', prop: 'year_month', width: 88 },
+  { key: 'report_type', label: '类型', prop: 'report_type', width: 56 },
+  { key: 'rel_path', label: '文件', prop: 'rel_path', width: 220, tooltip: true },
+  { key: 'row_count', label: '行数', prop: 'row_count', width: 72, align: 'right' },
+  { key: 'status', label: '状态', prop: 'status', width: 80 },
+  { key: 'message', label: '说明', prop: 'message', width: 120, tooltip: true },
+  { key: 'synced_at', label: '同步时间', prop: 'synced_at', width: 160 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'quality.sync',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+  flexKeys: ['rel_path', 'message'],
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const router = useRouter()
 const tabs = useTabsStore()
@@ -135,14 +204,15 @@ function openType(typeId: number, title?: string) {
   void router.push(path)
 }
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     status.value = await fetchQaMonthlySyncStatus()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -170,7 +240,6 @@ async function runSync() {
 }
 
 usePageReload(load)
-onMounted(load)
 </script>
 
 <style scoped>

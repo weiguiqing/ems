@@ -1,4 +1,4 @@
-/** 生产计划 */
+/** 排产计划 */
 import { apiFetch } from './http'
 import type { SalesOrder, SalesOrderLine } from '@/api/sales'
 

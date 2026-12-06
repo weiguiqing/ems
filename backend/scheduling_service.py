@@ -1,8 +1,9 @@
 """SMT/DIP 排产"""
 from __future__ import annotations
 
+import json
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
@@ -13,10 +14,47 @@ from models import ProductionSchedule, SrmOrder
 MATERIAL_STATUS_LABELS = {
     "unknown": "未算",
     "unbound": "未绑BOM",
-    "ready": "齐套",
+    "ready": "齐料",
     "partial": "部分齐",
     "shortage": "欠料",
 }
+
+
+def parse_day_qty(raw: str | None) -> dict[str, float]:
+    """daily_plan → {YYYY-MM-DD: qty}；兼容旧自由文本（无 JSON 则空）。"""
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except Exception:
+            return {}
+        out: dict[str, float] = {}
+        if isinstance(data, dict):
+            for k, v in data.items():
+                key = str(k).strip()[:10]
+                try:
+                    n = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if key and n > 0:
+                    out[key] = n
+        return out
+    return {}
+
+
+def encode_day_qty(day_qty: dict[str, Any] | None) -> str:
+    cleaned: dict[str, float] = {}
+    for k, v in (day_qty or {}).items():
+        key = str(k or "").strip()[:10]
+        try:
+            n = float(v)
+        except (TypeError, ValueError):
+            continue
+        if key and n > 0:
+            cleaned[key] = n
+    return json.dumps(cleaned, ensure_ascii=False, sort_keys=True) if cleaned else ""
 
 SCHEDULE_STATUS_LABELS = {
     "planned": "待产",
@@ -36,6 +74,7 @@ TOOLING_STATUS_LABELS = {
 def schedule_to_dict(db: Session, row: ProductionSchedule) -> dict:
     from tooling_service import tooling_summary_for_model
 
+    day_qty = parse_day_qty(row.daily_plan)
     payload = {
         "id": row.id,
         "line_type": row.line_type,
@@ -50,8 +89,13 @@ def schedule_to_dict(db: Session, row: ProductionSchedule) -> dict:
         "process": row.process,
         "order_qty": row.order_qty or 0,
         "due_date": row.due_date,
+        "pick_date": getattr(row, "pick_date", None),
+        "std_uph": getattr(row, "std_uph", None),
+        "dispatch_ok": getattr(row, "dispatch_ok", None) or "",
         "material_status": row.material_status or "unknown",
         "daily_plan": row.daily_plan,
+        "day_qty": day_qty,
+        "day_qty_sum": round(sum(day_qty.values()), 4),
         "schedule_status": row.schedule_status or "planned",
         "remark": row.remark,
         "updated_by": row.updated_by,
@@ -111,6 +155,9 @@ def create_schedule(db: Session, data: dict, operator: str) -> ProductionSchedul
         .order_by(ProductionSchedule.sort_order.desc())
         .first()
     )
+    daily_raw = data.get("daily_plan")
+    if "day_qty" in data and data.get("day_qty") is not None:
+        daily_raw = encode_day_qty(data.get("day_qty") or {})
     row = ProductionSchedule(
         line_type=data["line_type"],
         sort_order=data.get("sort_order") if data.get("sort_order") is not None else ((max_sort[0] + 1) if max_sort else 1),
@@ -124,8 +171,11 @@ def create_schedule(db: Session, data: dict, operator: str) -> ProductionSchedul
         process=data.get("process"),
         order_qty=float(data.get("order_qty") or 0),
         due_date=data.get("due_date"),
+        pick_date=data.get("pick_date"),
+        std_uph=float(data["std_uph"]) if data.get("std_uph") not in (None, "") else None,
+        dispatch_ok=(data.get("dispatch_ok") or "").strip() or None,
         material_status=data.get("material_status") or "unknown",
-        daily_plan=data.get("daily_plan"),
+        daily_plan=daily_raw,
         schedule_status=data.get("schedule_status") or "planned",
         remark=data.get("remark"),
         updated_by=operator,
@@ -142,19 +192,42 @@ def update_schedule(db: Session, schedule_id: int, data: dict, operator: str) ->
         raise ValueError("排产行不存在")
     for key in (
         "line_name", "line_key", "internal_code", "customer_id", "purchase_no",
-        "model_code", "model_name", "process", "due_date", "daily_plan",
-        "schedule_status", "remark", "sort_order",
+        "model_code", "model_name", "process", "due_date", "pick_date",
+        "dispatch_ok", "daily_plan", "schedule_status", "remark", "sort_order",
     ):
         if key in data:
             setattr(row, key, data[key])
+    if "day_qty" in data and data.get("day_qty") is not None:
+        row.daily_plan = encode_day_qty(data.get("day_qty") or {})
     if "order_qty" in data and data["order_qty"] is not None:
         row.order_qty = float(data["order_qty"])
+    if "std_uph" in data:
+        row.std_uph = float(data["std_uph"]) if data.get("std_uph") not in (None, "") else None
     if "material_status" in data and data["material_status"]:
         row.material_status = data["material_status"]
     row.updated_by = operator
     row.updated_at = datetime.utcnow()
     if data.get("refresh_kitting"):
         row.material_status = refresh_material_status(db, row)
+    return row
+
+
+def set_day_qty(db: Session, schedule_id: int, day: str, qty: float, operator: str) -> ProductionSchedule:
+    row = db.query(ProductionSchedule).filter(ProductionSchedule.id == schedule_id).first()
+    if not row:
+        raise ValueError("排产行不存在")
+    day_key = (day or "").strip()[:10]
+    if len(day_key) < 10:
+        raise ValueError("日期格式须为 YYYY-MM-DD")
+    cur = parse_day_qty(row.daily_plan)
+    n = float(qty or 0)
+    if n > 0:
+        cur[day_key] = n
+    else:
+        cur.pop(day_key, None)
+    row.daily_plan = encode_day_qty(cur)
+    row.updated_by = operator
+    row.updated_at = datetime.utcnow()
     return row
 
 

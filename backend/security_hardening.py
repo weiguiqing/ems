@@ -18,6 +18,8 @@ PUBLIC_API_PREFIXES = (
     "/api/auth/login",
     "/api/auth/status",
     "/api/public",
+    # 装箱电脑静默打印助手轮询（内网，不经浏览器打 127.0.0.1）
+    "/api/packing/label-agent",
 )
 PUBLIC_API_EXACT = frozenset(
     {
@@ -172,6 +174,10 @@ def check_rate_limit(request: Request) -> Optional[JSONResponse]:
         ok = _limiter.allow(f"ict:{ip}", cfg["ict_gate_per_minute"], 60.0)
         if not ok:
             return JSONResponse(status_code=429, content={"detail": "请求过于频繁，请稍后再试"})
+    elif path.startswith("/api/ate-machine"):
+        ok = _limiter.allow(f"ate:{ip}", cfg["ict_gate_per_minute"], 60.0)
+        if not ok:
+            return JSONResponse(status_code=429, content={"detail": "请求过于频繁，请稍后再试"})
     elif path.startswith("/api/"):
         ok = _limiter.allow(f"api:{ip}", cfg["api_per_minute"], 60.0)
         if not ok:
@@ -190,14 +196,15 @@ def check_api_auth(request: Request) -> Optional[JSONResponse]:
         if _ict_gate_key_ok(request):
             return None
         return JSONResponse(status_code=401, content={"detail": "未授权"})
-    token = request.headers.get("X-Auth-Token") or request.query_params.get("access_token")
-    if token and parse_token(token):
-        return None
-    return JSONResponse(status_code=401, content={"detail": "请先登录系统"})
+    # ATE 机台直推：gate key 鉴权（不走登录 Token）
     if path.startswith("/api/ate-machine"):
         if _ate_gate_key_ok(request):
             return None
         return JSONResponse(status_code=401, content={"detail": "未授权"})
+    token = request.headers.get("X-Auth-Token") or request.query_params.get("access_token")
+    if token and parse_token(token):
+        return None
+    return JSONResponse(status_code=401, content={"detail": "请先登录系统"})
 
 
 def security_headers(response) -> None:

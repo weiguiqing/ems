@@ -26,7 +26,9 @@ from gl_service import (
     list_vouchers,
     period_to_dict,
     post_voucher,
+    reverse_voucher,
     review_voucher,
+    unreview_voucher,
     voucher_to_dict,
 )
 from system_auth import AuthPrincipal, require_system_auth
@@ -136,10 +138,34 @@ def api_review(vid: int, db: Session = Depends(get_db), principal: AuthPrincipal
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+@router.post("/vouchers/{vid}/unreview")
+def api_unreview(vid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_fin)):
+    try:
+        unreview_voucher(db, vid, user=principal.username)
+        db.commit()
+        row, lines = get_voucher(db, vid)
+        return voucher_to_dict(row, lines)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 @router.post("/vouchers/{vid}/post")
 def api_post(vid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_fin)):
     try:
         post_voucher(db, vid, user=principal.username)
+        db.commit()
+        row, lines = get_voucher(db, vid)
+        return voucher_to_dict(row, lines)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/vouchers/{vid}/reverse")
+def api_reverse(vid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_fin)):
+    try:
+        reverse_voucher(db, vid, user=principal.username)
         db.commit()
         row, lines = get_voucher(db, vid)
         return voucher_to_dict(row, lines)

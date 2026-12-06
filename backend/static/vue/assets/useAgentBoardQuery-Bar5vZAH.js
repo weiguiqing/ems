@@ -1,1 +1,0 @@
-import{fetchSalesOrder as a}from"./sales-BEVik3u8.js";async function c(e,r){const t=String(e.query.q||"").trim();if(t){t!==r.value&&(r.value=t);return}const o=Number(e.query.so_id||0);if(o>0)try{const s=await a(o),n=(s.external_po_no||s.so_no||"").trim();n&&n!==r.value&&(r.value=n)}catch{}}export{c as s};

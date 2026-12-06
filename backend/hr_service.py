@@ -356,12 +356,29 @@ def account_role_name(db: Session, code: Optional[str]) -> str:
     return key
 
 
-def is_sys_account_locked(user: User) -> bool:
+def is_global_admin_account(user: User) -> bool:
+    """WGQ 等全局管理员账号：人事里角色/密码一律不可改。"""
     from system_auth import is_global_admin_username
 
-    if is_global_admin_username(user.username or ""):
-        return True
+    return is_global_admin_username(user.username or "")
+
+
+def is_scan_role_locked(user: User) -> bool:
+    """产线扫码 / 包装扫码专户：普通人事不可改，管理员可改。"""
     return (user.role or "").strip() in SCAN_LOCKED_ROLES
+
+
+def can_manage_scan_accounts(*, actor_role: str, actor_username: str) -> bool:
+    from system_auth import is_global_admin_username
+
+    if is_global_admin_username(actor_username):
+        return True
+    return (actor_role or "").strip() == "admin"
+
+
+def is_sys_account_locked(user: User) -> bool:
+    """人事列表灰掉角色：仅全局管理员账号。扫码专户用 account_scan_locked。"""
+    return is_global_admin_account(user)
 
 
 def index_sys_users(db: Session) -> tuple[dict[str, User], dict[str, list[User]]]:
@@ -394,19 +411,21 @@ def match_sys_user(
 
 
 def set_sys_account_role(db: Session, user: User, role: str, *, actor_role: str, actor_username: str) -> User:
-    from system_auth import is_global_admin_username
-
     new_role = (role or "").strip()
     allowed = {x["code"] for x in account_role_catalog(db)}
     if not new_role or new_role not in allowed:
         raise HTTPException(status_code=400, detail="未知系统角色")
-    if is_global_admin_username(user.username or ""):
+    if is_global_admin_account(user):
         raise HTTPException(status_code=403, detail="全局管理员角色不可改")
-    if is_sys_account_locked(user) and not is_global_admin_username(actor_username):
-        raise HTTPException(status_code=403, detail="该账号角色已锁定（扫码专户）")
+    if is_scan_role_locked(user) and not can_manage_scan_accounts(
+        actor_role=actor_role, actor_username=actor_username
+    ):
+        raise HTTPException(status_code=403, detail="该账号角色已锁定（扫码专户，仅管理员可改）")
     if new_role == "admin" and (actor_role or "") != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可授予系统管理员角色")
-    if new_role in SCAN_LOCKED_ROLES and (actor_role or "") != "admin":
+    if new_role in SCAN_LOCKED_ROLES and not can_manage_scan_accounts(
+        actor_role=actor_role, actor_username=actor_username
+    ):
         raise HTTPException(status_code=403, detail="扫码专户角色仅管理员可指定")
     user.role = new_role
     user.module_perms = None
@@ -428,7 +447,6 @@ def ensure_employee_sys_account(
     actor_username: str,
 ) -> tuple[User, bool]:
     """为人事档案开通或更新系统账号。返回 (user, created)。"""
-    from system_auth import is_global_admin_username
     from user_service import hash_password, is_foreign_company_account
 
     new_role = (role or "").strip()
@@ -437,7 +455,9 @@ def ensure_employee_sys_account(
         raise HTTPException(status_code=400, detail="未知系统角色")
     if new_role == "admin" and (actor_role or "") != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可授予系统管理员角色")
-    if new_role in SCAN_LOCKED_ROLES and (actor_role or "") != "admin":
+    if new_role in SCAN_LOCKED_ROLES and not can_manage_scan_accounts(
+        actor_role=actor_role, actor_username=actor_username
+    ):
         raise HTTPException(status_code=403, detail="扫码专户角色仅管理员可指定")
 
     uname = (username or emp.employee_no or "").strip()
@@ -454,10 +474,12 @@ def ensure_employee_sys_account(
         existing = db.query(User).filter(User.username.ilike(uname)).first()
 
     if existing:
-        if is_global_admin_username(existing.username or ""):
+        if is_global_admin_account(existing):
             raise HTTPException(status_code=403, detail="全局管理员角色不可改")
-        if is_sys_account_locked(existing) and not is_global_admin_username(actor_username):
-            raise HTTPException(status_code=403, detail="该账号角色已锁定")
+        if is_scan_role_locked(existing) and not can_manage_scan_accounts(
+            actor_role=actor_role, actor_username=actor_username
+        ):
+            raise HTTPException(status_code=403, detail="该账号角色已锁定（扫码专户，仅管理员可改）")
         existing.display_name = (emp.name or "").strip() or existing.display_name
         existing.department = ((emp.department or "").strip() or existing.department or "")[:16] or None
         existing.role = new_role
@@ -487,17 +509,19 @@ def reset_sys_account_password(
     user: User,
     *,
     actor_username: str,
+    actor_role: str = "",
 ) -> User:
     """人事重置登录密码为初始密码，下次登录须改密。"""
-    from system_auth import is_global_admin_username
     from user_service import hash_password, is_foreign_company_account
 
-    if is_global_admin_username(user.username or ""):
+    if is_global_admin_account(user):
         raise HTTPException(status_code=403, detail="全局管理员密码不可在此重置")
     if is_foreign_company_account(user.username or ""):
         raise HTTPException(status_code=403, detail="其他公司种子账号不能重置")
-    if is_sys_account_locked(user) and not is_global_admin_username(actor_username):
-        raise HTTPException(status_code=403, detail="该账号已锁定，不能重置密码")
+    if is_scan_role_locked(user) and not can_manage_scan_accounts(
+        actor_role=actor_role, actor_username=actor_username
+    ):
+        raise HTTPException(status_code=403, detail="扫码专户仅管理员可重置密码")
     user.password_hash = hash_password(HR_ACCOUNT_INITIAL_PASSWORD)
     user.must_change_password = True
     user.is_active = True

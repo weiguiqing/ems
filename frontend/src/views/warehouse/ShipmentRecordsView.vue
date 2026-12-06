@@ -1,7 +1,7 @@
 <template>
   <ShipFlowShell
     title="批次记录"
-    subtitle="包装扫码板码批次（SH-xxx），非正式发货单；正式出库/发货走销售出库与发货单"
+    subtitle="发货审核请到销售出库合并确认；本页可查批次、反审与导出"
     step="pack"
     :loading="loading"
     :so-id="routeSoId"
@@ -9,6 +9,9 @@
     :list-count="rows.length"
   >
     <template #toolbar>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
       <el-button size="small" @click="goSalesIssue">去销售出库</el-button>
       <el-button size="small" @click="goDelivery">去发货单</el-button>
       <el-button size="small" type="warning" plain @click="goRecon">去对账</el-button>
@@ -26,7 +29,7 @@
               size="small"
               style="width: 320px"
               @keyup.enter="onSearch"
-              @clear="onSearch"
+              @clear="onClearSearch"
             />
           </el-form-item>
           <el-form-item>
@@ -71,7 +74,7 @@
             <el-table-column prop="customer_name" label="客户" min-width="120" />
             <el-table-column prop="total_boxes" label="箱数" width="70" />
             <el-table-column prop="total_qty" label="数量" width="80" />
-            <el-table-column label="操作" width="100">
+            <el-table-column v-if="canOps" label="操作" width="100">
               <template #default="{ row }">
                 <el-button link type="warning" size="small" @click="goLabelIssue(row)">去出库打包</el-button>
               </template>
@@ -111,6 +114,23 @@
             <el-button type="primary" link :loading="exportingId === lookupDetail.shipment.id" @click="onExport(lookupDetail.shipment!)">
               导出板码 Excel
             </el-button>
+            <el-button
+              v-if="lookupDetail.shipment.approval_status === 'pending'"
+              type="warning"
+              link
+              @click="goSalesIssueApprove"
+            >
+              去销售出库审核
+            </el-button>
+            <el-button
+              v-if="canApproveShip && lookupDetail.shipment.approval_status === 'approved'"
+              type="danger"
+              link
+              :loading="approvingId === lookupDetail.shipment.id"
+              @click="onReverseApprove(lookupDetail.shipment!)"
+            >
+              反审确认
+            </el-button>
           </div>
         </el-card>
 
@@ -122,26 +142,47 @@
           :row-class-name="rowClassName"
           empty-text="还没有出库批次记录"
         >
-          <el-table-column prop="shipment_no" label="批次号" min-width="170" />
-          <el-table-column prop="purchase_no" label="订单号" min-width="140" show-overflow-tooltip />
-          <el-table-column prop="product_goods_no" label="品号" min-width="130" show-overflow-tooltip />
-          <el-table-column prop="product_goods_name" label="品名" min-width="120" show-overflow-tooltip />
-          <el-table-column prop="customer_name" label="客户" min-width="100" show-overflow-tooltip />
-          <el-table-column prop="qty" label="数量" width="80" align="right" />
-          <el-table-column prop="ship_date" label="出库日期" width="110" />
-          <el-table-column label="状态" width="90" align="center">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <el-tag size="small" :type="statusType(row.approval_status)">{{ row.status_label }}</el-tag>
+              <el-tag v-if="col.key === 'status'" size="small" :type="statusType(row.approval_status)">
+                {{ row.status_label }}
+              </el-tag>
+              <span v-else>{{ col.prop ? row[col.prop as keyof ShipmentRecordRow] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="operator" label="登记人" width="100" show-overflow-tooltip />
-          <el-table-column prop="approved_by" label="审核人" width="100" show-overflow-tooltip />
-          <el-table-column prop="created_at" label="创建时间" width="170" show-overflow-tooltip />
-          <el-table-column label="操作" width="200" align="center" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="280" align="center" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" size="small" @click="openDetail(row)">同批板码</el-button>
               <el-button link type="primary" size="small" :loading="exportingId === row.id" @click="onExport(row)">
                 导出
+              </el-button>
+              <el-button
+                v-if="row.approval_status === 'pending'"
+                link
+                type="warning"
+                size="small"
+                @click="goSalesIssueApprove"
+              >
+                去审核
+              </el-button>
+              <el-button
+                v-if="canApproveShip && row.approval_status === 'approved'"
+                link
+                type="danger"
+                size="small"
+                :loading="approvingId === row.id"
+                @click="onReverseApprove(row)"
+              >
+                反审
               </el-button>
             </template>
           </el-table-column>
@@ -149,6 +190,17 @@
     </template>
 
     <template #extra>
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
     <el-drawer v-model="drawerOpen" :title="drawerTitle" size="720px" destroy-on-close>
       <div v-loading="drawerLoading">
         <p v-if="drawerShipment" class="drawer-meta">
@@ -168,6 +220,7 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -179,14 +232,71 @@ import {
   fetchShipmentRecordBarcodes,
   fetchShipmentRecords,
   lookupShipmentRecord,
+  reverseApproveShipment,
   type PendingShipLabelJob,
   type ShipmentRecordLookup,
   type ShipmentRecordRow,
 } from '@/api/packing'
+import { isShipApprover } from '@/auth/access'
 import ShipFlowShell from '@/components/shipping/ShipFlowShell.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
+import { useAuthStore } from '@/stores/auth'
+const { canOps } = usePagePerms('ship-delivery')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'shipment_no', label: '批次号', prop: 'shipment_no', width: 170 },
+  { key: 'purchase_no', label: '订单号', prop: 'purchase_no', width: 140, tooltip: true },
+  { key: 'product_goods_no', label: '品号', prop: 'product_goods_no', width: 130, tooltip: true },
+  { key: 'product_goods_name', label: '品名', prop: 'product_goods_name', width: 120, tooltip: true },
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 100, tooltip: true },
+  { key: 'qty', label: '数量', prop: 'qty', width: 80, align: 'right' },
+  { key: 'ship_date', label: '出库日期', prop: 'ship_date', width: 110 },
+  { key: 'status', label: '状态', width: 90, align: 'center' },
+  { key: 'operator', label: '登记人', prop: 'operator', width: 100, tooltip: true },
+  { key: 'approved_by', label: '审核人', prop: 'approved_by', width: 100, tooltip: true },
+  { key: 'created_at', label: '创建时间', prop: 'created_at', width: 170, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'warehouse.shipment-records',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
+const canApproveShip = computed(() => isShipApprover(auth.user))
 const routeSoId = computed(() => {
   const n = Number(route.query.so_id || 0)
   return Number.isFinite(n) && n > 0 ? n : 0
@@ -196,8 +306,13 @@ const labelsLoading = ref(false)
 const lookupBusy = ref(false)
 const deletingScan = ref(false)
 const exportingId = ref<number | null>(null)
-const keyword = ref('')
-const status = ref('')
+const approvingId = ref<number | null>(null)
+const { q: keyword, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id'],
+    seedFromSoId: true,
+  })
+const status = ref(String(route.query.status || ''))
 const rows = ref<ShipmentRecordRow[]>([])
 const pendingLabels = ref<PendingShipLabelJob[]>([])
 const highlightId = ref<number | null>(null)
@@ -206,7 +321,7 @@ const matchedBarcode = ref('')
 const lookupDetail = ref<ShipmentRecordLookup | null>(null)
 
 const pendingLabelsShown = computed(() => {
-  const k = (keyword.value || String(route.query.q || '')).trim().toLowerCase()
+  const k = keyword.value.trim().toLowerCase()
   let list = pendingLabels.value
   if (k) {
     const hit = list.filter(
@@ -299,6 +414,10 @@ async function goSalesIssue() {
   })
 }
 
+function goSalesIssueApprove() {
+  void router.push({ path: '/shipping/issues', query: { pending_approve: '1' } })
+}
+
 async function goDelivery() {
   const q = handoffKeyword()
   const soId = Number(route.query.so_id || 0)
@@ -351,6 +470,7 @@ function rowClassName({ row }: { row: ShipmentRecordRow }) {
 }
 
 async function loadRows() {
+  await ensureInitialSeed()
   loading.value = true
   try {
     const data = await fetchShipmentRecords({
@@ -374,7 +494,17 @@ async function loadRows() {
   }
 }
 
+async function onClearSearch() {
+  keyword.value = ''
+  lookupDetail.value = null
+  matchedBarcode.value = ''
+  barcodeHint.value = ''
+  await syncRouteFromInput()
+  await loadRows()
+}
+
 async function onSearch() {
+  await syncRouteFromInput()
   const q = keyword.value.trim()
   lookupDetail.value = null
   if (q && !q.toUpperCase().startsWith('SH-') && q.length >= 5) {
@@ -435,6 +565,33 @@ async function onExport(row: ShipmentRecordRow) {
   }
 }
 
+async function onReverseApprove(row: ShipmentRecordRow) {
+  try {
+    await ElMessageBox.confirm(
+      `反审批次 ${row.shipment_no} 后回到待审核，不再计入已发货。`,
+      '反审发货确认',
+      { type: 'warning', confirmButtonText: '反审', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  approvingId.value = row.id
+  try {
+    const res = await reverseApproveShipment({ shipment_id: row.id })
+    ElMessage.success(res.message || '已反审')
+    await loadRows()
+    if (lookupDetail.value?.shipment?.id === row.id) {
+      lookupDetail.value = await lookupShipmentRecord(
+        lookupDetail.value.scan?.barcode || row.shipment_no,
+      )
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
+  } finally {
+    approvingId.value = null
+  }
+}
+
 async function onDeleteScan() {
   const code = matchedBarcode.value.trim() || keyword.value.trim()
   if (!code) {
@@ -467,38 +624,27 @@ async function onDeleteScan() {
 }
 
 async function syncFromRoute() {
-  const q = String(route.query.q || '').trim()
-  if (q) {
-    keyword.value = q
+  if (isSyncingFromInput()) return
+  await seedFromRoute()
+  if (keyword.value.trim()) {
     await onSearch()
     return
-  }
-  const sid = Number(route.query.so_id || 0)
-  if (sid > 0) {
-    try {
-      const { fetchSalesOrder } = await import('@/api/sales')
-      const so = await fetchSalesOrder(sid)
-      const no = (so.external_po_no || so.so_no || '').trim()
-      if (no) {
-        keyword.value = no
-        await onSearch()
-        return
-      }
-    } catch {
-      /* fall through */
-    }
   }
   await loadRows()
 }
 
 watch(
-  () => [route.query.q, route.query.so_id],
+  () => [route.query.q, route.query.so_id, route.query.status],
   () => {
+    const st = String(route.query.status || '')
+    if (st !== status.value) status.value = st
     void syncFromRoute()
   },
 )
 
 onMounted(() => {
+  const st = String(route.query.status || '')
+  if (st) status.value = st
   void syncFromRoute()
 })
 </script>

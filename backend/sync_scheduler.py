@@ -25,6 +25,7 @@ scheduler = BackgroundScheduler(executors=_SYNC_EXECUTORS, job_defaults=_SYNC_JO
 SRM_JOB_ID = "srm_sync"
 WAREHOUSE_JOB_ID = "warehouse_sync"
 AOI_JOB_ID = "aoi_sync"
+PRE_OVEN_AOI_JOB_ID = "pre_oven_aoi_sync"
 ICT_JOB_ID = "ict_sync"
 ATE_JOB_ID = "ate_sync"
 ENJIU_ATS_JOB_ID = "enjiu_ats_sync"
@@ -32,8 +33,14 @@ TTS_LASER_JOB_ID = "tts_laser_sync"
 DEVICE_RETENTION_JOB_ID = "device_data_retention"
 WANG123_LEGACY_JOB_ID = "wang123_legacy_sync"
 QA_MONTHLY_JOB_ID = "qa_monthly_sync"
+BARCODE_PRINT_JOB_ID = "barcode_print_sync"
+KUGUANWANG_SALES_JOB_ID = "kuguanwang_sales_sync"  # 兼容旧 id，注册时改挂日链路
+KUGUANWANG_DAILY_JOB_ID = "kuguanwang_daily_sync"
+PMC_AUTO_JOB_ID = "pmc_auto_processor"
 # 恩玖 ATS 相对菲利斯 ICT 错开，避免同秒抢盘/抢库
 ENJIU_ATS_OFFSET_SEC = 120
+# 条码打印相对其它 SMB 任务错开，避免同秒抢资材盘
+BARCODE_PRINT_OFFSET_SEC = 90
 
 
 def _env_truthy(name: str, default: str = "") -> bool:
@@ -146,6 +153,24 @@ def scheduled_aoi_sync():
         db.close()
 
 
+def scheduled_pre_oven_aoi_sync():
+    cfg = load_config()
+    pre = cfg.get("pre_oven_aoi") or {}
+    if not pre.get("auto_sync_enabled", False):
+        return
+    db = SessionLocal()
+    try:
+        from pre_oven_aoi_sync import sync_pre_oven_aoi_from_share
+
+        sync_pre_oven_aoi_from_share(db, force_all=False)
+        db.commit()
+    except Exception:
+        logger.exception("炉前 AOI 定时同步失败")
+        db.rollback()
+    finally:
+        db.close()
+
+
 def scheduled_ict_sync():
     cfg = load_config()
     ict = cfg.get("ict") or {}
@@ -218,6 +243,150 @@ def scheduled_enjiu_ats_sync():
         mark_enjiu_ats_sync_ran()
     except Exception:
         logger.exception("恩玖 ATS 定时同步失败")
+        db.rollback()
+    finally:
+        db.close()
+
+
+def scheduled_qa_monthly_sync():
+    cfg = load_config()
+    qa = cfg.get("qa_monthly") or {}
+    if not qa.get("auto_sync_enabled", False):
+        return
+    logger.info("品质月报定时同步开始")
+    db = SessionLocal()
+    try:
+        from qa_monthly_sync import sync_qa_monthly_from_share
+
+        summary = sync_qa_monthly_from_share(db, trigger="scheduler")
+        db.commit()
+        logger.info(
+            "品质月报定时同步完成：scanned=%s parsed=%s skipped=%s errors=%s",
+            summary.get("scanned"),
+            summary.get("parsed"),
+            summary.get("skipped"),
+            summary.get("errors"),
+        )
+    except Exception:
+        logger.exception("品质月报定时同步失败")
+        db.rollback()
+    finally:
+        db.close()
+
+
+def scheduled_kuguanwang_daily_sync():
+    """库管王日链路：启用 BOM → 销售增量(最新开单日) → 未绑行回绑。默认 07:00。
+
+    min_doc_date 配置仅作首次起点；本地已有库管王单后按 max(doc_date) 增量，不再每天从首次日期全量重扫。
+    """
+    cfg = load_config()
+    bom_cfg = cfg.get("kuguanwang_bom") or {}
+    sales_cfg = cfg.get("kuguanwang_sales") or {}
+    bom_on = bool(bom_cfg.get("auto_sync_enabled", False))
+    sales_on = bool(sales_cfg.get("auto_sync_enabled", False))
+    if not bom_on and not sales_on:
+        return
+
+    from kuguanwang_client import KuguanwangClient
+    from kuguanwang_master_sync import sync_boms
+    from kuguanwang_sales_sync import (
+        backfill_bom_customers_from_sales,
+        backfill_so_customer_codes,
+        rebind_unbound_sales_lines,
+        resolve_sales_sync_min_doc_date,
+        sync_sales_orders,
+    )
+
+    bootstrap_min = (sales_cfg.get("min_doc_date") or "2026-11-23").strip()[:10]
+    # 回绑仍用首次起点，避免「BOM 后到」的旧未绑行被增量窗口漏掉
+    rebind_min = bootstrap_min
+    summary: dict = {"bootstrap_min": bootstrap_min}
+    db = SessionLocal()
+    client = KuguanwangClient(timeout=180)
+    try:
+        if bom_on:
+            bom_result = sync_boms(
+                db,
+                client,
+                page_size=max(20, int(bom_cfg.get("page_size") or 100)),
+                max_pages=int(bom_cfg.get("max_pages") or 0),
+                with_details=bool(bom_cfg.get("with_details", True)),
+                commit_every=max(5, int(bom_cfg.get("commit_every") or 10)),
+            )
+            db.commit()
+            summary["boms"] = bom_result
+            logger.info("库管王 BOM 同步完成: %s", bom_result)
+
+        if sales_on:
+            floor = resolve_sales_sync_min_doc_date(
+                db,
+                bootstrap_min,
+                incremental=bool(sales_cfg.get("incremental", True)),
+            )
+            min_doc_date = floor["min_doc_date"]
+            summary["sales_floor"] = floor
+            logger.info(
+                "库管王销售增量起点 mode=%s min_doc_date=%s local_max=%s",
+                floor.get("mode"),
+                min_doc_date,
+                floor.get("local_max_doc_date") or "-",
+            )
+            sales_result = sync_sales_orders(
+                db,
+                client,
+                page_size=max(10, int(sales_cfg.get("page_size") or 50)),
+                with_details=bool(sales_cfg.get("with_details", True)),
+                min_doc_date=min_doc_date,
+            )
+            bf = backfill_bom_customers_from_sales(db)
+            cc = backfill_so_customer_codes(db)
+            db.commit()
+            sales_result["bom_backfill"] = bf
+            sales_result["customer_code_backfill"] = cc
+            sales_result["sync_mode"] = floor.get("mode")
+            summary["sales"] = sales_result
+            logger.info("库管王销售订单同步完成: %s", sales_result)
+
+        # BOM 或销售任一跑过都回绑，消化「BOM 后到」的未绑行
+        rebind = rebind_unbound_sales_lines(db, min_doc_date=rebind_min)
+        db.commit()
+        summary["rebind"] = rebind
+        logger.info("库管王日链路完成: %s", summary)
+    except Exception:
+        db.rollback()
+        logger.exception("库管王日链路同步失败")
+    finally:
+        db.close()
+        client.close()
+
+
+def scheduled_kuguanwang_sales_sync():
+    """兼容旧入口：转日链路。"""
+    scheduled_kuguanwang_daily_sync()
+
+
+def scheduled_barcode_print_sync():
+    cfg = load_config()
+    bp = cfg.get("barcode_print") or {}
+    if not bp.get("auto_sync_enabled", False):
+        return
+    logger.info("条码打印登记定时同步开始")
+    db = SessionLocal()
+    try:
+        from barcode_print_service import sync_barcode_print_from_share
+
+        root = (bp.get("root_path") or "").strip() or None
+        summary = sync_barcode_print_from_share(db, root=root)
+        db.commit()
+        logger.info(
+            "条码打印登记定时同步完成：files=%s upserted=%s ranges=%s errors=%s",
+            summary.get("files"),
+            summary.get("upserted"),
+            summary.get("ranges"),
+            summary.get("errors"),
+        )
+    except Exception:
+        logger.exception("条码打印登记定时同步失败")
         db.rollback()
     finally:
         db.close()
@@ -332,6 +501,22 @@ def reload_scheduler() -> None:
         scheduler.remove_job(AOI_JOB_ID)
         logger.info("AOI 定时同步已关闭")
 
+    pre_oven = cfg.get("pre_oven_aoi") or {}
+    if pre_oven.get("auto_sync_enabled", False):
+        pre_interval = int(pre_oven.get("sync_interval_minutes") or 5)
+        scheduler.add_job(
+            _wrap_job("pre_oven_aoi", scheduled_pre_oven_aoi_sync),
+            "interval",
+            minutes=max(1, pre_interval),
+            id=PRE_OVEN_AOI_JOB_ID,
+            replace_existing=True,
+            next_run_time=warmup_at,
+        )
+        logger.info("炉前 AOI 定时同步已重载，间隔 %s 分钟", pre_interval)
+    elif scheduler.get_job(PRE_OVEN_AOI_JOB_ID):
+        scheduler.remove_job(PRE_OVEN_AOI_JOB_ID)
+        logger.info("炉前 AOI 定时同步已关闭")
+
     ict = cfg.get("ict") or {}
     if ict.get("auto_sync_enabled", False):
         ict_interval = max(1, int(ict.get("sync_interval_minutes") or 10))
@@ -422,6 +607,76 @@ def reload_scheduler() -> None:
         scheduler.remove_job(TTS_LASER_JOB_ID)
         logger.info("TTS 镭雕定时同步已关闭")
 
+    bp = cfg.get("barcode_print") or {}
+    if bp.get("auto_sync_enabled", False):
+        from datetime import timedelta
+
+        bp_interval = max(5, int(bp.get("sync_interval_minutes") or 30))
+        bp_start = warmup_at + timedelta(seconds=BARCODE_PRINT_OFFSET_SEC)
+        scheduler.add_job(
+            _wrap_job("barcode_print", scheduled_barcode_print_sync),
+            "interval",
+            minutes=bp_interval,
+            id=BARCODE_PRINT_JOB_ID,
+            replace_existing=True,
+            next_run_time=bp_start,
+        )
+        logger.info(
+            "条码打印登记定时同步已重载，间隔 %s 分钟，相对其它任务错开 %ss",
+            bp_interval,
+            BARCODE_PRINT_OFFSET_SEC,
+        )
+    elif scheduler.get_job(BARCODE_PRINT_JOB_ID):
+        scheduler.remove_job(BARCODE_PRINT_JOB_ID)
+        logger.info("条码打印登记定时同步已关闭")
+
+    # 与 srm_config.json qa_monthly.auto_sync_enabled 对齐：开启才注册，关闭则卸掉
+    qa = cfg.get("qa_monthly") or {}
+    if qa.get("auto_sync_enabled", False):
+        qa_interval = max(1, int(qa.get("sync_interval_minutes") or 5))
+        scheduler.add_job(
+            _wrap_job("qa_monthly", scheduled_qa_monthly_sync),
+            "interval",
+            minutes=qa_interval,
+            id=QA_MONTHLY_JOB_ID,
+            replace_existing=True,
+            next_run_time=warmup_at,
+        )
+        logger.info("品质月报定时同步已重载，间隔 %s 分钟", qa_interval)
+    elif scheduler.get_job(QA_MONTHLY_JOB_ID):
+        scheduler.remove_job(QA_MONTHLY_JOB_ID)
+        logger.info("品质月报定时同步已关闭")
+
+    kgw_sales = cfg.get("kuguanwang_sales") or {}
+    kgw_bom = cfg.get("kuguanwang_bom") or {}
+    kgw_daily_on = bool(kgw_sales.get("auto_sync_enabled", False) or kgw_bom.get("auto_sync_enabled", False))
+    if kgw_daily_on:
+        kgw_hour = int(kgw_sales.get("sync_daily_hour", 7))
+        kgw_minute = int(kgw_sales.get("sync_daily_minute", 0))
+        scheduler.add_job(
+            _wrap_job("kuguanwang_daily", scheduled_kuguanwang_daily_sync),
+            CronTrigger(hour=kgw_hour, minute=kgw_minute, timezone="Asia/Shanghai"),
+            id=KUGUANWANG_DAILY_JOB_ID,
+            replace_existing=True,
+        )
+        # 卸掉旧销售单任务 id，避免与日链路叠跑
+        if scheduler.get_job(KUGUANWANG_SALES_JOB_ID):
+            scheduler.remove_job(KUGUANWANG_SALES_JOB_ID)
+        logger.info(
+            "库管王日链路已重载，每天 %02d:%02d（BOM→销售增量→回绑，bootstrap=%s incremental=%s bom=%s sales=%s）",
+            kgw_hour,
+            kgw_minute,
+            (kgw_sales.get("min_doc_date") or "2026-11-23"),
+            bool(kgw_sales.get("incremental", True)),
+            bool(kgw_bom.get("auto_sync_enabled", False)),
+            bool(kgw_sales.get("auto_sync_enabled", False)),
+        )
+    else:
+        for jid in (KUGUANWANG_DAILY_JOB_ID, KUGUANWANG_SALES_JOB_ID):
+            if scheduler.get_job(jid):
+                scheduler.remove_job(jid)
+        logger.info("库管王日链路定时同步已关闭")
+
     scheduler.add_job(
         _wrap_job("device_retention", scheduled_device_data_retention),
         CronTrigger(hour=3, minute=20, timezone="Asia/Shanghai"),
@@ -429,6 +684,32 @@ def reload_scheduler() -> None:
         replace_existing=True,
     )
     logger.info("设备数据保留清理已重载，每天 03:20（Asia/Shanghai）")
+
+    # PMC 指挥台自动处理：开关在 app_settings，任务内自检 enabled
+    try:
+        from pmc_auto_service import get_auto_settings, scheduled_pmc_auto_tick
+
+        db_auto = SessionLocal()
+        try:
+            auto_cfg = get_auto_settings(db_auto)
+        finally:
+            db_auto.close()
+        auto_minutes = max(1, min(60, int(auto_cfg.get("tick_minutes") or 3)))
+        scheduler.add_job(
+            _wrap_job("pmc_auto", scheduled_pmc_auto_tick),
+            "interval",
+            minutes=auto_minutes,
+            id=PMC_AUTO_JOB_ID,
+            replace_existing=True,
+            next_run_time=warmup_at,
+        )
+        logger.info(
+            "PMC自动处理已重载，间隔 %s 分钟（enabled=%s）",
+            auto_minutes,
+            bool(auto_cfg.get("enabled")),
+        )
+    except Exception:
+        logger.exception("PMC自动处理任务注册失败")
 
     if not scheduler.running:
         scheduler.start()

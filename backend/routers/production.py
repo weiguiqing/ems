@@ -25,6 +25,7 @@ from production_service import (
     dept_receive_material_doc,
     dept_unreceive_material_doc,
     post_material_doc,
+    preview_one_click_transfer,
     receive_material_doc,
     create_fg_from_qa,
     create_material_doc,
@@ -218,6 +219,7 @@ def api_dispatch_from_plan(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_prod),
 ):
+    deny_unless_action(principal, "prd-process", "add")
     from models import ProductionPlan
 
     try:
@@ -258,6 +260,7 @@ def api_get_dispatch(did: int, db: Session = Depends(get_db), _: AuthPrincipal =
 def api_confirm_dispatch(
     did: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_prod)
 ):
+    deny_unless_action(principal, "prd-process", "audit", "edit")
     try:
         confirm_dispatch(db, did, user=principal.username)
         db.commit()
@@ -317,9 +320,10 @@ def _mo_uses_work_line(db: Session, line_no: str) -> bool:
 def api_update_work_line(
     body: WorkLineUpdateIn,
     db: Session = Depends(get_db),
-    _: AuthPrincipal = Depends(require_prod),
+    principal: AuthPrincipal = Depends(require_prod),
 ):
     """修改线体基本信息（名称/类型；无加工单时可改编号）。"""
+    deny_unless_action(principal, "prd-process", "edit")
     from mrs_master_service import update_prod_line
 
     key = (body.line_no or "").strip()
@@ -345,9 +349,10 @@ def api_update_work_line(
 def api_delete_work_line(
     body: WorkLineDeleteIn,
     db: Session = Depends(get_db),
-    _: AuthPrincipal = Depends(require_prod),
+    principal: AuthPrincipal = Depends(require_prod),
 ):
     """删除（停用）线体：有未作废加工单时禁止；未排线不可删。"""
+    deny_unless_action(principal, "prd-process", "delete")
     from mrs_master_service import soft_delete_prod_line
 
     key = (body.line_no or "").strip()
@@ -394,6 +399,7 @@ def api_list_mo(
 
 @router.post("/orders")
 def api_create_mo(body: MoIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_prod)):
+    deny_unless_action(principal, "prd-process", "add")
     try:
         row = create_mo(db, _dump(body), user=principal.username)
         db.commit()
@@ -435,6 +441,7 @@ def api_mo_pick_preview(mo_id: int, db: Session = Depends(get_db), _: AuthPrinci
 def api_mo_status(
     mo_id: int, body: StatusIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_prod)
 ):
+    deny_unless_action(principal, "prd-process", "edit", "audit", "unaudit")
     try:
         row = set_mo_status(db, mo_id, body.status, user=principal.username)
         db.commit()
@@ -458,6 +465,7 @@ def api_from_plan_preview(
 def api_from_plan(
     plan_id: int, body: FromPlanIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_prod)
 ):
+    deny_unless_action(principal, "prd-process", "add")
     try:
         line_payload = None
         if body.lines:
@@ -487,6 +495,7 @@ def api_from_plan(
 def api_barcode(
     mo_id: int, body: BarcodeIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_prod)
 ):
+    deny_unless_action(principal, "prd-process", "edit", "add")
     try:
         row = register_barcode(db, mo_id, body.barcode, user=principal.username, remark=body.remark)
         db.commit()
@@ -552,20 +561,99 @@ def api_create_mat(
 def api_list_mat(
     kind: str = Query(""),
     mo_id: Optional[int] = None,
+    ensure: bool = Query(False, description="true=补齐缺失发料草稿；默认只读列表"),
+    ensure_full: bool = Query(False, description="true=全量裁行/分批重算（慢）；默认 light"),
+    with_lines: bool = Query(False, description="true=附带行明细；默认只行数/料号摘要"),
+    include_confirmed: Optional[bool] = Query(None),
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_prod),
 ):
-    try:
-        ensure_open_issue_plans(db, user=principal.username)
-        db.commit()
-    except Exception:
-        db.rollback()
-    items = []
-    for r in list_material_docs(db, kind=kind, mo_id=mo_id):
-        _, lines = get_material_doc(db, r.id)
-        items.append(material_doc_to_dict(r, lines))
+    """发料计划列表。
+
+    默认轻载：不跑全库补单、不逐张拉明细（避免首屏转圈）。
+    点「刷新」传 ensure=1 才补齐缺失 SMT/DIP 草稿（light）；明细在打开单据时再拉。
+    """
+    if ensure:
+        try:
+            ensure_open_issue_plans(
+                db,
+                user=principal.username,
+                mode="full" if ensure_full else "light",
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+
+    from collections import defaultdict
+
+    from models import ProdMaterialLine
+    from sqlalchemy import func
+
+    rows = list_material_docs(
+        db,
+        kind=kind,
+        mo_id=mo_id,
+        include_confirmed=include_confirmed,
+    )
+    doc_ids = [int(r.id) for r in rows]
+    line_counts: dict[int, int] = {}
+    codes_by_doc: dict[int, list[str]] = defaultdict(list)
+    lines_by_doc: dict[int, list] = defaultdict(list)
+
+    if doc_ids:
+        for doc_id, cnt in (
+            db.query(ProdMaterialLine.doc_id, func.count(ProdMaterialLine.id))
+            .filter(ProdMaterialLine.doc_id.in_(doc_ids))
+            .group_by(ProdMaterialLine.doc_id)
+            .all()
+        ):
+            line_counts[int(doc_id)] = int(cnt or 0)
+
+        if with_lines:
+            for ln in (
+                db.query(ProdMaterialLine)
+                .filter(ProdMaterialLine.doc_id.in_(doc_ids))
+                .order_by(ProdMaterialLine.id.asc())
+                .all()
+            ):
+                lines_by_doc[int(ln.doc_id)].append(ln)
+        else:
+            # 搜索用料号摘要（不全量展开明细）
+            for doc_id, code in (
+                db.query(ProdMaterialLine.doc_id, ProdMaterialLine.material_code)
+                .filter(ProdMaterialLine.doc_id.in_(doc_ids))
+                .all()
+            ):
+                c = (code or "").strip()
+                if not c:
+                    continue
+                bucket = codes_by_doc[int(doc_id)]
+                if c not in bucket and len(bucket) < 80:
+                    bucket.append(c)
+
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        rid = int(r.id)
+        if with_lines:
+            d = material_doc_to_dict(r, lines_by_doc.get(rid, []), resolve_mo=False)
+        else:
+            d = material_doc_to_dict(r, None, resolve_mo=False)
+            d["lines"] = []
+            d["material_codes"] = codes_by_doc.get(rid, [])
+        d["line_count"] = line_counts.get(rid, len(d.get("lines") or []))
+        # 列表不跑 progress_for_mo（含已入线边时上百工单会卡死超时）；打开单张再算下一工序
+        d["next_path"] = ""
+        d["next_label"] = ""
+        items.append(d)
+
     fill_issue_line_profiles(db, items)
-    attach_next_station(db, items)
+    try:
+        from pmc_beat_service import attach_pmc_beat, sort_items_by_pmc_beat
+
+        attach_pmc_beat(db, items)
+        items = sort_items_by_pmc_beat(items)
+    except Exception:
+        pass
     return {"items": items}
 
 
@@ -716,6 +804,25 @@ def api_post_mat(doc_id: int, db: Session = Depends(get_db), principal: AuthPrin
         return data
     except ValueError as e:
         db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/materials/{doc_id}/one-click-preview")
+def api_one_click_preview(
+    doc_id: int,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_prod),
+):
+    """一键调拨预览：按主仓可发量建议实发。"""
+    if not (
+        principal.has_action("prd-pick", "edit")
+        or principal.has_action("prd-pick", "ops")
+        or principal.role in ("admin", "pmc", "production", "floor", "warehouse")
+    ):
+        raise HTTPException(status_code=403, detail="无发料调拨权限")
+    try:
+        return preview_one_click_transfer(db, doc_id)
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
@@ -979,7 +1086,7 @@ def api_battlefield_roster(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_prod),
 ):
-    deny_unless_action(principal, "prd-battlefield", "edit")
+    deny_unless_action(principal, "prd-floor", "edit")
     from battlefield_service import save_roster
 
     try:
@@ -1005,7 +1112,7 @@ def api_battlefield_roster_seed(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_prod),
 ):
-    deny_unless_action(principal, "prd-battlefield", "edit")
+    deny_unless_action(principal, "prd-floor", "edit")
     from battlefield_service import seed_roster_from_hr
 
     try:
@@ -1030,7 +1137,7 @@ def api_battlefield_open_stop(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_prod),
 ):
-    deny_unless_action(principal, "prd-battlefield", "edit")
+    deny_unless_action(principal, "prd-floor", "edit")
     from battlefield_service import open_stop
 
     try:
@@ -1056,7 +1163,7 @@ def api_battlefield_release_stop(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_prod),
 ):
-    deny_unless_action(principal, "prd-battlefield", "edit")
+    deny_unless_action(principal, "prd-floor", "edit")
     from battlefield_service import release_stop
 
     try:

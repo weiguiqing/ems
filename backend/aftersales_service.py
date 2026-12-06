@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from doc_number import next_doc_number
 from models import (
+    ArReceivableStub,
     ComplaintDoc,
     DeliveryNote,
     ErpSalesOrder,
@@ -17,6 +18,7 @@ from models import (
     SalesReturn,
     SalesReturnLine,
     SampleLoan,
+    StockInRecord,
     WarehouseMaterial,
 )
 from warehouse_service import record_inbound
@@ -264,10 +266,54 @@ def create_return_from_delivery(db: Session, delivery_id: int, *, user: str) -> 
     return row
 
 
+def _ar_stub_for_return(db: Session, row: SalesReturn) -> ArReceivableStub | None:
+    """按退货关联的发货单找未作废应收。"""
+    deli_id = int(row.delivery_id or 0)
+    if deli_id <= 0 and row.issue_id:
+        d = (
+            db.query(DeliveryNote)
+            .filter(
+                DeliveryNote.issue_id == int(row.issue_id),
+                DeliveryNote.status == "confirmed",
+            )
+            .order_by(DeliveryNote.id.desc())
+            .first()
+        )
+        if d:
+            deli_id = int(d.id)
+    if deli_id <= 0:
+        return None
+    return (
+        db.query(ArReceivableStub)
+        .filter(
+            ArReceivableStub.source_type == "delivery_note",
+            ArReceivableStub.source_id == deli_id,
+            ArReceivableStub.status != "void",
+        )
+        .order_by(ArReceivableStub.id.desc())
+        .first()
+    )
+
+
 def confirm_return(db: Session, rid: int, *, user: str) -> SalesReturn:
     row, lines = get_return(db, rid)
     if row.status != "draft":
         raise ValueError(f"退货单状态 {row.status} 不可确认")
+    credit = round(sum(float(ln.qty or 0) * float(ln.unit_price or 0) for ln in lines), 4)
+    stub = _ar_stub_for_return(db, row)
+    if stub and credit > 1e-9:
+        from finance_service import _sync_ar_status
+
+        new_amt = round(max(0.0, float(stub.amount or 0) - credit), 4)
+        settled = round(float(getattr(stub, "settled_amount", 0) or 0), 4)
+        if settled > new_amt + 1e-9:
+            raise ValueError(
+                f"原发货应收已核销 {settled:g}，退货冲减后金额应为 {new_amt:g}，"
+                "请先做贷项/冲销收款后再确认退货"
+            )
+        stub.amount = new_amt
+        stub.remark = ((stub.remark or "") + f" · 销退冲减 {row.return_no} -{credit:g}").strip(" ·")
+        _sync_ar_status(stub)
     for ln in lines:
         qty = float(ln.qty or 0)
         if qty <= 0:
@@ -303,6 +349,143 @@ def confirm_return(db: Session, rid: int, *, user: str) -> SalesReturn:
             if any_open:
                 so.status = "partial_shipped" if any(float(ln.shipped_qty or 0) > 0 for ln in so_lines) else "executing"
                 _touch(so)
+    db.flush()
+    return row
+
+
+def reverse_return_branch(db: Session, rid: int, *, user: str = "") -> SalesReturn:
+    """反审销退分流：撤回补发/返工/IQC/补货下游，branch 回 none。销退本身仍保持已确认。"""
+    from models import OutsourceInspect, OutsourceOrder, ProductionOrder, ProdMaterialDoc
+    from outsource_service import reverse_inspect, set_ww_status
+    from shipping_service import reverse_delivery, reverse_issue, void_delivery, void_issue
+
+    row, _ = get_return(db, rid)
+    if row.status != "confirmed":
+        raise ValueError(f"退货单状态 {row.status} 不可反审分流")
+    branch = (row.branch or "none").strip() or "none"
+    if branch in ("none", ""):
+        raise ValueError("未分流，无需反审分流")
+
+    if branch == "reissue":
+        if row.reissue_delivery_id:
+            deli_id = int(row.reissue_delivery_id)
+            reverse_delivery(db, deli_id, user=user)
+            void_delivery(db, deli_id, user=user)
+            row.reissue_delivery_id = None
+        if row.reissue_issue_id:
+            issue_id = int(row.reissue_issue_id)
+            reverse_issue(db, issue_id, user=user)
+            void_issue(db, issue_id, user=user)
+            row.reissue_issue_id = None
+    elif branch in ("rework", "replenish"):
+        mo_id = int(row.replenish_mo_id or row.flow_doc_id or 0)
+        if mo_id:
+            posted = (
+                db.query(ProdMaterialDoc)
+                .filter(
+                    ProdMaterialDoc.mo_id == mo_id,
+                    ProdMaterialDoc.status.in_(("confirmed", "audited", "received")),
+                )
+                .first()
+            )
+            if posted:
+                raise ValueError(f"工单已有领料/发料 {posted.doc_no}，请先反审后再撤分流")
+            mo = db.query(ProductionOrder).filter(ProductionOrder.id == mo_id).first()
+            if mo and (mo.status or "") not in ("void",):
+                if (mo.status or "") not in ("draft", "released"):
+                    raise ValueError(f"工单状态 {mo.status} 已推进，不能撤分流")
+                mo.status = "void"
+                _touch(mo)
+        row.replenish_mo_id = None
+    elif branch == "iqc":
+        insp_id = int(row.flow_doc_id or 0)
+        if insp_id:
+            insp = db.query(OutsourceInspect).filter(OutsourceInspect.id == insp_id).first()
+            if insp:
+                st = (insp.status or "").strip()
+                if st == "judged":
+                    reverse_inspect(db, insp.id, user=user)
+                    insp = db.query(OutsourceInspect).filter(OutsourceInspect.id == insp_id).first()
+                if insp and (insp.status or "") == "draft":
+                    insp.status = "void"
+                    _touch(insp)
+                    ww = db.query(OutsourceOrder).filter(OutsourceOrder.id == int(insp.ww_id or 0)).first()
+                    if ww and (ww.status or "") in ("confirmed", "draft"):
+                        set_ww_status(db, ww.id, "void", user=user)
+                elif insp and (insp.status or "") not in ("void", "draft"):
+                    raise ValueError(f"送检单状态 {insp.status}，请先处理下游后再反审分流")
+    else:
+        raise ValueError(f"未知分流 {branch}，不能反审")
+
+    row.branch = "none"
+    row.flow_doc_id = None
+    row.flow_doc_no = ""
+    row.remark = ((row.remark or "") + f" · 分流反审 {user}").strip(" ·")
+    _touch(row)
+    db.flush()
+    return row
+
+
+def reverse_return(db: Session, rid: int, *, user: str) -> SalesReturn:
+    """反审销退：回滚库存/应收冲减/订单已发退货量，单据回草稿。已分流(补发/返工/IQC)不可反审。"""
+    from warehouse_service import _append_ledger
+
+    row, lines = get_return(db, rid)
+    if row.status != "confirmed":
+        raise ValueError(f"退货单状态 {row.status} 不可反审，仅已确认可反审")
+    if (row.branch or "none") not in ("none", ""):
+        raise ValueError(f"已分流 {row.branch}，请先反审分流后再反审销退")
+    credit = round(sum(float(ln.qty or 0) * float(ln.unit_price or 0) for ln in lines), 4)
+    stub = _ar_stub_for_return(db, row)
+    if stub and credit > 1e-9:
+        from finance_service import _sync_ar_status
+
+        stub.amount = round(float(stub.amount or 0) + credit, 4)
+        stub.remark = ((stub.remark or "") + f" · 销退反审恢复 {row.return_no} +{credit:g}").strip(" ·")
+        _sync_ar_status(stub)
+    for ln in lines:
+        qty = float(ln.qty or 0)
+        if qty <= 0:
+            continue
+        mat = _get_or_create_mat(
+            db, owner=row.stock_owner or "internal", code=ln.material_code, name=ln.material_name
+        )
+        avail = round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
+        if qty > avail + 1e-9:
+            raise ValueError(f"{ln.material_code} 可用不足（{avail:g}），退货料可能已领走，不能反审")
+        mat.qty = round(float(mat.qty or 0) - qty, 4)
+        mat.updated_at = _now()
+        _append_ledger(
+            db,
+            mat,
+            "customer_return_reverse",
+            -qty,
+            ref_no=row.return_no,
+            operator=user,
+            remark=f"销售退货反审 {row.return_no}",
+        )
+        if ln.so_line_id:
+            sln = db.query(ErpSalesOrderLine).filter(ErpSalesOrderLine.id == ln.so_line_id).first()
+            if sln:
+                sln.shipped_qty = round(float(sln.shipped_qty or 0) + qty, 4)
+                sln.return_qty = max(0.0, round(float(getattr(sln, "return_qty", 0) or 0) - qty, 4))
+    # 作废确认时写入的 customer_return 入库流水，避免孤儿已审行
+    for sir in (
+        db.query(StockInRecord)
+        .filter(
+            StockInRecord.receipt_no == row.return_no,
+            StockInRecord.source == "customer_return",
+            StockInRecord.status == "approved",
+        )
+        .all()
+    ):
+        sir.status = "rejected"
+        sir.remark = ((sir.remark or "") + f" · 销退反审 {user}").strip(" ·")
+    row.status = "draft"
+    row.confirmed_by = ""
+    row.confirmed_at = None
+    row.defect_kind = ""
+    _touch(row)
     db.flush()
     return row
 
@@ -484,6 +667,8 @@ def branch_replenish(db: Session, rid: int, *, user: str) -> SalesReturn:
 
 
 def return_loan(db: Session, lid: int, *, user: str, restock: bool = True) -> SampleLoan:
+    from warehouse_service import _append_ledger
+
     row = db.query(SampleLoan).filter(SampleLoan.id == lid).first()
     if not row:
         raise ValueError("借样单不存在")
@@ -493,13 +678,73 @@ def return_loan(db: Session, lid: int, *, user: str, restock: bool = True) -> Sa
     row.returned_at = _now().strftime("%Y-%m-%d")
     _touch(row)
     if restock and row.product_code:
+        # 只改结存+ledger，不写 customer_return 入库流水（避免与销退混、也无物料页二次反审）
         mat = _get_or_create_mat(db, owner="internal", code=row.product_code, name=row.product_name)
         qty = float(row.qty or 1)
         mat.qty = round(float(mat.qty or 0) + qty, 4)
         mat.updated_at = _now()
-        record_inbound(
-            db, mat, qty, "customer_return", operator=user, remark=f"借样还入 {row.loan_no}", ref_no=row.loan_no
+        _append_ledger(
+            db,
+            mat,
+            "sample_loan_return",
+            qty,
+            ref_no=row.loan_no,
+            operator=user,
+            remark=f"借样还入 {row.loan_no}",
         )
+        row.remark = ((row.remark or "") + " · restocked").strip(" ·")
+    db.flush()
+    return row
+
+
+def reverse_loan_return(db: Session, lid: int, *, user: str) -> SampleLoan:
+    """反审借样还入：扣回还入库存（若曾回库），状态回借出中。已转销售不可反审。"""
+    from warehouse_service import _append_ledger
+
+    row = db.query(SampleLoan).filter(SampleLoan.id == lid).first()
+    if not row:
+        raise ValueError("借样单不存在")
+    if row.status != "returned":
+        raise ValueError(f"借样状态 {row.status} 不可反审还入，仅已还入可反审")
+    if row.converted_so_id:
+        raise ValueError("已转销售，不能反审还入")
+    restocked = "restocked" in (row.remark or "") or bool(
+        db.query(StockInRecord)
+        .filter(StockInRecord.receipt_no == row.loan_no, StockInRecord.status == "approved")
+        .first()
+    )
+    if restocked and row.product_code:
+        mat = _get_or_create_mat(db, owner="internal", code=row.product_code, name=row.product_name)
+        qty = float(row.qty or 1)
+        avail = round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
+        if qty > avail + 1e-9:
+            raise ValueError(f"{row.product_code} 可用不足（{avail:g}），还入料可能已领走，不能反审")
+        mat.qty = round(float(mat.qty or 0) - qty, 4)
+        mat.updated_at = _now()
+        _append_ledger(
+            db,
+            mat,
+            "sample_loan_return_reverse",
+            -qty,
+            ref_no=row.loan_no,
+            operator=user,
+            remark=f"借样还入反审 {row.loan_no}",
+        )
+        for sir in (
+            db.query(StockInRecord)
+            .filter(
+                StockInRecord.receipt_no == row.loan_no,
+                StockInRecord.status == "approved",
+            )
+            .all()
+        ):
+            sir.status = "rejected"
+            sir.remark = ((sir.remark or "") + f" · 借样还入反审 {user}").strip(" ·")
+        if "restocked" in (row.remark or ""):
+            row.remark = (row.remark or "").replace(" · restocked", "").replace("restocked", "").strip(" ·")
+    row.status = "lent"
+    row.returned_at = ""
+    _touch(row)
     db.flush()
     return row
 

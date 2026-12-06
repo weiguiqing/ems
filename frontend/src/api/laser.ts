@@ -55,8 +55,11 @@ export interface OrderBoardSummary {
     side?: string | null
     result: string
     ori_result?: string | null
+    manual_result?: string | null
     machine?: string | null
     site_no?: string | null
+    operator_no?: string | null
+    operator_name?: string | null
     line_name?: string | null
     part_sn?: string | null
     track_name?: string | null
@@ -74,6 +77,12 @@ export interface OrderBoardSummary {
     defect_phenomenon?: string | null
     /** 位号+现象配对，如 U8 连锡；U6 反向 */
     defect_pairs?: string | null
+    /** 结构化不良明细（弹窗列表） */
+    defect_items?: Array<{
+      refdes?: string
+      part_type?: string
+      phenomenon?: string
+    }> | null
     tested_at?: string | null
     source_file?: string | null
   }>
@@ -183,15 +192,61 @@ export interface OrderPreOvenAoiSummary {
   model_code?: string
   items: Array<{
     barcode: string
+    prod_no?: string | null
     model_code?: string | null
+    program_name?: string | null
     result: string
+    ori_result?: string | null
     side?: string | null
     laser_date?: string | null
     seq?: number | null
     tested_at?: string | null
     machine?: string | null
+    site_no?: string | null
     fail_summary?: string | null
+    fail_reason?: string | null
+    defect_pairs?: string | null
+    defect_items?: Array<{
+      refdes?: string
+      part_type?: string
+      phenomenon?: string
+    }> | null
     fail_kind?: string | null
+    source_file?: string | null
+  }>
+}
+
+export interface OrderPostOvenAoiSummary {
+  purchase_no: string
+  total: number
+  pass_count: number
+  fail_count: number
+  unknown_count: number
+  items_limit?: number
+  items_truncated?: boolean
+  result_filter?: string
+  model_code?: string
+  items: Array<{
+    barcode: string
+    prod_no?: string | null
+    model_code?: string | null
+    program_name?: string | null
+    result: string
+    ori_result?: string | null
+    manual_result?: string | null
+    side?: string | null
+    machine?: string | null
+    site_no?: string | null
+    defect_pairs?: string | null
+    defect_summary?: string | null
+    defect_phenomenon?: string | null
+    defect_items?: Array<{
+      refdes?: string
+      part_type?: string
+      phenomenon?: string
+    }> | null
+    aoi_remark?: string | null
+    tested_at?: string | null
   }>
 }
 
@@ -199,12 +254,26 @@ export async function fetchOrderBoards(
   purchaseNo: string,
   customerId = '',
   keyword = '',
-  opts: { result?: string; includeItems?: boolean; limit?: number } = {},
+  opts: {
+    result?: string
+    side?: string
+    modelCode?: string
+    line_key?: string
+    batch_pur_qty?: number
+    includeItems?: boolean
+    limit?: number
+  } = {},
 ) {
   const q = new URLSearchParams()
   if (customerId) q.set('customer_id', customerId)
   if (keyword) q.set('keyword', keyword)
   if (opts.result) q.set('result', opts.result)
+  if (opts.side) q.set('side', opts.side)
+  if (opts.modelCode) q.set('model_code', opts.modelCode)
+  if (opts.line_key) q.set('line_key', opts.line_key)
+  if (opts.batch_pur_qty != null && Number(opts.batch_pur_qty) > 0) {
+    q.set('batch_pur_qty', String(opts.batch_pur_qty))
+  }
   q.set('include_items', opts.includeItems === false ? 'false' : 'true')
   if (opts.limit) q.set('limit', String(opts.limit))
   return apiFetch<OrderBoardSummary>(
@@ -288,6 +357,30 @@ export async function fetchOrderPreOvenAoiBoards(
   )
 }
 
+export async function fetchOrderPostOvenAoiBoards(
+  purchaseNo: string,
+  customerId = '',
+  keyword = '',
+  opts: {
+    result?: string
+    includeItems?: boolean
+    limit?: number
+    modelCode?: string
+  } = {},
+) {
+  const q = new URLSearchParams()
+  if (customerId) q.set('customer_id', customerId)
+  if (opts.modelCode) q.set('model_code', opts.modelCode)
+  if (keyword) q.set('keyword', keyword)
+  if (opts.result) q.set('result', opts.result)
+  q.set('include_items', opts.includeItems === false ? 'false' : 'true')
+  if (opts.limit) q.set('limit', String(opts.limit))
+  return apiFetch<OrderPostOvenAoiSummary>(
+    `/laser/orders/${encodeURIComponent(purchaseNo)}/post-oven-aoi-boards?${q}`,
+    { timeoutMs: 60000 },
+  )
+}
+
 export interface OrderAteBoardSummary {
   purchase_no: string
   total: number
@@ -309,7 +402,10 @@ export interface OrderAteBoardSummary {
     duration?: string | null
     source_folder?: string | null
     source_file?: string | null
+    source?: string | null
   }>
+  machine_count?: number
+  process_scan_count?: number
 }
 
 export interface AteReportDetail {
@@ -345,7 +441,12 @@ export async function fetchOrderAteBoards(
   purchaseNo: string,
   customerId = '',
   keyword = '',
-  opts: { result?: string; includeItems?: boolean; limit?: number } = {},
+  opts: {
+    result?: string
+    includeItems?: boolean
+    limit?: number
+    kind?: 'ate' | 'assy_fct' | 'assy_aging'
+  } = {},
 ) {
   const q = new URLSearchParams()
   if (customerId) q.set('customer_id', customerId)
@@ -353,6 +454,7 @@ export async function fetchOrderAteBoards(
   if (opts.result) q.set('result', opts.result)
   q.set('include_items', opts.includeItems === false ? 'false' : 'true')
   if (opts.limit) q.set('limit', String(opts.limit))
+  q.set('kind', opts.kind || 'ate')
   return apiFetch<OrderAteBoardSummary>(
     `/laser/orders/${encodeURIComponent(purchaseNo)}/ate-boards?${q}`,
   )
@@ -360,6 +462,59 @@ export async function fetchOrderAteBoards(
 
 export async function fetchAteReport(id: number) {
   return apiFetch<AteReportDetail>(`/laser/ate/reports/${id}`)
+}
+
+async function downloadAteExport(url: string, fallbackName: string) {
+  const token = localStorage.getItem('ems_auth_token') ?? ''
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: token ? { 'X-Auth-Token': token } : {},
+    cache: 'no-store',
+  })
+  if (!res.ok) {
+    let msg = '导出 ATE 报告失败'
+    try {
+      const j = await res.json()
+      msg = j.detail || j.message || msg
+    } catch {
+      /* ignore */
+    }
+    throw new Error(typeof msg === 'string' ? msg : '导出 ATE 报告失败')
+  }
+  const disposition = res.headers.get('Content-Disposition') || ''
+  const star = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+  const plain = disposition.match(/filename="?([^";]+)"?/i)
+  const filename = star
+    ? decodeURIComponent(star[1])
+    : plain
+      ? decodeURIComponent(plain[1])
+      : fallbackName
+  const blob = await res.blob()
+  return { blob, filename }
+}
+
+/** 单份 ATE 报告导出（一码一份 xlsx） */
+export async function exportAteReportExcel(reportId: number) {
+  return downloadAteExport(
+    `/api/laser/ate/reports/${reportId}/export`,
+    `ATE报告_${reportId}.xlsx`,
+  )
+}
+
+/** 整批导出本单 ATE 报告：每码一份 xlsx 打成 zip；可跟列表同样的关键字/结果过滤 */
+export async function exportOrderAteReportsZip(
+  purchaseNo: string,
+  opts: { keyword?: string; result?: string; limit?: number } = {},
+) {
+  const q = new URLSearchParams()
+  if (opts.keyword) q.set('keyword', opts.keyword)
+  if (opts.result) q.set('result', opts.result)
+  if (opts.limit) q.set('limit', String(opts.limit))
+  const qs = q.toString()
+  return downloadAteExport(
+    `/api/laser/orders/${encodeURIComponent(purchaseNo)}/ate-reports-export${qs ? `?${qs}` : ''}`,
+    `ATE报告_${purchaseNo}.zip`,
+  )
 }
 
 export async function syncAte(forceAll = false) {

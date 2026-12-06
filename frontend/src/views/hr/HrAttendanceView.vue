@@ -9,8 +9,11 @@
           </p>
         </div>
         <div style="display: flex; gap: 8px">
-          <el-button :loading="exporting" :disabled="!total" @click="exportDetail">导出明细</el-button>
-          <el-button type="primary" @click="openCreate">登记请假</el-button>
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
+          <el-button v-if="canExport" :loading="exporting" :disabled="!total" @click="exportDetail">导出明细</el-button>
+          <el-button v-if="canAdd" type="primary" @click="openCreate">登记请假</el-button>
         </div>
       </div>
 
@@ -59,26 +62,31 @@
           border
           stripe
           size="small"
-          max-height="calc(100vh - 300px)"
+          height="100%"
         >
-          <el-table-column prop="employee_no" label="工号" width="90" />
-          <el-table-column prop="employee_name" label="姓名" width="90" />
-          <el-table-column prop="leave_type" label="类型" width="90" />
-          <el-table-column prop="start_date" label="开始" width="110" />
-          <el-table-column prop="end_date" label="结束" width="110" />
-          <el-table-column label="天数" width="70" align="right">
-            <template #default="{ row }">{{ Number(row.days).toFixed(1) }}</template>
-          </el-table-column>
-          <el-table-column prop="reason" label="请假原因" min-width="160" show-overflow-tooltip />
-          <el-table-column prop="created_by" label="登记人" width="100" />
-          <el-table-column label="状态" width="80" align="center">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <el-tag :type="row.status === 'approved' ? 'success' : 'info'" size="small">
+              <span v-if="col.key === 'days'">{{ Number(row.days).toFixed(1) }}</span>
+              <el-tag
+                v-else-if="col.key === 'status'"
+                :type="row.status === 'approved' ? 'success' : 'info'"
+                size="small"
+              >
                 {{ row.status === 'approved' ? '有效' : '已取消' }}
               </el-tag>
+              <span v-else>{{ col.prop ? row[col.prop as keyof HrLeaveRecord] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="120" align="center" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="120" align="center" fixed="right">
             <template #default="{ row }">
               <el-button
                 v-if="row.status === 'approved'"
@@ -89,23 +97,35 @@
               >
                 取消
               </el-button>
-              <el-button link type="danger" size="small" @click="onDelete(row)">删除</el-button>
+              <el-button v-if="canDelete" link type="danger" size="small" @click="onDelete(row)">删除</el-button>
             </template>
           </el-table-column>
         </el-table>
 
         <div style="margin-top: 12px; display: flex; justify-content: flex-end">
           <el-pagination
-            v-model:current-page="page"
-            v-model:page-size="pageSize"
+            :current-page="page"
+            :page-size="pageSize"
             :total="total"
             layout="total, prev, pager, next"
-            @current-change="load"
-            @size-change="load"
+            @current-change="onPageChange"
+            @size-change="onPageSizeChange"
           />
         </div>
       </div>
     </div>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
 
     <el-dialog v-model="formOpen" title="登记请假" width="520px" destroy-on-close>
       <el-form label-width="96px">
@@ -149,27 +169,80 @@
       </el-form>
       <template #footer>
         <el-button @click="formOpen = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onSave">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onSave">保存</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   cancelHrLeave,
   createHrLeave,
   deleteHrLeave,
-  fetchHrEmployees,
+  fetchHrEmployeePick,
+  fetchHrLeaveMeta,
   fetchHrLeaves,
-  fetchHrMeta,
-  type HrEmployee,
+  type HrEmployeePick,
   type HrLeaveRecord,
 } from '@/api/hr'
 import { ApiError } from '@/api/http'
+import { usePersistedPager } from '@/composables/usePersistedPager'
+import { useTableLayout } from '@/composables/useTableLayout'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { downloadExcel } from '@/utils/exportExcel'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('hr-attendance')
+
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'employee_no', label: '工号', prop: 'employee_no', width: 90 },
+  { key: 'employee_name', label: '姓名', prop: 'employee_name', width: 90 },
+  { key: 'leave_type', label: '类型', prop: 'leave_type', width: 90 },
+  { key: 'start_date', label: '开始', prop: 'start_date', width: 110 },
+  { key: 'end_date', label: '结束', prop: 'end_date', width: 110 },
+  { key: 'days', label: '天数', width: 70, align: 'right' },
+  { key: 'reason', label: '请假原因', prop: 'reason', width: 160, tooltip: true },
+  { key: 'created_by', label: '登记人', prop: 'created_by', width: 100 },
+  { key: 'status', label: '状态', width: 80, align: 'center' },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'hr.attendance',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const loading = ref(false)
 const exporting = ref(false)
@@ -177,10 +250,22 @@ const saving = ref(false)
 const empLoading = ref(false)
 const rows = ref<HrLeaveRecord[]>([])
 const total = ref(0)
-const page = ref(1)
-const pageSize = ref(50)
+const { page, pageSize, applyPageSize, applyCurrentPage } = usePersistedPager({
+  key: 'hr.attendance',
+  defaultPageSize: 50,
+})
+
+function onPageChange(p: number) {
+  if (!applyCurrentPage(p)) return
+  void load()
+}
+
+function onPageSizeChange(size: number) {
+  if (!applyPageSize(size)) return
+  void load()
+}
 const leaveTypes = ref(['事假', '病假', '年假', '婚假', '产假', '丧假', '调休', '其他'])
-const employeeOptions = ref<HrEmployee[]>([])
+const employeeOptions = ref<HrEmployeePick[]>([])
 const dateRange = ref<[string, string] | null>(null)
 const leaveDates = ref<[string, string] | null>(null)
 
@@ -203,7 +288,7 @@ watch(leaveDates, (v) => {
 
 async function loadMeta() {
   try {
-    const meta = await fetchHrMeta()
+    const meta = await fetchHrLeaveMeta()
     if (meta.leave_types?.length) leaveTypes.value = meta.leave_types
   } catch {
     /* ignore */
@@ -213,9 +298,8 @@ async function loadMeta() {
 async function searchEmployees(kw: string) {
   empLoading.value = true
   try {
-    const data = await fetchHrEmployees({
+    const data = await fetchHrEmployeePick({
       keyword: kw,
-      active: 'active',
       page: 1,
       page_size: 30,
     })

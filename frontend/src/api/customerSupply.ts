@@ -112,9 +112,22 @@ export function postCustomerSupplyPass(id: number) {
   )
 }
 
+export function reverseCustomerSupplyPass(id: number) {
+  return apiFetch<CustomerSupplyOrder>(`/customer-supply/orders/${id}/post-pass/reverse`, {
+    method: 'POST',
+  })
+}
+
 export function returnCustomerSupply(id: number, remark = '') {
   return apiFetch<{ id: number; return_no: string; total_qty: number }>(
     `/customer-supply/orders/${id}/return`,
     { method: 'POST', body: JSON.stringify({ remark }) },
+  )
+}
+
+export function reverseCustomerSupplyReturn(rid: number) {
+  return apiFetch<{ id: number; return_no: string; status: string }>(
+    `/customer-supply/returns/${rid}/reverse`,
+    { method: 'POST' },
   )
 }

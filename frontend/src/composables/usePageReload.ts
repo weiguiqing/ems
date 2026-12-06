@@ -1,35 +1,39 @@
 import { onActivated, onDeactivated, onMounted, onUnmounted } from 'vue'
 import { useEmsDataSync, type EmsDataChangeDetail } from '@/composables/useEmsDataSync'
+import { isEditingField } from '@/utils/mergeListByKey'
 
 export type PageReloadFn = (opts?: { quiet?: boolean }) => void | Promise<void>
 
 /**
- * keep-alive：挂载拉数、再次进入静默重拉；收到业务广播时防抖 quiet 重拉。
- * 后台缓存页不跟着重拉，切回标签时补拉，避免点完还要 F5。
+ * keep-alive：仅首次挂载拉数。
+ * 切回标签、其它页写库、data-rev 一律不自动刷。
+ * 只响应用户点的标签「刷新」(force / tab-refresh) 或页内刷新按钮。
  */
 export function usePageReload(
   load: PageReloadFn,
   opts?: {
     match?: (detail: EmsDataChangeDetail) => boolean
+    /** 勾选、抽屉、展开明细等：返回 true 则跳过非强制静默刷新 */
+    busy?: () => boolean
   },
 ) {
-  let skipNextActivated = false
   let quietBusy = false
   let active = true
 
+  function shouldSkipQuiet(force: boolean): boolean {
+    if (force) return false
+    if (opts?.busy?.()) return true
+    if (isEditingField()) return true
+    return false
+  }
+
   onMounted(() => {
-    skipNextActivated = true
     active = true
     void load()
   })
 
   onActivated(() => {
     active = true
-    if (skipNextActivated) {
-      skipNextActivated = false
-      return
-    }
-    void load({ quiet: true })
   })
 
   onDeactivated(() => {
@@ -38,9 +42,12 @@ export function usePageReload(
 
   useEmsDataSync((detail) => {
     if (!active || quietBusy) return
-    quietBusy = true
+    // 只接受用户主动刷新，忽略全站自动广播
     const force = !!detail.force || detail.source === 'tab-refresh'
-    Promise.resolve(load(force ? undefined : { quiet: true })).finally(() => {
+    if (!force) return
+    if (shouldSkipQuiet(force)) return
+    quietBusy = true
+    Promise.resolve(load()).finally(() => {
       quietBusy = false
     })
   }, opts?.match)

@@ -10,6 +10,9 @@
         </div>
         <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
           <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
           <el-button @click="backToList">返回物料入库</el-button>
         </div>
       </div>
@@ -28,20 +31,24 @@
               v-model="customerId"
               filterable
               clearable
-              placeholder="请先选择客户货主"
-              style="width: 260px"
+              :filter-method="filterCustomer"
+              placeholder="客户码/名称（如 139）"
+              style="width: 280px"
               :disabled="rows.length > 0 || !!csLockedOwner"
               @change="onCustomerChange"
+              @visible-change="onCustomerDropdown"
             >
-              <el-option v-for="c in customers" :key="c.id" :label="c.name" :value="c.id" />
+              <el-option
+                v-for="c in customerOptions"
+                :key="c.id"
+                :label="warehouseCustomerLabel(c)"
+                :value="c.id"
+              />
             </el-select>
             <span class="cell-muted" style="margin-left: 8px">未选客户不能扫码；本单已扫行后不可改客户</span>
           </el-form-item>
           <el-form-item label="单据号" required>
             <el-input v-model="docNo" placeholder="手工填写入库单号" style="width: 220px" maxlength="64" />
-          </el-form-item>
-          <el-form-item label="送货人" required>
-            <el-input v-model="giver" placeholder="谁送来的" style="width: 220px" />
           </el-form-item>
           <el-form-item label="接收人" required>
             <el-input v-model="receiver" placeholder="仓管签收人" style="width: 220px" />
@@ -102,22 +109,28 @@
 
         <el-table :data="rows" border size="small" max-height="calc(100vh - 480px)" :row-class-name="rowClassName">
           <el-table-column type="index" width="48" />
-          <el-table-column label="物料编码" min-width="150">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <el-input
-                v-if="!(row.min_pack_no || '').trim()"
-                v-model="row.material_code"
-                size="small"
-                @change="onMaterialCodeEdit(row)"
-              />
-              <span v-else>{{ row.material_code }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column prop="material_name" label="品名" min-width="120" show-overflow-tooltip />
-          <el-table-column prop="spec" label="规格" min-width="120" show-overflow-tooltip />
-          <el-table-column label="数量" width="140">
-            <template #default="{ row }">
+              <template v-if="col.key === 'material_code'">
+                <el-input
+                  v-if="!(row.min_pack_no || '').trim()"
+                  v-model="row.material_code"
+                  size="small"
+                  @change="onMaterialCodeEdit(row)"
+                />
+                <span v-else>{{ row.material_code }}</span>
+              </template>
               <el-input-number
+                v-else-if="col.key === 'qty'"
                 v-model="row.qty"
                 :min="0.0001"
                 :precision="4"
@@ -125,21 +138,31 @@
                 style="width: 100%"
                 :disabled="!!(row.min_pack_no || '').trim()"
               />
+              <template v-else-if="col.key === 'min_pack_no'">
+                <span v-if="(row.min_pack_no || '').trim()">{{ row.min_pack_no }}</span>
+                <el-tag v-else type="warning" size="small">待绑定</el-tag>
+              </template>
+              <span v-else>{{ col.prop ? row[col.prop as keyof BatchInboundLine] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="最小包装码" min-width="160" show-overflow-tooltip>
-            <template #default="{ row }">
-              <span v-if="(row.min_pack_no || '').trim()">{{ row.min_pack_no }}</span>
-              <el-tag v-else type="warning" size="small">待绑定</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="remark" label="备注/批次" min-width="120" show-overflow-tooltip />
           <el-table-column width="56" align="center">
             <template #default="{ $index }">
               <el-button link type="danger" @click="removeRow($index)">删</el-button>
             </template>
           </el-table-column>
         </el-table>
+
+        <TableLayoutDialog
+          v-model="layoutDialogOpen"
+          :order="layoutOrder"
+          :widths="layoutWidths"
+          :visible="layoutVisible"
+          :frozen="layoutFrozen"
+          :order-labels="ORDER_LABELS"
+          :default-order="DEFAULT_ORDER"
+          :default-widths="DEFAULT_WIDTHS"
+          @apply="applyLayout"
+        />
 
         <div class="footer">
           <el-button type="primary" :loading="saving" :disabled="!canSubmit" @click="onSubmit">提交审核</el-button>
@@ -153,6 +176,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
 import {
   batchInbound,
   checkMinPack,
@@ -163,8 +187,52 @@ import {
 import { fetchSalesOrder } from '@/api/sales'
 import { useAuthStore } from '@/stores/auth'
 import { useTabsStore } from '@/stores/tabs'
+import { useTableLayout } from '@/composables/useTableLayout'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import type { BatchInboundLine, WarehouseCustomer } from '@/types/warehouse'
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'material_code', label: '物料编码', width: 150 },
+  { key: 'material_name', label: '品名', prop: 'material_name', width: 120, tooltip: true },
+  { key: 'spec', label: '规格', prop: 'spec', width: 120, tooltip: true },
+  { key: 'qty', label: '数量', width: 140 },
+  { key: 'min_pack_no', label: '最小包装码', width: 160, tooltip: true },
+  { key: 'remark', label: '备注/批次', prop: 'remark', width: 120, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'warehouse.material-inbound-scan',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -176,10 +244,26 @@ const routeSoId = computed(() => {
 })
 
 const customers = ref<WarehouseCustomer[]>([])
+const customerOptions = ref<WarehouseCustomer[]>([])
 const customerId = ref('')
 const csLockedOwner = ref('')
 const docNo = ref('')
-const giver = ref('')
+
+function filterCustomer(query: string) {
+  const q = (query || '').trim()
+  customerOptions.value = q
+    ? customers.value.filter((c) => warehouseCustomerMatches(c, q))
+    : customers.value.slice()
+}
+
+function onCustomerDropdown(open: boolean) {
+  if (open) customerOptions.value = customers.value.slice()
+}
+
+function setCustomers(list: WarehouseCustomer[]) {
+  customers.value = list
+  customerOptions.value = list.slice()
+}
 const receiver = ref('')
 const batchRemark = ref('')
 const defaultQty = ref(1)
@@ -426,10 +510,6 @@ async function onSubmit() {
     ElMessage.error('请填写单据号')
     return
   }
-  if (!giver.value.trim()) {
-    ElMessage.error('请填写送货人')
-    return
-  }
   if (!receiver.value.trim()) {
     ElMessage.error('请填写接收人')
     return
@@ -462,7 +542,7 @@ async function onSubmit() {
     const res = await batchInbound(owner, items, {
       ref_no: receiptNo,
       remark: batchRemark.value.trim(),
-      giver: giver.value.trim(),
+      giver: '',
       receiver: receiver.value.trim(),
       so_id: routeSoId.value || undefined,
     })
@@ -483,17 +563,17 @@ async function onSubmit() {
       scanPhase.value = 'material'
       lastMsg.value = '提交成功，可继续选客户扫码'
       lastOk.value = true
-      try {
-        await ElMessageBox.confirm('扫码入库已提交待审。下一步：回物料入库汇合审核。', '下一步', {
-          type: 'success',
-          confirmButtonText: '回汇合审核',
-          cancelButtonText: '继续扫码',
-        })
-        backToList()
-        return
-      } catch {
-        /* 继续扫码 */
-      }
+      const step = await offerNextStep(
+        router,
+        {
+          ...NextStepPresets.afterMaterialInboundSubmitted({
+            q: res.ref_no || String(route.query.q || '') || undefined,
+          }),
+          primary: { label: '去入库审核', run: () => backToList() },
+          laterText: '继续扫码',
+        },
+      )
+      if (step === 'primary') return
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '提交失败')
@@ -532,7 +612,7 @@ async function bootstrapCustomerFromRoute() {
       csLockedOwner.value = code
       customerId.value = code
       if (!customers.value.some((c) => c.id.toUpperCase() === code)) {
-        customers.value = [{ id: code, name: `${so.customer_name || code}（订单客户）` }, ...customers.value]
+        setCustomers([{ id: code, name: `${so.customer_name || code}（订单客户）` }, ...customers.value])
       }
       lastMsg.value = `客供单货主已锁定 ${code}，请先扫物料编码`
       lastOk.value = true
@@ -553,7 +633,7 @@ async function bootstrapCustomerFromRoute() {
 onMounted(async () => {
   receiver.value = auth.user?.display_name || auth.user?.username || ''
   try {
-    customers.value = await fetchWarehouseCustomers()
+    setCustomers(await fetchWarehouseCustomers())
   } catch {
     /* ignore */
   }

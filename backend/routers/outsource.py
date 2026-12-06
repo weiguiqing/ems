@@ -37,7 +37,7 @@ from outsource_service import (
     ship_to_dict,
     ww_to_dict,
 )
-from system_auth import AuthPrincipal, require_system_auth
+from system_auth import AuthPrincipal, deny_unless_action, require_system_auth
 
 router = APIRouter(
     prefix="/api/outsource",
@@ -106,15 +106,23 @@ def _dump(m: BaseModel) -> dict[str, Any]:
 
 @router.get("/orders")
 def api_list(q: str = Query(""), status: str = Query(""), db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_os)):
-    items = []
-    for r in list_ww(db, q=q, status=status):
-        _, lines = get_ww(db, r.id)
-        items.append(ww_to_dict(r, lines))
-    return {"items": items}
+    from list_batch import batch_by_fk
+    from models import OutsourceOrderLine
+
+    rows = list_ww(db, q=q, status=status)
+    by = batch_by_fk(
+        db,
+        OutsourceOrderLine,
+        "ww_id",
+        [int(r.id) for r in rows],
+        order_cols=(OutsourceOrderLine.sort_order, OutsourceOrderLine.id),
+    )
+    return {"items": [ww_to_dict(r, by.get(int(r.id), [])) for r in rows]}
 
 
 @router.post("/orders")
 def api_create(body: WwIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-order', 'add')
     try:
         row = create_ww(db, _dump(body), user=principal.username)
         db.commit()
@@ -127,6 +135,7 @@ def api_create(body: WwIn, db: Session = Depends(get_db), principal: AuthPrincip
 
 @router.post("/orders/{ww_id}/status")
 def api_status(ww_id: int, body: StatusIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-order', 'edit')
     try:
         set_ww_status(db, ww_id, body.status, user=principal.username)
         db.commit()
@@ -139,6 +148,7 @@ def api_status(ww_id: int, body: StatusIn, db: Session = Depends(get_db), princi
 
 @router.post("/orders/from-plan/{plan_id}")
 def api_from_plan(plan_id: int, body: FromPlanIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-order', 'add')
     try:
         row = create_ww_from_plan(db, plan_id, supplier_name=body.supplier_name, supplier_id=body.supplier_id, user=principal.username)
         db.commit()
@@ -151,6 +161,7 @@ def api_from_plan(plan_id: int, body: FromPlanIn, db: Session = Depends(get_db),
 
 @router.post("/ships/from-order/{ww_id}")
 def api_ship(ww_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-order', 'edit')
     try:
         row = create_ship_from_ww(db, ww_id, user=principal.username)
         db.commit()
@@ -163,15 +174,17 @@ def api_ship(ww_id: int, db: Session = Depends(get_db), principal: AuthPrincipal
 
 @router.get("/ships")
 def api_list_ships(db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_os)):
-    items = []
-    for r in list_ships(db):
-        _, lines = get_ship(db, r.id)
-        items.append(ship_to_dict(r, lines))
-    return {"items": items}
+    from list_batch import batch_by_fk
+    from models import OutsourceShipLine
+
+    rows = list_ships(db)
+    by = batch_by_fk(db, OutsourceShipLine, "ship_id", [int(r.id) for r in rows])
+    return {"items": [ship_to_dict(r, by.get(int(r.id), [])) for r in rows]}
 
 
 @router.post("/ships/{sid}/confirm")
 def api_confirm_ship(sid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-order', 'audit')
     try:
         confirm_ship(db, sid, user=principal.username)
         db.commit()
@@ -195,6 +208,7 @@ def api_bc(body: BarcodeIn, db: Session = Depends(get_db), principal: AuthPrinci
 
 @router.post("/inspects/from-order/{ww_id}")
 def api_insp(ww_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-inspect', 'add')
     try:
         row = create_inspect_from_ww(db, ww_id, user=principal.username)
         db.commit()
@@ -207,15 +221,17 @@ def api_insp(ww_id: int, db: Session = Depends(get_db), principal: AuthPrincipal
 
 @router.get("/inspects")
 def api_list_insp(db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_os)):
-    items = []
-    for r in list_inspects(db):
-        _, lines = get_inspect(db, r.id)
-        items.append(inspect_to_dict(r, lines))
-    return {"items": items}
+    from list_batch import batch_by_fk
+    from models import OutsourceInspectLine
+
+    rows = list_inspects(db)
+    by = batch_by_fk(db, OutsourceInspectLine, "inspect_id", [int(r.id) for r in rows])
+    return {"items": [inspect_to_dict(r, by.get(int(r.id), [])) for r in rows]}
 
 
 @router.post("/inspects/{iid}/judge")
 def api_judge(iid: int, body: JudgeIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-inspect', 'audit')
     try:
         judge_inspect(db, iid, [_dump(x) for x in body.lines], user=principal.username)
         db.commit()
@@ -228,6 +244,7 @@ def api_judge(iid: int, body: JudgeIn, db: Session = Depends(get_db), principal:
 
 @router.post("/receipts/from-inspect/{inspect_id}")
 def api_rec(inspect_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-receipt', 'add')
     try:
         row = create_receipt_from_inspect(db, inspect_id, user=principal.username)
         db.commit()
@@ -240,15 +257,17 @@ def api_rec(inspect_id: int, db: Session = Depends(get_db), principal: AuthPrinc
 
 @router.get("/receipts")
 def api_list_rec(db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_os)):
-    items = []
-    for r in list_receipts(db):
-        _, lines = get_receipt(db, r.id)
-        items.append(receipt_to_dict(r, lines))
-    return {"items": items}
+    from list_batch import batch_by_fk
+    from models import OutsourceReceiptLine
+
+    rows = list_receipts(db)
+    by = batch_by_fk(db, OutsourceReceiptLine, "receipt_id", [int(r.id) for r in rows])
+    return {"items": [receipt_to_dict(r, by.get(int(r.id), [])) for r in rows]}
 
 
 @router.post("/receipts/{rid}/post")
 def api_post(rid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-receipt', 'audit')
     try:
         post_receipt(db, rid, user=principal.username)
         db.commit()
@@ -261,6 +280,7 @@ def api_post(rid: int, db: Session = Depends(get_db), principal: AuthPrincipal =
 
 @router.post("/returns/from-inspect/{inspect_id}")
 def api_ret(inspect_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-return', 'add')
     try:
         row = create_return_from_inspect(db, inspect_id, user=principal.username)
         db.commit()
@@ -273,15 +293,17 @@ def api_ret(inspect_id: int, db: Session = Depends(get_db), principal: AuthPrinc
 
 @router.get("/returns")
 def api_list_ret(db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_os)):
-    items = []
-    for r in list_returns(db):
-        _, lines = get_return(db, r.id)
-        items.append(return_to_dict(r, lines))
-    return {"items": items}
+    from list_batch import batch_by_fk
+    from models import OutsourceReturnLine
+
+    rows = list_returns(db)
+    by = batch_by_fk(db, OutsourceReturnLine, "return_id", [int(r.id) for r in rows])
+    return {"items": [return_to_dict(r, by.get(int(r.id), [])) for r in rows]}
 
 
 @router.post("/returns/{rid}/confirm")
 def api_confirm_ret(rid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_os)):
+    deny_unless_action(principal, 'prd-outsource-return', 'audit')
     try:
         confirm_return(db, rid, user=principal.username)
         db.commit()

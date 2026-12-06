@@ -1,71 +1,215 @@
 <template>
   <ShipFlowShell
     title="销售出库"
-    subtitle="入库过账后下推 → 审核扣成品仓 → 打包条码 → 生成发货单"
+    subtitle="提交发货申请→本页审核（可合并）→打印发货单；计划仅核算完成率"
     step="issue"
     :loading="loading"
     :so-id="routeSoId"
-    ready-title="可出库"
-    :ready-count="ready.length"
-    list-title="出库单"
-    :list-count="rowsShown.length"
+    list-title="发货计划汇总"
+    :list-count="planShipRows.length"
     :stats="issueStats"
   >
     <template #toolbar>
-      <el-input v-model="q" clearable size="small" placeholder="单号/客户" style="width: 160px" @keyup.enter="load" />
-      <el-button size="small" @click="load">查询</el-button>
-      <el-button size="small" type="primary" @click="openFromSo">从销售订单下推</el-button>
-      <el-button size="small" @click="openManual">手工建单</el-button>
+      <el-date-picker
+        v-model="planDateFilter"
+        type="date"
+        size="small"
+        value-format="YYYY-MM-DD"
+        placeholder="计划日"
+        clearable
+        style="width: 132px"
+        @change="loadShipPlanPanel"
+      />
+      <el-select v-model="categoryFilter" size="small" clearable placeholder="类别" style="width: 100px" @change="loadShipPlanPanel">
+        <el-option label="全部" value="" />
+        <el-option label="PCBA" value="board" />
+        <el-option label="整机" value="finished" />
+      </el-select>
+      <el-input
+        v-model="q"
+        clearable
+        size="small"
+        placeholder="计划号/客户/订单/料号"
+        style="width: 180px"
+        @keyup.enter="onSearch"
+        @clear="onClearSearch"
+      />
+      <el-checkbox v-model="hideCompleted" size="small" @change="loadShipPlanPanel">隐藏已完成</el-checkbox>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
+      <el-button size="small" @click="onSearch">查询</el-button>
+      <el-button
+        v-if="canOps"
+        size="small"
+        type="success"
+        :disabled="!planShipable.length"
+        @click="openPlanBatchShip"
+      >
+        发货{{ planShipable.length ? `（${planShipable.length}）` : '' }}
+      </el-button>
+      <el-button size="small" @click="docsOpen = true">出库单（{{ rowsShown.length }}）</el-button>
+      <el-button size="small" type="warning" plain :loading="pendingLoading" @click="openPendingApprove">
+        待审发货{{ pendingCount ? `（${pendingCount}）` : '' }}
+      </el-button>
       <el-button size="small" @click="goPackBoxes">批次记录</el-button>
-    </template>
-
-    <template v-if="ready.length" #ready>
-      <el-table :data="ready" border size="small" max-height="200">
-        <el-table-column prop="receipt_no" label="入库单" width="150" />
-        <el-table-column prop="mo_no" label="加工单" width="140" />
-        <el-table-column prop="so_no" label="订单" width="140" />
-        <el-table-column prop="material_code" label="料号" min-width="120" show-overflow-tooltip />
-        <el-table-column prop="qty" label="可出" width="80" align="right" />
-        <el-table-column label="操作" width="110">
-          <template #default="{ row }">
-            <el-button link type="primary" @click="onFromFg(row)">生成出库单</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
+      <el-button v-if="routeShipPlanId" size="small" @click="clearShipPlan">清除计划过滤</el-button>
     </template>
 
     <el-table
-      :data="rowsShown"
+      ref="planTableRef"
+      :data="planShipRows"
       border
       stripe
       size="small"
-      :height="issueTableHeight"
-      highlight-current-row
-      @row-click="openDoc"
+      height="100%"
+      row-key="row_key"
+      empty-text="暂无已确认发货计划"
+      @selection-change="onPlanSelectionChange"
     >
-      <el-table-column prop="issue_no" label="出库单号" width="150" />
-      <el-table-column prop="so_no" label="销售订单" width="140" />
-      <el-table-column prop="customer_name" label="客户" width="140" show-overflow-tooltip />
-      <el-table-column prop="status" label="状态" width="90">
+      <el-table-column v-if="canOps" type="selection" width="42" fixed :selectable="planRowSelectable" />
+      <el-table-column type="index" label="序号" width="52" fixed align="center" :index="(i: number) => i + 1" />
+      <el-table-column
+        v-for="col in visibleCols"
+        :key="col.key"
+        :prop="col.prop"
+        :label="col.label"
+        v-bind="colSizeProps(col.key, col.width)"
+        :fixed="colFixed(col.key)"
+        :align="col.align || 'left'"
+        :show-overflow-tooltip="col.tooltip"
+      >
         <template #default="{ row }">
-          <el-tag :type="docAuditTagType(row.status)" size="small" effect="plain">
-            {{ docAuditLabel(row.status) }}
-          </el-tag>
+          <div v-if="col.key === 'model'" class="cell-stack">
+            <span>{{ row.model_code || '—' }}</span>
+            <span class="muted">{{ row.model_name || '' }}</span>
+          </div>
+          <span v-else-if="col.key === 'category'">{{ catLabel(row.category) }}</span>
+          <span
+            v-else-if="col.key === 'packed_qty'"
+            :class="{ 'qty-stock': row.packed_qty > 0, 'qty-muted': !(row.packed_qty > 0) }"
+          >
+            {{ row.packed_qty || 0 }}
+          </span>
+          <span v-else-if="col.key === 'remain_qty'" :class="{ 'qty-hot': row.remain_qty > 0 }">
+            {{ row.remain_qty }}
+          </span>
+          <span
+            v-else-if="col.key === 'board_stock_qty'"
+            :class="{ 'qty-stock': row.board_stock_qty > 0, 'qty-muted': !(row.board_stock_qty > 0) }"
+          >
+            {{ row.board_stock_qty || 0 }}
+          </span>
+          <span
+            v-else-if="col.key === 'finished_stock_qty'"
+            :class="{ 'qty-stock': row.finished_stock_qty > 0, 'qty-muted': !(row.finished_stock_qty > 0) }"
+          >
+            {{ row.finished_stock_qty || 0 }}
+          </span>
+          <span
+            v-else-if="col.key === 'awaiting_qty'"
+            :class="{ 'qty-hot': row.awaiting_qty > 0, 'qty-muted': !(row.awaiting_qty > 0) }"
+          >
+            {{ row.awaiting_qty || 0 }}
+          </span>
+          <span v-else-if="col.key === 'pending_qty'" :class="{ 'qty-hot': row.pending_qty > 0 }">
+            {{ row.pending_qty || 0 }}
+          </span>
+          <span v-else>{{ col.prop ? row[col.prop as keyof PlanShipRow] : '' }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="行摘要" min-width="180" show-overflow-tooltip>
+      <el-table-column v-if="canOps" label="操作" width="88" fixed="right">
         <template #default="{ row }">
-          {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') || '—' }}
-        </template>
-      </el-table-column>
-      <el-table-column label="操作" width="72">
-        <template #default="{ row }">
-          <el-button link type="primary" @click.stop="openDoc(row)">打开</el-button>
+          <el-button
+            link
+            type="primary"
+            :class="{ 'is-muted-ship': !(row.pending_qty > 0) }"
+            :title="shipDisabledReason(row)"
+            @click="onShipClick(row)"
+          >
+            发货
+          </el-button>
         </template>
       </el-table-column>
     </el-table>
 
     <template #extra>
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
+    <TableLayoutDialog
+      v-model="docsLayoutDialogOpen"
+      :order="docsLayoutOrder"
+      :widths="docsLayoutWidths"
+      :visible="docsLayoutVisible"
+      :frozen="docsLayoutFrozen"
+      :order-labels="DOCS_ORDER_LABELS"
+      :default-order="DOCS_DEFAULT_ORDER"
+      :default-widths="DOCS_DEFAULT_WIDTHS"
+      @apply="applyDocsLayout"
+    />
+    <el-drawer v-model="docsOpen" title="出库单" size="720px" destroy-on-close>
+      <div style="margin-bottom: 8px; display: flex; gap: 8px; flex-wrap: wrap">
+        <el-button size="small" type="primary" @click="openFromSo">从销售订单下推</el-button>
+        <el-button size="small" @click="openManual">手工建单</el-button>
+        <el-button
+          size="small"
+          type="primary"
+          plain
+          title="调整列显隐/顺序/宽度（跟账号保存）"
+          @click="docsLayoutDialogOpen = true"
+        >
+          列设置
+        </el-button>
+      </div>
+      <el-table
+        :data="rowsShown"
+        border
+        stripe
+        size="small"
+        height="calc(100vh - 160px)"
+        highlight-current-row
+        @row-click="openDoc"
+      >
+        <el-table-column
+          v-for="col in docsVisibleCols"
+          :key="col.key"
+          :prop="col.prop"
+          :label="col.label"
+          v-bind="docsColSizeProps(col.key, col.width)"
+          :fixed="docsColFixed(col.key)"
+          :align="col.align || 'left'"
+          :show-overflow-tooltip="col.tooltip"
+        >
+          <template #default="{ row }">
+            <el-tag v-if="col.key === 'status'" :type="docAuditTagType(row.status)" size="small" effect="plain">
+              {{ docAuditLabel(row.status) }}
+            </el-tag>
+            <span v-else-if="col.key === 'lines_summary'">
+              {{
+                (row.lines || [])
+                  .map((l: { material_code: string; qty: number }) => `${l.material_code}×${l.qty}`)
+                  .join('；') || '—'
+              }}
+            </span>
+            <span v-else>{{ col.prop ? row[col.prop as keyof SalesIssue] : '' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="canOps" label="操作" width="72">
+          <template #default="{ row }">
+            <el-button link type="primary" @click.stop="openDoc(row)">打开</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-drawer>
 
     <el-dialog v-model="soOpen" title="从销售订单下推出库" width="420px" destroy-on-close>
       <el-form label-width="100px">
@@ -99,7 +243,7 @@
       </el-form>
       <template #footer>
         <el-button @click="manualOpen = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onManual">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onManual">保存</el-button>
       </template>
     </el-dialog>
 
@@ -121,8 +265,8 @@
           <el-table-column prop="unit_price" label="单价" width="90" />
         </el-table>
         <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap">
-          <el-button @click="exportDoc">导出</el-button>
-          <el-button v-if="current.status === 'draft'" type="success" :loading="acting === `post-${current.id}`" @click="onApprove(current)">
+          <el-button v-if="canExport" @click="exportDoc">导出</el-button>
+          <el-button v-if="(current.status === 'draft') && canAudit" type="success" :loading="acting === `post-${current.id}`" @click="onApprove(current)">
             审核
           </el-button>
           <el-button v-if="current.status === 'posted'" @click="openPack(current)">打包条码</el-button>
@@ -137,7 +281,7 @@
           <el-button v-if="current.status === 'posted'" type="danger" plain @click="goAftersalesReturn(current)">
             售后退货
           </el-button>
-          <el-button v-if="current.status === 'posted'" type="warning" :loading="acting === `rev-${current.id}`" @click="onReverse(current)">
+          <el-button v-if="(current.status === 'posted') && canUnaudit" type="warning" :loading="acting === `rev-${current.id}`" @click="onReverse(current)">
             反审
           </el-button>
         </div>
@@ -156,24 +300,106 @@
       </p>
       <template #footer>
         <el-button @click="packOpen = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onPack">登记</el-button>
+        <el-button v-if="canAdd" type="primary" :loading="saving" @click="onPack">登记</el-button>
       </template>
     </el-dialog>
+
+    <ShipDialog
+      v-model="shipOpen"
+      :line-key="shipTarget.lineKey"
+      :pending-qty="shipTarget.pendingQty"
+      :lines="shipTarget.lines"
+      :ship-plan-id="shipTarget.shipPlanId || undefined"
+      @shipped="onPlanShipped"
+      @go-approve="openPendingApprove"
+    />
+
+    <el-drawer
+      v-model="pendingOpen"
+      title="待审发货 · 合并审核"
+      size="720px"
+      destroy-on-close
+      @open="loadPendingApprovals"
+    >
+      <p class="pending-tip">勾选同一客户的待审批次，审核后合并成一张发货单；可选「审核并打印」。</p>
+      <div class="pending-toolbar">
+        <el-button size="small" :loading="pendingLoading" @click="loadPendingApprovals">刷新</el-button>
+        <span class="muted">已选 {{ pendingSelected.length }} / {{ pendingItems.length }}</span>
+        <div style="flex: 1" />
+        <el-button
+          v-if="canApproveShip"
+          size="small"
+          type="success"
+          :disabled="!pendingSelected.length"
+          :loading="pendingActing && !pendingPrintAfter"
+          @click="onApproveMerge(false)"
+        >
+          审核
+        </el-button>
+        <el-button
+          v-if="canApproveShip"
+          size="small"
+          type="primary"
+          :disabled="!pendingSelected.length"
+          :loading="pendingActing && pendingPrintAfter"
+          @click="onApproveMerge(true)"
+        >
+          审核并打印
+        </el-button>
+        <span v-else class="muted">无发货审核权限</span>
+      </div>
+      <el-table
+        ref="pendingTableRef"
+        v-loading="pendingLoading"
+        :data="pendingItems"
+        border
+        stripe
+        size="small"
+        height="calc(100vh - 220px)"
+        row-key="id"
+        empty-text="暂无待审发货"
+        @selection-change="onPendingSelectionChange"
+      >
+        <el-table-column v-if="canApproveShip" type="selection" width="42" :selectable="pendingSelectable" />
+        <el-table-column type="index" label="#" width="48" align="center" />
+        <el-table-column prop="shipment_no" label="批次号" width="150" show-overflow-tooltip />
+        <el-table-column prop="customer_name" label="客户" min-width="120" show-overflow-tooltip />
+        <el-table-column prop="purchase_no" label="订单号" width="130" show-overflow-tooltip />
+        <el-table-column prop="product_goods_name" label="品名" min-width="100" show-overflow-tooltip />
+        <el-table-column prop="qty" label="数量" width="72" align="right" />
+        <el-table-column prop="ship_date" label="出库日" width="100" />
+        <el-table-column prop="operator" label="登记人" width="88" show-overflow-tooltip />
+      </el-table>
+    </el-drawer>
     </template>
   </ShipFlowShell>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import type { TableInstance } from 'element-plus'
 import { docAuditLabel, docAuditTagType } from '@/utils/docAudit'
 import { downloadExcel } from '@/utils/exportExcel'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
+import ShipDialog, { type ShipLineBrief } from '@/components/orders/ShipDialog.vue'
 import ShipFlowShell from '@/components/shipping/ShipFlowShell.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+import { isShipApprover } from '@/auth/access'
+import { useAuthStore } from '@/stores/auth'
+import {
+  approveMergeShipments,
+  fetchPendingShipApprovals,
+  type PendingShipApprovalItem,
+} from '@/api/packing'
+import { fetchFinishedGoods } from '@/api/warehouse'
 import {
   createDeliveryFromIssue,
-  createIssueFromFg,
   createIssueFromSo,
   fetchIssueReady,
   createSalesIssue,
@@ -184,7 +410,160 @@ import {
   reverseSalesIssue,
   registerPackBarcode,
   voidSalesIssue,
-  type SalesIssue } from '@/api/shipping'
+  type SalesIssue,
+} from '@/api/shipping'
+
+type PlanShipRow = {
+  row_key: string
+  ship_plan_id: number
+  ship_plan_no: string
+  plan_date: string
+  line_key: string
+  customer_id: string
+  customer_name: string
+  purchase_no: string
+  model_code: string
+  model_name: string
+  category: string
+  plan_qty: number
+  packed_qty: number
+  shipped_qty: number
+  remain_qty: number
+  board_stock_qty: number
+  finished_stock_qty: number
+  awaiting_qty: number
+  pending_qty: number
+  open_box_count: number
+  sealed_box_count: number
+  box_count: number
+  box_nos: string
+}
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('ship-issue')
+const auth = useAuthStore()
+const canApproveShip = computed(() => isShipApprover(auth.user))
+
+const pendingOpen = ref(false)
+const pendingLoading = ref(false)
+const pendingActing = ref(false)
+const pendingPrintAfter = ref(false)
+const pendingItems = ref<PendingShipApprovalItem[]>([])
+const pendingSelected = ref<PendingShipApprovalItem[]>([])
+const pendingTableRef = ref<TableInstance>()
+const pendingCount = computed(() => pendingItems.value.length)
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'plan_date', label: '计划日', prop: 'plan_date', width: 100 },
+  { key: 'ship_plan_no', label: '计划号', prop: 'ship_plan_no', width: 130, tooltip: true },
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 120, tooltip: true },
+  { key: 'purchase_no', label: '订单号', prop: 'purchase_no', width: 140, tooltip: true },
+  { key: 'model', label: '料号 / 品名', width: 160, tooltip: true },
+  { key: 'category', label: '类别', width: 70, align: 'center' },
+  { key: 'plan_qty', label: '计划数', prop: 'plan_qty', width: 76, align: 'right' },
+  { key: 'packed_qty', label: '已包装数', prop: 'packed_qty', width: 88, align: 'right' },
+  { key: 'shipped_qty', label: '已发', prop: 'shipped_qty', width: 64, align: 'right' },
+  { key: 'remain_qty', label: '计划剩余', prop: 'remain_qty', width: 80, align: 'right' },
+  { key: 'board_stock_qty', label: 'PCBA半成品', prop: 'board_stock_qty', width: 100, align: 'right' },
+  { key: 'finished_stock_qty', label: '整机成品', prop: 'finished_stock_qty', width: 88, align: 'right' },
+  { key: 'awaiting_qty', label: '待审', prop: 'awaiting_qty', width: 64, align: 'right' },
+  { key: 'pending_qty', label: '可发', prop: 'pending_qty', width: 64, align: 'right' },
+  { key: 'box_count', label: '箱数', prop: 'box_count', width: 60, align: 'right' },
+  { key: 'box_nos', label: '箱号', prop: 'box_nos', width: 140, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'shipping.sales-issue',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+  defaultFrozen: { plan_date: true },
+  flexKeys: ['model', 'box_nos', 'customer_name', 'purchase_no', 'ship_plan_no'],
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
+
+const DOCS_COL_DEFS: ColDef[] = [
+  { key: 'issue_no', label: '出库单号', prop: 'issue_no', width: 150 },
+  { key: 'so_no', label: '销售订单', prop: 'so_no', width: 140 },
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 120, tooltip: true },
+  { key: 'status', label: '状态', width: 90 },
+  { key: 'lines_summary', label: '行摘要', width: 160, tooltip: true },
+]
+const docsColMeta = Object.fromEntries(DOCS_COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DOCS_DEFAULT_ORDER = DOCS_COL_DEFS.map((c) => c.key)
+const DOCS_DEFAULT_WIDTHS = Object.fromEntries(DOCS_COL_DEFS.map((c) => [c.key, c.width])) as Record<
+  string,
+  number
+>
+const DOCS_ORDER_LABELS = DOCS_COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+const {
+  order: docsLayoutOrder,
+  widths: docsLayoutWidths,
+  visible: docsLayoutVisible,
+  frozen: docsLayoutFrozen,
+  colSizeProps: docsColSizeProps,
+  colFixed: docsColFixed,
+  isColVisible: isDocsColVisible,
+  applyLayout: applyDocsLayout,
+} = useTableLayout({
+  tableKey: 'shipping.sales-issue-docs',
+  defaultOrder: [...DOCS_DEFAULT_ORDER],
+  defaultWidths: { ...DOCS_DEFAULT_WIDTHS },
+  headerFreeze: false,
+  flexKeys: ['customer_name', 'lines_summary'],
+})
+const docsLayoutDialogOpen = ref(false)
+const docsVisibleCols = computed(() =>
+  docsLayoutOrder.value
+    .map((k) => docsColMeta[k])
+    .filter((c): c is ColDef => !!c && isDocsColVisible(c.key)),
+)
+
+function catLabel(c: string) {
+  if (c === 'board' || c === 'pcba') return 'PCBA'
+  if (c === 'finished' || c === 'self_purchase') return '整机'
+  if (c === 'mixed') return '混合'
+  return c || '—'
+}
+
+function shipDisabledReason(row: PlanShipRow) {
+  if ((row.pending_qty || 0) > 0) return '按已封箱库存发货（不限计划剩余）'
+  if ((row.awaiting_qty || 0) > 0) return '已有发货待审核，请先审结后再发'
+  if ((row.open_box_count || 0) > 0) return '有未封箱，请先封箱后再发'
+  if ((row.packed_qty || 0) > 0) return '已包装但无可发封箱库存'
+  return '无已封箱库存，暂不可发'
+}
+
+function onShipClick(row: PlanShipRow) {
+  if (!(row.pending_qty > 0)) {
+    ElMessage.warning(shipDisabledReason(row))
+    return
+  }
+  openPlanShip(row)
+}
 
 const router = useRouter()
 const route = useRoute()
@@ -192,10 +571,33 @@ const routeSoId = computed(() => {
   const n = Number(route.query.so_id || 0)
   return n > 0 ? n : undefined
 })
+const routeShipPlanId = computed(() => {
+  const n = Number(route.query.ship_plan_id || 0)
+  return Number.isFinite(n) && n > 0 ? n : 0
+})
+const planShipRows = ref<PlanShipRow[]>([])
+const planSelected = ref<PlanShipRow[]>([])
+const planTableRef = ref<TableInstance>()
+const planDateFilter = ref('')
+const categoryFilter = ref('')
+const hideCompleted = ref(true)
+const docsOpen = ref(false)
+const planShipable = computed(() => planShipRows.value.filter((r) => (r.pending_qty || 0) > 0))
+const shipOpen = ref(false)
+const shipTarget = reactive<{
+  lineKey: string
+  pendingQty: number
+  lines: ShipLineBrief[]
+  shipPlanId: number
+}>({ lineKey: '', pendingQty: 0, lines: [], shipPlanId: 0 })
 const loading = ref(false)
 const saving = ref(false)
 const acting = ref('')
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id', 'create'],
+    seedFromSoId: true,
+  })
 const rows = ref<SalesIssue[]>([])
 const readyAll = ref<
   Array<{
@@ -248,38 +650,246 @@ const pack = reactive({ barcode: '', box_no: '', qty: 1 })
 const drawerOpen = ref(false)
 const current = ref<SalesIssue | null>(null)
 const drawerTitle = computed(() => (current.value ? `销售出库 ${current.value.issue_no}` : '销售出库'))
-const issueTableHeight = ref(360)
 const issueStats = computed(() => {
-  const draft = rowsShown.value.filter((r) => r.status === 'draft').length
-  const posted = rowsShown.value.filter((r) => r.status === 'posted').length
+  const remain = planShipRows.value.reduce((s, r) => s + Number(r.remain_qty || 0), 0)
+  const packed = planShipRows.value.reduce((s, r) => s + Number(r.packed_qty || 0), 0)
+  const board = planShipRows.value.reduce((s, r) => s + Number(r.board_stock_qty || 0), 0)
+  const finished = planShipRows.value.reduce((s, r) => s + Number(r.finished_stock_qty || 0), 0)
+  const awaiting = planShipRows.value.reduce((s, r) => s + Number(r.awaiting_qty || 0), 0)
+  const shipableQty = planShipRows.value.reduce((s, r) => s + Number(r.pending_qty || 0), 0)
   return [
-    { label: '可出库', value: ready.value.length, hot: ready.value.length > 0 },
-    { label: '草稿', value: draft },
-    { label: '已出库', value: posted },
+    { label: '计划行', value: planShipRows.value.length, hot: planShipRows.value.length > 0 },
+    { label: '计划剩余', value: remain, hot: remain > 0 },
+    { label: '已包装', value: packed, hot: packed > 0 },
+    { label: 'PCBA库存', value: board, hot: board > 0 },
+    { label: '整机库存', value: finished, hot: finished > 0 },
+    { label: '待审', value: awaiting, hot: awaiting > 0 },
+    { label: '可发', value: shipableQty, hot: shipableQty > 0 },
   ]
 })
-function syncIssueTableHeight() {
-  issueTableHeight.value = Math.max(260, window.innerHeight - (ready.value.length ? 420 : 320))
-}
 const form = reactive({
   customer_name: '',
   so_no: '',
   lines: [{ material_code: '', material_name: '', qty: 1, unit_price: 0 }] })
 
-async function load() {
-  loading.value = true
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
+function mapFgToPlanRow(fg: {
+  line_key: string
+  ship_plan_id?: number | null
+  ship_plan_no?: string
+  plan_date?: string
+  customer_id?: string
+  customer_name?: string
+  purchase_no?: string
+  model_code?: string
+  model_name?: string
+  category?: string
+  plan_qty?: number
+  plan_shipped_qty?: number
+  plan_remain_qty?: number
+  packed_qty?: number
+  inbound_qty?: number
+  shipped_qty?: number
+  board_stock_qty?: number
+  finished_stock_qty?: number
+  awaiting_qty?: number
+  shippable_qty?: number
+  pending_qty?: number
+  open_box_count?: number
+  sealed_box_count?: number
+  box_count?: number
+  sealed_box_nos?: string
+  box_nos?: string
+}): PlanShipRow {
+  const remain = Number(fg.plan_remain_qty ?? 0)
+  const planQty = Number(fg.plan_qty || 0)
+  const planShipped = Number(fg.plan_shipped_qty ?? 0)
+  const stock =
+    Number(fg.board_stock_qty || 0) + Number(fg.finished_stock_qty || 0) || Number(fg.pending_qty || 0)
+  // 可发跟库存走，不跟计划剩余挂钩
+  const shipable = Number(fg.shippable_qty != null ? fg.shippable_qty : stock)
+  return {
+    row_key: `${fg.ship_plan_id || 0}|${fg.line_key}`,
+    ship_plan_id: Number(fg.ship_plan_id || 0),
+    ship_plan_no: String(fg.ship_plan_no || ''),
+    plan_date: String(fg.plan_date || ''),
+    line_key: fg.line_key,
+    customer_id: fg.customer_id || '',
+    customer_name: fg.customer_name || '',
+    purchase_no: fg.purchase_no || '',
+    model_code: fg.model_code || '',
+    model_name: fg.model_name || '',
+    category: String(fg.category || ''),
+    plan_qty: planQty,
+    packed_qty: Number(fg.packed_qty || fg.inbound_qty || 0),
+    shipped_qty: planShipped,
+    remain_qty: remain,
+    board_stock_qty: Number(fg.board_stock_qty || 0),
+    finished_stock_qty: Number(fg.finished_stock_qty || 0),
+    awaiting_qty: Number(fg.awaiting_qty || 0),
+    pending_qty: shipable,
+    open_box_count: Number(fg.open_box_count || 0),
+    sealed_box_count: Number(fg.sealed_box_count || 0),
+    box_count: Number(fg.box_count || 0),
+    box_nos: String(fg.sealed_box_nos || fg.box_nos || ''),
+  }
+}
+
+async function loadShipPlanPanel() {
+  const pid = routeShipPlanId.value
+  const kw = q.value.trim() || undefined
+  const cat = categoryFilter.value || undefined
+  const [planRows, stockRows] = await Promise.all([
+    fetchFinishedGoods({
+      shipPlanId: pid || undefined,
+      packToday: true,
+      planDate: pid ? undefined : planDateFilter.value || 'all',
+      category: cat,
+      keyword: kw,
+    }),
+    // 有库存即可发：补入未挂在当前计划窗口、但仍有封箱库存的行
+    pid
+      ? Promise.resolve([])
+      : fetchFinishedGoods({
+          onlyWithInbound: true,
+          category: cat,
+          keyword: kw,
+        }),
+  ])
+  const byKey = new Map<string, PlanShipRow>()
+  for (const fg of planRows || []) {
+    const row = mapFgToPlanRow(fg)
+    // 隐藏已完成：计划剩余=0 且无可发库存
+    if (hideCompleted.value && row.remain_qty <= 1e-6 && row.pending_qty <= 0 && row.plan_qty > 0) {
+      continue
+    }
+    byKey.set(row.line_key, row)
+  }
+  for (const fg of stockRows || []) {
+    const lk = fg.line_key
+    if (!lk || byKey.has(lk)) continue
+    const pending = Number(fg.pending_qty || 0)
+    if (pending <= 0) continue
+    const catNorm = String(fg.category || categoryFilter.value || '')
+    const isBoard = !catNorm || catNorm === 'board' || catNorm === 'pcba'
+    byKey.set(
+      lk,
+      mapFgToPlanRow({
+        ...fg,
+        category: catNorm || (isBoard ? 'board' : 'finished'),
+        board_stock_qty: isBoard ? pending : 0,
+        finished_stock_qty: isBoard ? 0 : pending,
+        shippable_qty: pending,
+        plan_qty: 0,
+        plan_shipped_qty: 0,
+        plan_remain_qty: 0,
+      }),
+    )
+  }
+  planShipRows.value = [...byKey.values()].sort((a, b) => {
+    const stockDiff = Number(b.pending_qty || 0) - Number(a.pending_qty || 0)
+    if (stockDiff) return stockDiff
+    return String(a.customer_name || '').localeCompare(String(b.customer_name || ''), 'zh')
+  })
+  planSelected.value = []
+  planTableRef.value?.clearSelection?.()
+}
+
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const [list, wait] = await Promise.all([fetchSalesIssues({ q: q.value || undefined }), fetchIssueReady()])
     rows.value = list.items || []
     readyAll.value = wait.items || []
-    syncIssueTableHeight()
+    await loadShipPlanPanel()
     if (routeSoId.value) soId.value = routeSoId.value
     await maybeOfferCreateFromSo()
     await maybeFocusSoIssue()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
+  }
+}
+
+function planRowSelectable(row: PlanShipRow) {
+  return (row.pending_qty || 0) > 0
+}
+
+function onPlanSelectionChange(rowsSel: PlanShipRow[]) {
+  planSelected.value = rowsSel
+}
+
+function openPlanShip(row: PlanShipRow) {
+  shipTarget.lineKey = row.line_key
+  shipTarget.pendingQty = row.pending_qty || 0
+  shipTarget.lines = []
+  shipTarget.shipPlanId = row.ship_plan_id || 0
+  shipOpen.value = true
+}
+
+function openPlanBatchShip() {
+  const picks = planSelected.value.filter((r) => (r.pending_qty || 0) > 0)
+  const source = picks.length ? picks : planShipable.value
+  if (!source.length) {
+    ElMessage.warning('暂无可发货行（需已包装待出库）')
+    return
+  }
+  const custIds = [...new Set(source.map((r) => (r.customer_id || '').trim()).filter(Boolean))]
+  if (custIds.length !== 1) {
+    ElMessage.warning('批量发货须为同一客户，请先勾选同一客户行')
+    return
+  }
+  const planIds = [...new Set(source.map((r) => r.ship_plan_id).filter(Boolean))]
+  if (planIds.length !== 1) {
+    ElMessage.warning('批量发货须为同一发货计划，请先勾选同一计划行')
+    return
+  }
+  shipTarget.lineKey = ''
+  shipTarget.pendingQty = source.reduce((s, r) => s + (r.pending_qty || 0), 0)
+  shipTarget.shipPlanId = planIds[0]
+  shipTarget.lines = source.map((r) => ({
+    line_key: r.line_key,
+    purchase_no: r.purchase_no,
+    model_code: r.model_code,
+    pending_qty: r.pending_qty || 0,
+    customer_id: r.customer_id,
+    customer_name: r.customer_name,
+  }))
+  shipOpen.value = true
+}
+
+function clearShipPlan() {
+  const next = { ...route.query } as Record<string, string>
+  delete next.ship_plan_id
+  delete next.plan_no
+  void router.replace({ path: route.path, query: next })
+}
+
+async function onPlanShipped() {
+  shipOpen.value = false
+  await loadShipPlanPanel()
+  void refreshPendingCount()
+}
+
+async function refreshPendingCount() {
+  try {
+    const data = await fetchPendingShipApprovals(200)
+    if (!pendingOpen.value) pendingItems.value = data.items || []
+  } catch {
+    /* ignore badge refresh errors */
   }
 }
 
@@ -335,26 +945,6 @@ function openFromSo() {
   soOpen.value = true
 }
 
-async function onFromFg(row: { fg_id: number }) {
-  try {
-    const iss = await createIssueFromFg(row.fg_id)
-    ElMessage.success(`已建出库单 ${iss.issue_no}，请过账`)
-    await load()
-    try {
-      await ElMessageBox.confirm('出库单已生成。下一步：审核出库扣成品库存。', '下一步', {
-        type: 'success',
-        confirmButtonText: '去审核',
-        cancelButtonText: '稍后',
-      })
-      await openDoc(iss)
-    } catch {
-      /* 稍后 */
-    }
-  } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '失败')
-  }
-}
-
 async function onFromSo() {
   saving.value = true
   try {
@@ -362,16 +952,11 @@ async function onFromSo() {
     ElMessage.success(`已下推 ${iss.issue_no}`)
     soOpen.value = false
     await load()
-    try {
-      await ElMessageBox.confirm('出库单已生成。下一步：审核出库。', '下一步', {
-        type: 'success',
-        confirmButtonText: '打开出库单',
-        cancelButtonText: '稍后',
-      })
-      await openDoc(iss)
-    } catch {
-      /* 稍后 */
-    }
+    await offerNextStep(router, {
+      message: '出库单已生成。下一步：审核出库。',
+      primary: { label: '打开出库单', run: () => openDoc(iss) },
+      type: 'success',
+    })
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '下推失败')
   } finally {
@@ -453,29 +1038,18 @@ async function onApprove(row: SalesIssue) {
     ElMessage.success('已审核出库')
     if (current.value?.id === row.id) current.value = doc
     await load()
-    // 出库过账 → 先登记打包条码 → 再生成发货单
-    try {
-      await ElMessageBox.confirm('出库已过账。下一步：登记打包条码。', '下一步', {
-        type: 'success',
-        confirmButtonText: '去打包',
-        cancelButtonText: '跳过，去发货',
-        distinguishCancelAndClose: true,
-      })
-      openPack(doc)
-    } catch (e) {
-      if (e === 'cancel') {
-        try {
-          await ElMessageBox.confirm('未登记打包条码。下一步：生成发货单。', '下一步', {
-            type: 'success',
-            confirmButtonText: '去发货',
-            cancelButtonText: '稍后',
-          })
-          await onDelivery(doc)
-        } catch {
-          /* 稍后 */
-        }
-      }
-    }
+    await offerNextStep(
+      router,
+      {
+        ...NextStepPresets.afterSalesIssueApproved({
+          id: doc.id,
+          q: doc.issue_no || doc.so_no || undefined,
+          so_id: doc.so_id || routeSoId.value || null,
+        }),
+        primary: { label: '去打包', run: () => openPack(doc) },
+        secondary: { label: '去送货单', run: () => onDelivery(doc) },
+      },
+    )
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '审核失败')
   } finally {
@@ -535,16 +1109,11 @@ async function onPack() {
     packOpen.value = false
     await load()
     if (row.status === 'posted') {
-      try {
-        await ElMessageBox.confirm('打包条码已登记。下一步：生成发货单。', '下一步', {
-          type: 'success',
-          confirmButtonText: '去发货',
-          cancelButtonText: '稍后',
-        })
-        await onDelivery(row)
-      } catch {
-        /* 稍后 */
-      }
+      await offerNextStep(router, {
+        message: '打包条码已登记。下一步：生成发货单。',
+        primary: { label: '去发货', run: () => onDelivery(row) },
+        type: 'success',
+      })
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '登记失败')
@@ -562,6 +1131,76 @@ function goAftersalesReturn(row: SalesIssue) {
     row.issue_no ? `q=${encodeURIComponent(row.issue_no)}` : '',
   ].filter(Boolean)
   void router.push(`/aftersales/returns?${parts.join('&')}`)
+}
+
+function openPendingApprove() {
+  pendingOpen.value = true
+}
+
+function onPendingSelectionChange(rows: PendingShipApprovalItem[]) {
+  pendingSelected.value = rows
+}
+
+function pendingSelectable(row: PendingShipApprovalItem) {
+  if (!pendingSelected.value.length) return true
+  const cust = (pendingSelected.value[0]?.customer_name || '').trim()
+  return (row.customer_name || '').trim() === cust
+}
+
+async function loadPendingApprovals() {
+  pendingLoading.value = true
+  try {
+    const data = await fetchPendingShipApprovals(200)
+    pendingItems.value = data.items || []
+    pendingSelected.value = []
+    pendingTableRef.value?.clearSelection?.()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '加载待审失败')
+  } finally {
+    pendingLoading.value = false
+  }
+}
+
+async function onApproveMerge(printAfter: boolean) {
+  const rows = pendingSelected.value
+  if (!rows.length) {
+    ElMessage.warning('请勾选待审批次')
+    return
+  }
+  const custs = [...new Set(rows.map((r) => (r.customer_name || '').trim()))]
+  if (custs.length > 1) {
+    ElMessage.error('只能合并同一客户的待审出库')
+    return
+  }
+  const totalQty = rows.reduce((s, r) => s + Number(r.qty || 0), 0)
+  try {
+    await ElMessageBox.confirm(
+      `审核 ${rows.length} 笔（${custs[0] || '未填客户'}，共 ${totalQty} 片）并合并为一张发货单？`,
+      printAfter ? '审核并打印' : '审核发货',
+      { type: 'warning', confirmButtonText: printAfter ? '审核并打印' : '审核', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  pendingActing.value = true
+  pendingPrintAfter.value = printAfter
+  try {
+    const res = await approveMergeShipments(rows.map((r) => r.id))
+    ElMessage.success(res.message || '已审核')
+    if (printAfter && res.slip_id) {
+      window.open(`/static/ship_print.html?slip_id=${res.slip_id}`, '_blank')
+    } else if (printAfter && res.shipment_ids?.[0]) {
+      window.open(`/static/ship_print.html?id=${res.shipment_ids[0]}`, '_blank')
+    }
+    await loadPendingApprovals()
+    await loadShipPlanPanel()
+    if (!pendingItems.value.length) pendingOpen.value = false
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '审核失败')
+  } finally {
+    pendingActing.value = false
+    pendingPrintAfter.value = false
+  }
 }
 
 function goPackBoxes() {
@@ -596,10 +1235,11 @@ async function onDelivery(row: SalesIssue) {
 }
 
 watch(
-  () => [route.query.q, route.query.so_id, route.query.create],
-  ([qv, sid]) => {
-    if (qv != null) q.value = String(qv)
-    const n = Number(sid || 0)
+  () => [route.query.q, route.query.so_id, route.query.create, route.query.ship_plan_id],
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
+    const n = Number(route.query.so_id || 0)
     if (n > 0) {
       soId.value = n
       offeredCreateFromSo = false
@@ -608,6 +1248,18 @@ watch(
     void load()
   },
 )
+
+watch(
+  () => String(route.query.pending_approve || ''),
+  (v) => {
+    if (v === '1') openPendingApprove()
+  },
+  { immediate: true },
+)
+
+onMounted(() => {
+  void refreshPendingCount()
+})
 
 watch(
   () => [route.query.id, route.query.pack, route.query.so_id],
@@ -630,11 +1282,45 @@ watch(
   { immediate: true },
 )
 
-onMounted(() => {
-  syncIssueTableHeight()
-  window.addEventListener('resize', syncIssueTableHeight)
-})
-onUnmounted(() => window.removeEventListener('resize', syncIssueTableHeight))
-watch(ready, () => syncIssueTableHeight())
 usePageReload(load)
 </script>
+
+<style scoped>
+.cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.25;
+}
+.muted {
+  font-size: 12px;
+  color: var(--erp-text-muted, #909399);
+}
+.qty-hot {
+  color: #e6a23c;
+  font-weight: 600;
+}
+.qty-stock {
+  color: #67c23a;
+  font-weight: 600;
+}
+.qty-muted {
+  color: var(--erp-text-muted, #909399);
+}
+.is-muted-ship {
+  opacity: 0.45;
+}
+.pending-tip {
+  margin: 0 0 10px;
+  color: var(--erp-text-muted, #909399);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.pending-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+</style>

@@ -114,13 +114,13 @@ function onStep(s: ShipFlowStep) {
 <style scoped>
 .ship {
   height: 100%;
-  min-height: calc(100vh - 96px);
   display: flex;
   flex-direction: column;
   background: var(--erp-bg-page, #eef1f6);
   color: var(--erp-text, #1f2937);
   padding: 12px 16px 16px;
   box-sizing: border-box;
+  min-height: 0;
 }
 
 .ship-bar {
@@ -245,9 +245,11 @@ function onStep(s: ShipFlowStep) {
   flex: 1;
   min-height: 0;
   padding: 0;
+  display: flex;
+  flex-direction: column;
 }
 
-.ship-table :deep(.el-table__row) {
-  cursor: pointer;
+.ship-table > :deep(.el-table) {
+  flex: 1;
 }
 </style>

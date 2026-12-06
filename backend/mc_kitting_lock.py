@@ -39,6 +39,272 @@ def clear_mc_kitting_cache() -> None:
     _MC_KIT_CACHE.clear()
 
 
+def resolve_mc_kit_list_display(
+    *,
+    mc_kit_status: str | None,
+    mc_kit_status_label: str | None,
+    material_lock_status: str | None,
+    progress_issued_sets: float | int | None = 0,
+    pick_statuses: list[str] | tuple[str, ...] | None = None,
+    has_shop_progress: bool = False,
+) -> tuple[str, str]:
+    """订单进度「齐套」列展示口径（不改锁帐、不补历史锁）。
+
+    1) 已锁帐 → 沿用物控结论（齐套/部分齐/欠料…）
+    2) 未锁但已领料（进度已领/车间已领用）→「已领料」
+    3) 未锁未领但已有过站/产出 →「已开线」
+    4) 其余 →「未运算」
+    """
+    lock = (material_lock_status or "").strip()
+    st = (mc_kit_status or "").strip() or "pending"
+    lab = (mc_kit_status_label or "").strip()
+    if lock == "posted":
+        if not lab or lab in ("—", "-"):
+            lab = {
+                "ready": "齐套",
+                "partial": "部分齐",
+                "shortage": "欠料",
+                "unkit": "欠料",
+                "no_bom": "无BOM",
+                "empty_bom": "BOM空",
+            }.get(st, lab or "齐套")
+        return st, lab
+
+    # 本页临时运算结论（未锁）仍优先展示，避免刚算完被「已领料」盖掉
+    if st not in ("pending", "issued", "in_prod", "", "none"):
+        return st, lab or st
+
+    issued = float(progress_issued_sets or 0) > 1e-9
+    pick_issued = any((p or "").strip().lower() == "issued" for p in (pick_statuses or []))
+    if issued or pick_issued:
+        return "issued", "已领料"
+    if has_shop_progress:
+        return "in_prod", "已开线"
+    return "pending", "未运算"
+
+
+def backfill_issued_as_locked_ready(
+    db: Session,
+    *,
+    operator: str = "system-backfill-issued",
+    limit_so: int = 5000,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """历史补记：已领料且在产、尚未锁帐的销售订单行 → 登记「已锁+齐套」。
+
+    仅写锁单头+快照，不占 locked_qty、不扣库存、不新建排产。
+    用于现场已领料旁路后，把流程状态补成与事实一致。
+    """
+    from models import ErpSalesOrder, ProductionOrder
+
+    try:
+        from board_progress import normalize_code
+    except Exception:
+
+        def normalize_code(v: Any) -> str:  # type: ignore[misc]
+            return str(v or "").strip().upper()
+
+    op = (operator or "").strip() or "system-backfill-issued"
+    # 在产加工单且已有领料套数
+    mos = (
+        db.query(ProductionOrder)
+        .filter(
+            ProductionOrder.source_so_id.isnot(None),
+            ProductionOrder.issued_sets > 0,
+            ProductionOrder.status.notin_(("void", "closed", "cancelled")),
+        )
+        .order_by(ProductionOrder.id.desc())
+        .all()
+    )
+    # so_id -> {line candidates by material}
+    want_by_so: dict[int, dict[str, Any]] = {}
+    for mo in mos:
+        sid = int(mo.source_so_id or 0)
+        if sid <= 0:
+            continue
+        bucket = want_by_so.setdefault(
+            sid,
+            {"materials": set(), "issued_sets": 0.0, "mo_nos": []},
+        )
+        code = normalize_code(mo.material_code)
+        if code:
+            bucket["materials"].add(code)
+        bucket["issued_sets"] = float(bucket["issued_sets"] or 0) + float(mo.issued_sets or 0)
+        if mo.mo_no:
+            bucket["mo_nos"].append(str(mo.mo_no))
+
+    created = 0
+    skipped_locked = 0
+    skipped_no_line = 0
+    skipped_whole_lock = 0
+    so_touched = 0
+    line_touched = 0
+    samples: list[dict[str, Any]] = []
+
+    for sid, meta in list(want_by_so.items())[: max(1, min(int(limit_so or 5000), 20000))]:
+        so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == sid).first()
+        if not so:
+            continue
+        if (so.status or "") in ("void",):
+            continue
+
+        existing = posted_locks_for_so(db, sid)
+        locked_line_ids: set[int] = set()
+        has_whole = False
+        for lk in existing:
+            lids = _parse_lock_line_ids(lk)
+            if not lids:
+                has_whole = True
+            else:
+                locked_line_ids.update(lids)
+        if has_whole:
+            skipped_whole_lock += 1
+            continue
+
+        lines = (
+            db.query(ErpSalesOrderLine)
+            .filter(ErpSalesOrderLine.so_id == sid)
+            .order_by(ErpSalesOrderLine.sort_order, ErpSalesOrderLine.id)
+            .all()
+        )
+        mats = meta.get("materials") or set()
+        candidates: list[ErpSalesOrderLine] = []
+        for ln in lines:
+            lid = int(ln.id)
+            if lid in locked_line_ids:
+                skipped_locked += 1
+                continue
+            if float(ln.qty or 0) <= 0:
+                continue
+            code = normalize_code(ln.material_code)
+            # 有加工单料号集合则按料号对齐；集合空则整单未锁行都补（极少）
+            if mats and code and code not in mats:
+                continue
+            candidates.append(ln)
+        # 仅当本单还没有任何锁、且料号全对不齐时，才整单未锁行兜底（避免误锁同单其它未领机型）
+        if not candidates and mats and not locked_line_ids:
+            for ln in lines:
+                lid = int(ln.id)
+                if float(ln.qty or 0) <= 0:
+                    continue
+                candidates.append(ln)
+
+        if not candidates:
+            skipped_no_line += 1
+            continue
+
+        line_ids = [int(ln.id) for ln in candidates]
+        snap_items = []
+        for ln in candidates:
+            snap_items.append(
+                {
+                    "so_id": sid,
+                    "so_no": so.so_no or "",
+                    "so_status": so.status or "",
+                    "customer_name": so.customer_name or "",
+                    "customer_code": (so.customer_code or "").strip(),
+                    "line_id": int(ln.id),
+                    "material_code": ln.material_code or "",
+                    "material_name": ln.material_name or "",
+                    "qty": float(ln.qty or 0),
+                    "unit": ln.unit or "PCS",
+                    "due_date": (ln.due_date or so.delivery_date or "").strip(),
+                    "bom_model_id": ln.bom_model_id,
+                    "kitting_status": "ready",
+                    "kitting_status_label": "齐套",
+                    "component_count": 0,
+                    "shortage_count": 0,
+                    "components": [],
+                    "computed": True,
+                    "backfill": True,
+                    "backfill_reason": "issued_in_process",
+                }
+            )
+        snap = {
+            "mode": "run",
+            "run_at": _now().isoformat(),
+            "items": snap_items,
+            "frozen": True,
+            "so_line_ids": line_ids,
+            "backfill": True,
+            "backfill_reason": "issued_in_process",
+        }
+        mo_hint = ",".join(list(dict.fromkeys(meta.get("mo_nos") or []))[:6])
+        remark = (
+            f"历史补记：已领料在产视作已运算已锁（不占库）；"
+            f"机型行 {len(line_ids)} 条；issued≈{round(float(meta.get('issued_sets') or 0), 3)}"
+            + (f"；MO {mo_hint}" if mo_hint else "")
+        )
+        so_touched += 1
+        line_touched += len(line_ids)
+        if dry_run:
+            if len(samples) < 12:
+                samples.append(
+                    {
+                        "so_id": sid,
+                        "so_no": so.so_no,
+                        "line_ids": line_ids,
+                        "issued_sets": meta.get("issued_sets"),
+                    }
+                )
+            created += 1
+            continue
+
+        lock_no = next_doc_number(db, "so_material_lock")
+        lock = SoMaterialLock(
+            lock_no=lock_no,
+            so_id=sid,
+            so_no=so.so_no or "",
+            status="posted",
+            line_count=0,
+            total_qty=0,
+            locked_by=op,
+            locked_at=_now(),
+            remark=remark[:512],
+            kit_status="ready",
+            kit_status_label="齐套",
+            kit_shortage_count=0,
+            kit_snapshot_json=json.dumps(snap, ensure_ascii=False, default=str),
+            so_line_ids_json=json.dumps(line_ids, ensure_ascii=False),
+        )
+        db.add(lock)
+        db.flush()
+        created += 1
+        if len(samples) < 12:
+            samples.append(
+                {
+                    "so_id": sid,
+                    "so_no": so.so_no,
+                    "lock_no": lock.lock_no,
+                    "line_ids": line_ids,
+                }
+            )
+        if created % 50 == 0:
+            db.commit()
+
+    if not dry_run and created:
+        clear_mc_kitting_cache()
+        try:
+            from production_service import invalidate_pick_status_cache
+
+            invalidate_pick_status_cache()
+        except Exception:
+            pass
+        db.flush()
+
+    return {
+        "dry_run": bool(dry_run),
+        "candidate_so": len(want_by_so),
+        "so_touched": so_touched,
+        "line_touched": line_touched,
+        "locks_created": created,
+        "skipped_whole_lock": skipped_whole_lock,
+        "skipped_locked_lines": skipped_locked,
+        "skipped_no_line": skipped_no_line,
+        "samples": samples,
+    }
+
+
 def _now() -> datetime:
     return datetime.utcnow()
 
@@ -768,16 +1034,16 @@ def lock_and_deduct_so_materials(
     reserved: list[dict] = []
     short_items: list[dict] = []
     if not snapshot_only:
-        can_take_any = False
+    can_take_any = False
         for item in need_rows:
-            for mat in _materials_by_owners(db, item["material_code"], item["owners"]):
-                avail = round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
+        for mat in _materials_by_owners(db, item["material_code"], item["owners"]):
+            avail = round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
                 if avail > 1e-9:
-                    can_take_any = True
-                    break
-            if can_take_any:
+                can_take_any = True
                 break
-        if not can_take_any:
+        if can_take_any:
+            break
+    if not can_take_any:
             # 齐套算到的可用量可能在线边；锁帐只占主仓，主仓为 0 时改为仅快照
             snapshot_only = True
 
@@ -785,29 +1051,29 @@ def lock_and_deduct_so_materials(
         # 按机型顺序逐行占库：先序机型先锁到料
         for item in need_rows:
             taken, short = _reserve_component(
-                db,
-                material_code=item["material_code"],
-                material_name=item["material_name"],
-                need=float(item["qty"]),
-                owners=item["owners"],
-                process=item.get("process") or "",
-                allow_partial=True,
-            )
+            db,
+            material_code=item["material_code"],
+            material_name=item["material_name"],
+            need=float(item["qty"]),
+            owners=item["owners"],
+            process=item.get("process") or "",
+            allow_partial=True,
+        )
             for t in taken:
                 t["fg_code"] = item.get("fg_code") or ""
                 t["line_id"] = item.get("line_id") or 0
             reserved.extend(taken)
-            if short > 1e-6:
-                short_items.append(
-                    {
-                        "material_code": item["material_code"],
-                        "material_name": item["material_name"],
+        if short > 1e-6:
+            short_items.append(
+                {
+                    "material_code": item["material_code"],
+                    "material_name": item["material_name"],
                         "fg_code": item.get("fg_code") or "",
-                        "need_qty": float(item["qty"]),
-                        "locked_qty": round(float(item["qty"]) - short, 4),
-                        "short_qty": short,
-                    }
-                )
+                    "need_qty": float(item["qty"]),
+                    "locked_qty": round(float(item["qty"]) - short, 4),
+                    "short_qty": short,
+                }
+            )
 
         if not reserved:
             snapshot_only = True
@@ -935,8 +1201,26 @@ def lock_and_deduct_so_materials(
             )
         )
     clear_mc_kitting_cache()
+    try:
+        from production_service import invalidate_pick_status_cache
+
+        invalidate_pick_status_cache()
+    except Exception:
+        pass
     db.flush()
     kit_result = locked_kit_view(db, int(so.id), so_line_ids=locked_so_line_ids or None)
+    # 根治：锁料后强制写 ems_so 进度投影，并收掉 ems|MO 孤儿（草稿单也能对齐齐套列）
+    try:
+        from progress_bridge_service import ensure_progress_for_so, heal_mo_keyed_progress_orphans
+
+        ensure_progress_for_so(db, int(so.id))
+        heal_mo_keyed_progress_orphans(db, so_id=int(so.id), limit=200)
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).exception(
+            "齐套锁料后进度投影修复失败 so_id=%s lock=%s", so.id, lock.lock_no
+        )
     auto_plan = None
     try:
         from planning_service import ensure_draft_production_after_kit_lock
@@ -955,7 +1239,7 @@ def lock_and_deduct_so_materials(
         import logging
 
         logging.getLogger(__name__).exception(
-            "齐套锁料后自动建生产计划草稿失败 so_id=%s lock=%s", so.id, lock.lock_no
+            "齐套锁料后自动建排产计划草稿失败 so_id=%s lock=%s", so.id, lock.lock_no
         )
         auto_plan = None
     return {
@@ -1138,6 +1422,12 @@ def unlock_and_restore_so_materials(
             ) from None
 
     clear_mc_kitting_cache()
+    try:
+        from production_service import invalidate_pick_status_cache
+
+        invalidate_pick_status_cache()
+    except Exception:
+        pass
     db.flush()
     primary = plans[0][0]
     unlocked = sorted({int(x) for x in released_line_ids if int(x or 0) > 0})
@@ -1160,6 +1450,48 @@ def unlock_and_restore_so_materials(
     }
 
 
+def soft_lock_hold_qty(
+    db: Session,
+    lock: SoMaterialLock,
+    *,
+    material_id: int,
+    material_code: str = "",
+) -> float:
+    """本锁帐对指定库存行（或同料号）的剩余占用。"""
+    if not lock:
+        return 0.0
+    lines = (
+        db.query(SoMaterialLockLine)
+        .filter(SoMaterialLockLine.lock_id == int(lock.id))
+        .order_by(SoMaterialLockLine.id)
+        .all()
+    )
+    code = (material_code or "").strip().lower()
+    total = 0.0
+    for ln in lines:
+        if (ln.movement_ref or "").strip():
+            continue
+        hold = round(float(ln.qty or 0), 4)
+        if hold <= 1e-9:
+            continue
+        mid = int(ln.material_id or 0)
+        if mid == int(material_id):
+            total = round(total + hold, 4)
+            continue
+        if code and (ln.material_code or "").strip().lower() == code:
+            total = round(total + hold, 4)
+    return total
+
+
+def soft_locks_for_so(db: Session, so_id: int) -> list[SoMaterialLock]:
+    """销售单下全部已过账软锁（含按机型多把锁）。"""
+    out: list[SoMaterialLock] = []
+    for lk in posted_locks_for_so(db, so_id):
+        if is_soft_material_lock(db, lk):
+            out.append(lk)
+    return out
+
+
 def consume_soft_lock_on_issue(
     db: Session,
     lock: SoMaterialLock,
@@ -1168,7 +1500,7 @@ def consume_soft_lock_on_issue(
     qty: float,
     material_code: str = "",
 ) -> float:
-    """领料时从软锁帐释放占用：减少 locked_qty，返回实际释放量。"""
+    """领料时从软锁帐释放占用：只减本锁行与对应 locked_qty，绝不兜底吃别单占用。"""
     need = round(float(qty or 0), 4)
     if need <= 1e-9 or not lock:
         return 0.0
@@ -1210,15 +1542,32 @@ def consume_soft_lock_on_issue(
             mat.locked_qty = round(max(0.0, float(mat.locked_qty or 0) - use), 4)
             mat.updated_at = _now()
         total = round(total + use, 4)
-    # 领料仓与锁帐仓不一致时，仍释放领料仓占用（兜底）
-    if total + 1e-9 < need:
-        gap = round(need - total, 4)
-        mat = db.query(WarehouseMaterial).filter(WarehouseMaterial.id == int(material_id)).first()
-        if mat and float(mat.locked_qty or 0) > 1e-9:
-            use = round(min(float(mat.locked_qty or 0), gap), 4)
-            mat.locked_qty = round(max(0.0, float(mat.locked_qty or 0) - use), 4)
-            mat.updated_at = _now()
-            total = round(total + use, 4)
+    return total
+
+
+def consume_soft_locks_on_issue(
+    db: Session,
+    locks: list[SoMaterialLock],
+    *,
+    material_id: int,
+    qty: float,
+    material_code: str = "",
+) -> float:
+    """按销售单多把软锁依次释放，直到满足发料量。"""
+    left = round(float(qty or 0), 4)
+    total = 0.0
+    for lk in locks or []:
+        if left <= 1e-9:
+            break
+        got = consume_soft_lock_on_issue(
+            db,
+            lk,
+            material_id=material_id,
+            qty=left,
+            material_code=material_code,
+        )
+        total = round(total + got, 4)
+        left = round(left - got, 4)
     return total
 
 
@@ -1257,3 +1606,216 @@ def restore_soft_lock_on_reverse(
         mat.locked_qty = round(float(mat.locked_qty or 0) + need, 4)
         mat.updated_at = _now()
     return need
+
+
+def _norm_mat_code(code: str) -> str:
+    try:
+        from engineering_service import normalize_code
+
+        return normalize_code(code) or (code or "").strip().upper()
+    except Exception:
+        return (code or "").strip().upper()
+
+
+def so_ids_touched_by_inbound_materials(db: Session, material_codes: list[str] | set[str]) -> list[int]:
+    """入库料号 → 可能受影响的销售单（已锁欠料 / 欠料通知）。"""
+    raw = [(c or "").strip() for c in (material_codes or []) if (c or "").strip()]
+    codes = {_norm_mat_code(c) for c in raw}
+    codes.discard("")
+    if not codes:
+        return []
+    # 库内料号大小写不一：原值 + 规范化一起查
+    code_list = list({*raw, *codes})[:300]
+    so_ids: set[int] = set()
+
+    # 1) 锁料明细命中
+    for (sid,) in (
+        db.query(SoMaterialLock.so_id)
+        .join(SoMaterialLockLine, SoMaterialLockLine.lock_id == SoMaterialLock.id)
+        .filter(
+            SoMaterialLock.status == "posted",
+            SoMaterialLockLine.material_code.in_(code_list),
+        )
+        .distinct()
+        .all()
+    ):
+        if sid:
+            so_ids.add(int(sid))
+
+    # 2) 未关闭欠料通知
+    try:
+        from models import McShortageNotice
+
+        notices = (
+            db.query(McShortageNotice)
+            .filter(McShortageNotice.status.in_(("open", "following")))
+            .order_by(McShortageNotice.id.desc())
+            .limit(500)
+            .all()
+        )
+        for row in notices:
+            sid = int(row.so_id or 0)
+            if sid <= 0:
+                continue
+            detail_raw = getattr(row, "shortage_detail_json", "") or ""
+            if not (detail_raw or "").strip():
+                so_ids.add(sid)
+                continue
+            try:
+                detail = json.loads(detail_raw)
+            except Exception:
+                so_ids.add(sid)
+                continue
+            if not isinstance(detail, list):
+                so_ids.add(sid)
+                continue
+            detail_codes = {_norm_mat_code(str(x.get("material_code") or "")) for x in detail if isinstance(x, dict)}
+            if detail_codes & codes:
+                so_ids.add(sid)
+    except Exception:
+        pass
+
+    # 3) 欠料锁单快照组件命中（缺料项可能未占库，明细表无行）
+    if len(so_ids) < 40:
+        from sqlalchemy import or_
+
+        locks = (
+            db.query(SoMaterialLock)
+            .filter(
+                SoMaterialLock.status == "posted",
+                or_(
+                    SoMaterialLock.kit_shortage_count > 0,
+                    SoMaterialLock.kit_status.in_(("partial", "shortage", "short")),
+                ),
+            )
+            .order_by(SoMaterialLock.id.desc())
+            .limit(200)
+            .all()
+        )
+        for lock in locks:
+            sid = int(lock.so_id or 0)
+            if sid <= 0 or sid in so_ids:
+                continue
+            raw = getattr(lock, "kit_snapshot_json", None) or ""
+            if not raw:
+                continue
+            # 粗筛：任一料号字面出现再解析
+            if not any((c and c in raw) for c in code_list):
+                continue
+            try:
+                snap = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(snap, dict):
+                continue
+            hit = False
+            for it in snap.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
+                for comp in it.get("components") or []:
+                    if not isinstance(comp, dict):
+                        continue
+                    if _norm_mat_code(str(comp.get("material_code") or "")) in codes:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                so_ids.add(sid)
+
+    return sorted(so_ids)[:40]
+
+
+def refresh_kit_locks_after_inbound(
+    db: Session,
+    *,
+    material_codes: list[str] | None = None,
+    so_ids: list[int] | None = None,
+    operator: str = "入库",
+) -> dict[str, Any]:
+    """入库/反审后：对受影响销售单的已锁行重跑齐套，写回锁单快照（不改占库量）。
+
+    so_ids 有值时按指定销售单刷新（物料进度自愈/手工重算）；否则按入库料号反查。
+    """
+    codes = [(c or "").strip() for c in (material_codes or []) if (c or "").strip()]
+    if so_ids:
+        so_ids = sorted({int(x) for x in so_ids if int(x or 0) > 0})[:40]
+    else:
+        so_ids = so_ids_touched_by_inbound_materials(db, codes)
+    if not so_ids:
+        return {"so_count": 0, "lock_updated": 0, "operator": operator or ""}
+
+    from planning_service import run_mc_kitting
+
+    clear_mc_kitting_cache()
+    lock_updated = 0
+    for so_id in so_ids:
+        locks = posted_locks_for_so(db, int(so_id))
+        if not locks:
+            continue
+        line_ids: list[int] = []
+        for lock in locks:
+            lids = _parse_lock_line_ids(lock)
+            if lids:
+                line_ids.extend(lids)
+            else:
+                for it in _snapshot_items_of_lock(lock):
+                    lid = int(it.get("line_id") or 0)
+                    if lid > 0:
+                        line_ids.append(lid)
+        line_ids = sorted({int(x) for x in line_ids if int(x or 0) > 0})
+        try:
+            result = run_mc_kitting(
+                db,
+                so_ids=[int(so_id)],
+                so_line_ids=line_ids or None,
+                use_cache=False,
+            )
+        except Exception:
+            continue
+        items = [it for it in (result.get("items") or []) if isinstance(it, dict)]
+        by_line = {
+            int(it.get("line_id") or 0): it
+            for it in items
+            if int(it.get("line_id") or 0) > 0 and int(it.get("so_id") or 0) in (0, int(so_id))
+        }
+        so_items = [it for it in items if int(it.get("so_id") or 0) in (0, int(so_id))]
+        run_at = (result.get("run_at") or _now().isoformat())
+        for lock in locks:
+            lids = _parse_lock_line_ids(lock)
+            if lids:
+                new_items = [by_line[lid] for lid in lids if lid in by_line]
+            else:
+                new_items = list(so_items)
+            if not new_items and so_items:
+                new_items = list(so_items)
+            if not new_items:
+                continue
+            kit_st, kit_lab, kit_short = _kit_status_from_items(new_items)
+            # 行级若全是 shortage，锁单头也标 shortage，便于列表「欠料」
+            row_sts = {str(it.get("kitting_status") or "") for it in new_items}
+            if kit_short > 0 and row_sts and row_sts <= {"shortage", "short"}:
+                kit_st, kit_lab = "shortage", "欠料"
+            snap = {
+                "mode": "run",
+                "run_at": run_at,
+                "items": new_items,
+                "frozen": True,
+                "so_line_ids": lids or [int(it.get("line_id") or 0) for it in new_items if int(it.get("line_id") or 0) > 0],
+                "refreshed_by": "inbound",
+                "refreshed_op": (operator or "")[:64],
+            }
+            try:
+                snap_json = json.dumps(snap, ensure_ascii=False, default=str)
+            except Exception:
+                snap_json = ""
+            lock.kit_status = kit_st
+            lock.kit_status_label = kit_lab
+            lock.kit_shortage_count = int(kit_short or 0)
+            if snap_json:
+                lock.kit_snapshot_json = snap_json
+            lock_updated += 1
+    if lock_updated:
+        db.flush()
+        clear_mc_kitting_cache()
+    return {"so_count": len(so_ids), "lock_updated": lock_updated, "operator": operator or ""}

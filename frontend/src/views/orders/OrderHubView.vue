@@ -2,7 +2,7 @@
   <div class="erp-content">
     <div class="erp-page-card" style="padding: 24px">
       <h2 style="margin: 0 0 8px; font-size: 18px">订单工作台</h2>
-      <p style="margin: 0; color: #64748b; line-height: 1.6">正在转到全链路跟踪…</p>
+      <p style="margin: 0; color: #64748b; line-height: 1.6">正在转到订单进度…</p>
     </div>
   </div>
 </template>

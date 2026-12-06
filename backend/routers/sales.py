@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -19,6 +19,7 @@ from sales_service import (
     create_stock_order,
     delete_sales_order,
     ensure_so_customer_code,
+    find_so_line_history_hint,
     get_sales_order,
     get_sample_order,
     get_stock_order,
@@ -27,6 +28,7 @@ from sales_service import (
     list_sample_orders,
     list_stock_orders,
     apply_so_status_name,
+    reclassify_sales_orders_by_lines,
     sample_order_to_dict,
     sample_to_sales_order,
     sales_line_to_dict,
@@ -35,8 +37,10 @@ from sales_service import (
     set_sample_order_status,
     set_stock_order_status,
     stock_order_to_dict,
+    finance_reject_so,
     submit_so_for_finance,
     update_sales_order,
+    update_so_remark,
     update_sample_order,
     update_stock_order,
 )
@@ -52,6 +56,13 @@ router = APIRouter(
 )
 
 SALES_ROLES = frozenset({"admin", "sales", "pmc", "planner", "warehouse"})
+# 角色管理里勾了业务「PCBA订单」等页的查看/导出时，后端也要认（工程等跨岗查询）
+SALES_PAGES = (
+    "sales-order-board",
+    "sales-order-finished",
+    "sales-order-repair",
+    "sales-order-self",
+)
 FLOW_ROLES = frozenset(
     {
         "admin",
@@ -70,16 +81,69 @@ FLOW_ROLES = frozenset(
 )
 
 
-def require_sales(principal: AuthPrincipal = Depends(require_system_auth)) -> AuthPrincipal:
+def _sales_bypass(principal: AuthPrincipal) -> bool:
     name = (principal.username or "").strip().lower()
-    if principal.role in SALES_ROLES or name in {"wgq", "dx001"}:
+    return principal.role in SALES_ROLES or name in {"wgq", "dx001"}
+
+
+def _sales_has(principal: AuthPrincipal, *actions: str) -> bool:
+    """页面矩阵：任一业务订单页具备指定动作即通过。"""
+    if _sales_bypass(principal):
+        return True
+    if not actions:
+        return principal.has_page(*SALES_PAGES)
+    return any(principal.has_action(p, *actions) for p in SALES_PAGES)
+
+
+def require_sales(principal: AuthPrincipal = Depends(require_system_auth)) -> AuthPrincipal:
+    # 查询：销售角色白名单，或角色管理勾了业务订单「查看」
+    if _sales_has(principal, "view"):
         return principal
     raise HTTPException(status_code=403, detail="无销售模块权限")
+
+
+def require_sales_export(principal: AuthPrincipal = Depends(require_system_auth)) -> AuthPrincipal:
+    # 销售角色保持原导出；跨岗须勾「导出」
+    if _sales_bypass(principal) or any(principal.has_action(p, "export") for p in SALES_PAGES):
+        return principal
+    raise HTTPException(status_code=403, detail="无销售模块导出权限")
+
+
+def require_sales_write(principal: AuthPrincipal = Depends(require_system_auth)) -> AuthPrincipal:
+    """兼容旧依赖：销售角色，或页面勾了 add/edit/delete 任一。"""
+    if _sales_bypass(principal):
+        return principal
+    if any(principal.has_action(p, "add", "edit", "delete") for p in SALES_PAGES):
+        return principal
+    raise HTTPException(status_code=403, detail="无销售模块编辑权限")
+
+
+def _require_sales_actions(*actions: str):
+    """按 MRS 动作鉴权（跨 PCBA/成品/返修/自购料任一页具备即可；销售角色白名单仍放行）。"""
+
+    def _dep(principal: AuthPrincipal = Depends(require_system_auth)) -> AuthPrincipal:
+        if _sales_bypass(principal):
+            return principal
+        if actions and any(principal.has_action(p, *actions) for p in SALES_PAGES):
+            return principal
+        label = "/".join(actions) if actions else "操作"
+        raise HTTPException(status_code=403, detail=f"无销售模块{label}权限")
+
+    return _dep
+
+
+require_sales_add = _require_sales_actions("add")
+require_sales_edit = _require_sales_actions("edit")
+require_sales_delete = _require_sales_actions("delete")
+require_sales_unaudit = _require_sales_actions("unaudit", "edit")
 
 
 def require_flow(principal: AuthPrincipal = Depends(require_system_auth)) -> AuthPrincipal:
     name = (principal.username or "").strip().lower()
     if principal.role in FLOW_ROLES or name in {"wgq", "dx001"}:
+        return principal
+    # 有业务订单查看权也可拉流程链（工程核对等）
+    if _sales_has(principal, "view"):
         return principal
     raise HTTPException(status_code=403, detail="无流程模块权限")
 
@@ -100,7 +164,7 @@ class SoLineIn(BaseModel):
     tax_rate: float = 0
     bom_model_id: Optional[int] = None
     bom_no: str = ""
-    # 商务按型号勾选的大工序码，如 ["SMT","DIP","ICT","ASSY"]
+    # 商务按型号勾选的大工序码，如 ["SMT","DIP","ICT","ASSY","PACK"]
     major_processes: list[str] = Field(default_factory=list)
     remark: str = ""
     sort_order: Optional[int] = None
@@ -116,7 +180,7 @@ class SalesOrderIn(BaseModel):
     salesperson: str = ""
     tax_method: str = ""
     tax_rate: float = 0
-    require_bom: bool = False
+    require_bom: bool = True
     material_source: str = ""
     stencil_source: str = ""
     wave_fixture_source: str = ""
@@ -133,10 +197,18 @@ class StatusIn(BaseModel):
     status: str
 
 
+class SoRemarkIn(BaseModel):
+    remark: str = ""
+
+
 class SoExportIn(BaseModel):
     """勾选导出：优先按行 id；无行 id 时按订单 id 导出其全部明细。"""
 
     line_ids: list[int] = Field(default_factory=list)
+    so_ids: list[int] = Field(default_factory=list)
+
+
+class SoBatchDeleteIn(BaseModel):
     so_ids: list[int] = Field(default_factory=list)
 
 
@@ -176,7 +248,7 @@ def get_sales_order_code(db: Session = Depends(get_db), _: AuthPrincipal = Depen
 def update_sales_order_code(
     body: OrderCodeIn,
     db: Session = Depends(get_db),
-    principal: AuthPrincipal = Depends(require_sales),
+    principal: AuthPrincipal = Depends(require_sales_write),
 ):
     try:
         row = update_doc_number_rule(
@@ -291,14 +363,34 @@ def api_list_so(
         limit=page_size,
         offset=offset,
     )
+    # fill_missing_line_bom_nos 可能写回 bom_no，读列表时一并落库
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
     return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+@router.post("/sales-orders/reclassify-categories")
+def api_reclassify_so_categories(
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_sales),
+):
+    """按行货品类别重分 PCBA/成品/返修/自购，纠正成品页混入 PCBA 单。"""
+    if (principal.role or "").strip().lower() not in {"admin", "sales"} and (
+        principal.username or ""
+    ).strip().lower() not in {"wgq", "dx001"}:
+        raise HTTPException(status_code=403, detail="仅管理员或销售可重分订单类型")
+    counts = reclassify_sales_orders_by_lines(db)
+    db.commit()
+    return {"ok": True, **counts}
 
 
 @router.post("/sales-orders/export")
 def api_export_so(
     body: SoExportIn,
     db: Session = Depends(get_db),
-    _: AuthPrincipal = Depends(require_sales),
+    _: AuthPrincipal = Depends(require_sales_export),
 ):
     from models import ErpSalesOrder, ErpSalesOrderLine
 
@@ -401,7 +493,7 @@ def api_export_so(
 
 @router.post("/sales-orders")
 def api_create_so(
-    body: SalesOrderIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    body: SalesOrderIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_add)
 ):
     try:
         so = create_sales_order(db, body.model_dump() if hasattr(body, "model_dump") else body.dict(), user=principal.username)
@@ -411,6 +503,41 @@ def api_create_so(
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/sales-orders/line-history-hint")
+def api_so_line_history_hint(
+    material_code: str = Query(..., min_length=1),
+    customer_code: str = Query(""),
+    db: Session = Depends(get_db),
+    _: AuthPrincipal = Depends(require_sales),
+):
+    """录单：按货品编号从历史订单带出单价、大工序（同客户优先）。"""
+    return find_so_line_history_hint(
+        db,
+        material_code=material_code,
+        customer_code=customer_code,
+    )
+
+
+@router.post("/sales-orders/parse-po")
+async def api_parse_sales_po(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _: AuthPrincipal = Depends(require_sales_add),
+):
+    """识别委托加工合同 PDF/图片并返回预填字段（不落库）。"""
+    from sales_po_parse import parse_sales_po_file
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="空文件")
+    try:
+        return parse_sales_po_file(db, file.filename or "upload.bin", content)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"识别失败：{e}") from e
 
 
 @router.get("/sales-orders/{so_id}")
@@ -426,7 +553,7 @@ def api_get_so(so_id: int, db: Session = Depends(get_db), _: AuthPrincipal = Dep
 
 @router.put("/sales-orders/{so_id}")
 def api_update_so(
-    so_id: int, body: SalesOrderIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    so_id: int, body: SalesOrderIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_edit)
 ):
     try:
         data = body.model_dump() if hasattr(body, "model_dump") else body.dict()
@@ -440,9 +567,10 @@ def api_update_so(
 
 
 @router.delete("/sales-orders/{so_id}")
-def api_delete_so(so_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)):
+def api_delete_so(so_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_delete)):
     try:
-        result = delete_sales_order(db, so_id, user=principal.username)
+        who = (principal.display_name or principal.username or "").strip()
+        result = delete_sales_order(db, so_id, user=who)
         db.commit()
         return result
     except ValueError as e:
@@ -450,13 +578,109 @@ def api_delete_so(so_id: int, db: Session = Depends(get_db), principal: AuthPrin
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+@router.post("/sales-orders/batch-delete")
+def api_batch_delete_so(
+    body: SoBatchDeleteIn,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_sales_delete),
+):
+    """勾选彻底删除：订单及系统内关联下游一并清除。"""
+    try:
+        who = (principal.display_name or principal.username or "").strip()
+        # 逐单独立提交，避免一笔失败拖垮整批
+        seen: set[int] = set()
+        ids: list[int] = []
+        for raw in body.so_ids or []:
+            try:
+                sid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if sid <= 0 or sid in seen:
+                continue
+            seen.add(sid)
+            ids.append(sid)
+        if not ids:
+            raise ValueError("请勾选要删除的订单")
+        deleted: list[dict] = []
+        failed: list[dict] = []
+        for sid in ids:
+            try:
+                r = delete_sales_order(db, sid, user=who)
+                db.commit()
+                deleted.append(r)
+            except ValueError as e:
+                db.rollback()
+                failed.append({"so_id": sid, "error": str(e)})
+            except Exception as e:
+                db.rollback()
+                failed.append({"so_id": sid, "error": str(e)[:200]})
+        msg = f"已彻底删除 {len(deleted)} 单"
+        if failed:
+            msg += f"，失败 {len(failed)} 单"
+        return {
+            "ok": len(failed) == 0,
+            "deleted": deleted,
+            "failed": failed,
+            "deleted_count": len(deleted),
+            "failed_count": len(failed),
+            "message": msg,
+        }
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 @router.post("/sales-orders/{so_id}/submit-finance")
 def api_so_submit_finance(
-    so_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    so_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_write)
 ):
     """草稿 → 待财务审核。"""
     try:
-        submit_so_for_finance(db, so_id, user=principal.username)
+        who = (principal.display_name or principal.username or "").strip()
+        submit_so_for_finance(db, so_id, user=who)
+        db.commit()
+        so, lines = get_sales_order(db, so_id)
+        return sales_order_to_dict(so, lines)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+class SoWithdrawFinanceIn(BaseModel):
+    remark: str = ""
+
+
+@router.post("/sales-orders/{so_id}/withdraw-finance")
+def api_so_withdraw_finance(
+    so_id: int,
+    body: SoWithdrawFinanceIn = SoWithdrawFinanceIn(),
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_sales_write),
+):
+    """业务撤回提审：待财务审核 → 草稿，可改后再提交。"""
+    try:
+        who = (principal.display_name or principal.username or "").strip()
+        note = (body.remark or "").strip() or "业务撤回提审"
+        finance_reject_so(db, so_id, user=who, remark=note)
+        db.commit()
+        so, lines = get_sales_order(db, so_id)
+        return sales_order_to_dict(so, lines)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.patch("/sales-orders/{so_id}/remark")
+def api_so_remark(
+    so_id: int,
+    body: SoRemarkIn,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_sales_write),
+):
+    """录单确认节点改备注（不要求整单仍为草稿）。"""
+    try:
+        who = (principal.display_name or principal.username or "").strip()
+        update_so_remark(db, so_id, body.remark or "", user=who)
         db.commit()
         so, lines = get_sales_order(db, so_id)
         return sales_order_to_dict(so, lines)
@@ -500,7 +724,7 @@ def api_so_approve(so_id: int, db: Session = Depends(get_db), principal: AuthPri
 
 
 @router.post("/sales-orders/{so_id}/reverse")
-def api_so_reverse(so_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)):
+def api_so_reverse(so_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_unaudit)):
     """反审销售订单（已确认/计划中→草稿）。"""
     try:
         set_sales_order_status(db, so_id, "draft", user=principal.username)
@@ -568,7 +792,7 @@ def api_flow_push(
             db,
             so_id,
             step,
-            user=principal.username or "",
+            user=(principal.display_name or principal.username or "").strip(),
             plan_id=body.plan_id,
             issue_id=body.issue_id,
             delivery_id=body.delivery_id,
@@ -582,9 +806,35 @@ def api_flow_push(
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+class SoLineProcessIn(BaseModel):
+    """订单进度/流程：按销售明细行改工序（只改提交的行）。"""
+
+    line_process_steps: dict[str, dict] = Field(default_factory=dict)
+
+
+@router.post("/sales-orders/{so_id}/line-processes")
+def api_so_line_processes(
+    so_id: int,
+    body: SoLineProcessIn,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_flow),
+):
+    """按料号改工序；执行中不改整单扫码路线。"""
+    from so_eng_process_service import update_so_line_processes
+
+    user = (principal.display_name or principal.username or "").strip()
+    try:
+        data = update_so_line_processes(db, so_id, body.line_process_steps or {}, user=user)
+        db.commit()
+        return data
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 @router.post("/sales-orders/from-srm")
 def api_from_srm(
-    body: FromSrmIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    body: FromSrmIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_add)
 ):
     try:
         so = create_sales_order_from_srm(
@@ -625,7 +875,7 @@ def api_get_sample(sid: int, db: Session = Depends(get_db), _: AuthPrincipal = D
 
 @router.put("/sample-orders/{sid}")
 def api_update_sample(
-    sid: int, body: SampleOrderPatch, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    sid: int, body: SampleOrderPatch, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_write)
 ):
     try:
         row = update_sample_order(db, sid, _dump(body), user=principal.username)
@@ -638,7 +888,7 @@ def api_update_sample(
 
 @router.post("/sample-orders/{sid}/status")
 def api_sample_status(
-    sid: int, body: StatusIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    sid: int, body: StatusIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_write)
 ):
     try:
         row = set_sample_order_status(db, sid, body.status, user=principal.username)
@@ -651,7 +901,7 @@ def api_sample_status(
 
 @router.post("/sample-orders/{sid}/bind-bom")
 def api_sample_bind(
-    sid: int, body: BindBomIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    sid: int, body: BindBomIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_write)
 ):
     try:
         row = bind_sample_bom(db, sid, body.bom_model_id)
@@ -664,7 +914,7 @@ def api_sample_bind(
 
 @router.post("/sample-orders/{sid}/to-sales-order")
 def api_sample_to_so(
-    sid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    sid: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_write)
 ):
     try:
         so = sample_to_sales_order(db, sid, user=principal.username)
@@ -695,7 +945,7 @@ def api_list_stock(
 
 @router.post("/stock-orders")
 def api_create_stock(
-    body: StockOrderIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    body: StockOrderIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_write)
 ):
     try:
         data = body.model_dump() if hasattr(body, "model_dump") else body.dict()
@@ -719,7 +969,7 @@ def api_get_stock(sid: int, db: Session = Depends(get_db), _: AuthPrincipal = De
 
 @router.put("/stock-orders/{sid}")
 def api_update_stock(
-    sid: int, body: StockOrderIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    sid: int, body: StockOrderIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_write)
 ):
     try:
         data = body.model_dump() if hasattr(body, "model_dump") else body.dict()
@@ -734,7 +984,7 @@ def api_update_stock(
 
 @router.post("/stock-orders/{sid}/status")
 def api_stock_status(
-    sid: int, body: StatusIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales)
+    sid: int, body: StatusIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_sales_write)
 ):
     try:
         set_stock_order_status(db, sid, body.status, user=principal.username)

@@ -1,10 +1,14 @@
 /** PDA 会话状态（本地 sessionStorage） */
 
 export type PdaStation =
-  | 'smt'
+  | 'prep'
   | 'plugin'
   | 'post_solder'
+  | 'burn'
   | 'coating'
+  | 'assy'
+  | 'assy_fct'
+  | 'smt'
   | 'packing'
   | 'dip_fai'
   | 'smt_ipqc'
@@ -24,30 +28,75 @@ export interface PdaOrderPick {
   shipped_local_qty?: number
 }
 
+/** 与全链路工序产出人工站对齐（AOI/ICT/ATE 为机台自动，不做 PDA 入口） */
+export const PDA_MANUAL_STATIONS: Array<{
+  code: PdaStation
+  label: string
+  desc: string
+}> = [
+  // 成型改为订单进度人工确认，不做 PDA 扫码
+  { code: 'plugin', label: '插件', desc: '选订单 → 扫板码过站' },
+  { code: 'post_solder', label: '后焊', desc: '手工扫码过站' },
+  { code: 'burn', label: '烧录', desc: '选订单 → 扫板码过站' },
+  { code: 'coating', label: '涂覆', desc: '选订单 → 扫板码过站' },
+  { code: 'assy', label: '组装', desc: '选订单 → 扫板码过站' },
+  { code: 'assy_fct', label: '整测', desc: '选订单 → 扫板码过站' },
+]
+
 export const PDA_STATION_LABELS: Record<PdaStation, string> = {
-  smt: 'SMT',
+  prep: '成型',
   plugin: '插件',
   post_solder: '后焊',
-  coating: '三防',
+  burn: '烧录',
+  coating: '涂覆',
+  assy: '组装',
+  assy_fct: '整测',
+  smt: 'SMT',
   packing: '包装入库',
   dip_fai: 'DIP首件',
   smt_ipqc: 'SMT巡检',
 }
 
-/** PDA 旧站码 → MRS W 站（扫码写库唯一用 W；包装站除外） */
-const PDA_TO_MRS: Partial<Record<PdaStation, string>> = {
-  smt: 'W07',
-  plugin: 'W10',
-  post_solder: 'W14',
-  coating: 'W17',
+/** PDA 站码 → 过站 API 本厂站码 */
+const PDA_TO_API: Partial<Record<PdaStation, string>> = {
+  prep: 'prep',
+  plugin: 'plugin',
+  post_solder: 'post_solder',
+  burn: 'burn',
+  coating: 'coating',
+  assy: 'assy',
+  assy_fct: 'assy_fct',
+  smt: 'smt',
 }
 
-/** 提交扫码 API 用的站码：统一 MRS W */
+/** 历史智硕 W → 本厂码（旧 PDA 会话兜底） */
+const W_TO_PLANT: Record<string, string> = {
+  W01: 'prep',
+  W04: 'smt_bind',
+  W07: 'smt',
+  W10: 'plugin',
+  W14: 'post_solder',
+  W44: 'post_solder',
+  W13: 'ict',
+  W15: 'burn',
+  W16: 'ate',
+  W17: 'coating',
+  W21: 'assy',
+  W24: 'assy_fct',
+  W28: 'packing',
+  W40: 'repair',
+  W41: 'repair_qa',
+  W42: 'pre_oven',
+  W05: 'pre_oven',
+}
+
+/** 提交扫码 API 用的站码 */
 export function toProcessApiStation(station: string): string {
   const s = (station || '').trim()
   if (!s || s === 'packing' || s === 'dip_fai' || s === 'smt_ipqc') return s
-  if (/^W\d+$/i.test(s)) return s.toUpperCase()
-  return PDA_TO_MRS[s as PdaStation] || s
+  const up = s.toUpperCase()
+  if (/^W\d+$/i.test(s) && W_TO_PLANT[up]) return W_TO_PLANT[up]
+  return PDA_TO_API[s as PdaStation] || s.toLowerCase()
 }
 
 const K_STATION = 'ems_pda_station'

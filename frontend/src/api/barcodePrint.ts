@@ -78,6 +78,31 @@ export async function lookupBarcodePrint(barcode: string) {
   }>(`/barcode-print/lookup?barcode=${encodeURIComponent(barcode)}`)
 }
 
+export async function checkBarcodePrintRange(params: {
+  seq_start: string
+  seq_end?: string
+  exclude_id?: number
+}) {
+  const qs = new URLSearchParams()
+  if (params.seq_start) qs.set('seq_start', params.seq_start)
+  if (params.seq_end) qs.set('seq_end', params.seq_end)
+  if (params.exclude_id) qs.set('exclude_id', String(params.exclude_id))
+  return apiFetch<{
+    ok: boolean
+    parseable: boolean
+    conflict: boolean
+    /** duplicate=完全相同号段；overlap=区间交叉；mixed=两种都有 */
+    conflict_kind?: string
+    message: string
+    conflicts?: Array<{
+      kind: string
+      conflict_kind?: string
+      order_no: string
+      range: string
+    }>
+  }>(`/barcode-print/check-range?${qs}`)
+}
+
 export async function saveBarcodePrintRecord(body: Record<string, unknown>) {
   return apiFetch<{ ok: boolean; id: number; parse_status: string; parse_message: string }>(
     '/barcode-print/records',

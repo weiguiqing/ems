@@ -1,25 +1,16 @@
-<template>
-  <div class="erp-content">
-    <div class="erp-page-card">
-      <div class="erp-page-toolbar">
-        <div>
-          <h2 style="margin: 0; font-size: 18px">在职人员</h2>
-          <p style="margin: 4px 0 0; color: var(--erp-text-muted); font-size: 13px">
-            查看每位员工的职位、部门、班组、线体；列表可直接选择或输入。忘记密码可重置为 888888。
-            <template v-if="meta">
-              · 在职 {{ meta.active_count }} / 共 {{ meta.total_count }}
-              <template v-if="meta.dorm_count != null"> · 住宿 {{ meta.dorm_count }}</template>
-            </template>
-          </p>
-        </div>
-        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
-          <el-button :loading="exporting" :disabled="!total" @click="exportDetail">导出明细</el-button>
-          <el-button v-if="can('hr-staff', 'add')" type="primary" @click="openCreate">新增入职</el-button>
-        </div>
-      </div>
-
-      <div class="erp-page-body">
-        <el-form :inline="true" @submit.prevent="load">
+﻿<template>
+  <div class="erp-content erp-content--flush">
+    <KgwListPage :loading="loading" :total="total" :show-search="false" @refresh="load">
+      <template #actions>
+        <span class="hr-title" title="查看每位员工的职位、部门、班组、线体；列表可直接选择或输入。忘记密码可重置为 888888。">在职人员</span>
+        <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+          列设置
+        </el-button>
+        <el-button size="small" :loading="exporting" :disabled="!total" @click="exportDetail">导出明细</el-button>
+        <el-button v-if="can('hr-staff', 'add')" size="small" type="primary" @click="openCreate">新增入职</el-button>
+      </template>
+      <template #filters>
+        <el-form :inline="true" class="hr-filter" @submit.prevent="load">
           <el-form-item>
             <el-input
               v-model="filters.keyword"
@@ -45,8 +36,13 @@
             </el-select>
           </el-form-item>
           <el-form-item label="系统角色">
-            <el-select v-model="filters.account_role" clearable style="width: 140px" @change="load">
-              <el-option v-for="r in accountRoles" :key="r.code" :label="r.name" :value="r.code" />
+            <el-select v-model="filters.account_role" clearable filterable style="width: 160px" @change="load">
+              <el-option
+                v-for="r in accountRoles"
+                :key="r.code"
+                :label="roleOptionLabel(r)"
+                :value="r.code"
+              />
             </el-select>
           </el-form-item>
           <el-form-item label="状态">
@@ -64,142 +60,147 @@
             </el-select>
           </el-form-item>
           <el-form-item>
-            <el-button type="primary" @click="load">查询</el-button>
+            <el-button type="primary" size="small" @click="load">查询</el-button>
           </el-form-item>
         </el-form>
+      </template>
+      <template #footer>
+        <span v-if="meta">
+          在职 {{ meta.active_count }} / 共 {{ meta.total_count }}
+          <template v-if="meta.dorm_count != null"> · 住宿 {{ meta.dorm_count }}</template>
+        </span>
+        <span v-else>共 {{ total }} 条</span>
+      </template>
+      <template #pager>
+        <el-pagination
+          :current-page="page"
+          :page-size="pageSize"
+          :total="total"
+          layout="total, prev, pager, next"
+          @current-change="onPageChange"
+          @size-change="onPageSizeChange"
+        />
+      </template>
 
-        <el-table
+      <el-table
           v-loading="loading"
           :data="rows"
           border
           stripe
           size="small"
-          max-height="calc(100vh - 300px)"
+          height="100%"
         >
-          <el-table-column prop="employee_no" label="工号" width="100" fixed />
-          <el-table-column prop="name" label="姓名" width="90" fixed />
-          <el-table-column label="系统账号" width="110" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.account_username || '—' }}</template>
-          </el-table-column>
-          <el-table-column label="系统角色" width="168">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
+              <span v-if="col.key === 'account_username'">{{ row.account_username || '—' }}</span>
               <el-select
+                v-else-if="col.key === 'account_role'"
                 :model-value="row.account_role || ''"
-                :disabled="!!row.account_locked || roleSavingKey === roleKey(row)"
+                :disabled="roleSelectDisabled(row)"
+                :title="roleSelectTitle(row)"
                 size="small"
                 clearable
                 placeholder="开通账号"
                 style="width: 148px"
                 @change="(v: string) => onRoleChange(row, v)"
               >
-                <el-option v-for="r in accountRoles" :key="r.code" :label="r.name" :value="r.code" />
+                <el-option v-for="r in accountRoles" :key="r.code" :label="roleOptionLabel(r)" :value="r.code" />
               </el-select>
-            </template>
-          </el-table-column>
-          <el-table-column label="职位" width="150">
-            <template #default="{ row }">
-              <el-select
-                v-if="!row.account_only && row.id"
-                :model-value="row.position || ''"
-                filterable
-                allow-create
-                default-first-option
-                clearable
-                size="small"
-                placeholder="选择或输入"
-                style="width: 132px"
-                @change="(v: string) => onOrgFieldChange(row, 'position', v)"
-              >
-                <el-option v-for="p in positions" :key="p" :label="p" :value="p" />
-              </el-select>
-              <span v-else>{{ row.position || '—' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="部门" width="150">
-            <template #default="{ row }">
-              <el-select
-                v-if="!row.account_only && row.id"
-                :model-value="row.department || ''"
-                filterable
-                allow-create
-                default-first-option
-                clearable
-                size="small"
-                placeholder="选择或输入"
-                style="width: 132px"
-                @change="(v: string) => onOrgFieldChange(row, 'department', v)"
-              >
-                <el-option v-for="d in departments" :key="d" :label="d" :value="d" />
-              </el-select>
-              <span v-else>{{ row.department || '—' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="班组" width="140">
-            <template #default="{ row }">
-              <el-select
-                v-if="!row.account_only && row.id"
-                :model-value="row.work_team || ''"
-                filterable
-                allow-create
-                default-first-option
-                clearable
-                size="small"
-                placeholder="选择或输入"
-                style="width: 122px"
-                @change="(v: string) => onOrgFieldChange(row, 'work_team', v)"
-              >
-                <el-option v-for="t in workTeams" :key="t" :label="t" :value="t" />
-              </el-select>
-              <span v-else>{{ row.work_team || '—' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="线体" min-width="160">
-            <template #default="{ row }">
-              <el-select
-                v-if="!row.account_only && row.id"
-                :model-value="row.work_line || ''"
-                filterable
-                allow-create
-                default-first-option
-                clearable
-                size="small"
-                placeholder="选择或输入"
-                style="width: 148px"
-                @change="(v: string) => onOrgFieldChange(row, 'work_line', v)"
-              >
-                <el-option v-for="l in workLines" :key="l" :label="l" :value="l" />
-              </el-select>
-              <span v-else>{{ row.work_line || '—' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column prop="gender" label="性别" width="56" align="center" />
-          <el-table-column prop="phone" label="电话" width="118" />
-          <el-table-column prop="hire_date" label="入职" width="104" />
-          <el-table-column label="评审" width="64" align="center">
-            <template #default="{ row }">{{ row.hire_grade || '—' }}</template>
-          </el-table-column>
-          <el-table-column label="宿舍" width="100" show-overflow-tooltip>
-            <template #default="{ row }">
-              <template v-if="row.lives_in_dorm">{{ row.dorm_room || '住宿' }}</template>
-              <template v-else>—</template>
-            </template>
-          </el-table-column>
-          <el-table-column prop="leave_date" label="离职日" width="104" />
-          <el-table-column prop="leave_reason" label="离职原因" min-width="120" show-overflow-tooltip />
-          <el-table-column label="状态" width="70" align="center" fixed="right">
-            <template #default="{ row }">
-              <el-tag :type="row.is_active ? 'success' : 'info'" size="small">
+              <template v-else-if="col.key === 'position'">
+                <el-select
+                  v-if="!row.account_only && row.id"
+                  :model-value="row.position || ''"
+                  filterable
+                  allow-create
+                  default-first-option
+                  clearable
+                  size="small"
+                  placeholder="选择或输入"
+                  style="width: 132px"
+                  @change="(v: string) => onOrgFieldChange(row, 'position', v)"
+                >
+                  <el-option v-for="p in positions" :key="p" :label="p" :value="p" />
+                </el-select>
+                <span v-else>{{ row.position || '—' }}</span>
+              </template>
+              <template v-else-if="col.key === 'department'">
+                <el-select
+                  v-if="!row.account_only && row.id"
+                  :model-value="row.department || ''"
+                  filterable
+                  allow-create
+                  default-first-option
+                  clearable
+                  size="small"
+                  placeholder="选择或输入"
+                  style="width: 132px"
+                  @change="(v: string) => onOrgFieldChange(row, 'department', v)"
+                >
+                  <el-option v-for="d in departments" :key="d" :label="d" :value="d" />
+                </el-select>
+                <span v-else>{{ row.department || '—' }}</span>
+              </template>
+              <template v-else-if="col.key === 'work_team'">
+                <el-select
+                  v-if="!row.account_only && row.id"
+                  :model-value="row.work_team || ''"
+                  filterable
+                  allow-create
+                  default-first-option
+                  clearable
+                  size="small"
+                  placeholder="选择或输入"
+                  style="width: 122px"
+                  @change="(v: string) => onOrgFieldChange(row, 'work_team', v)"
+                >
+                  <el-option v-for="t in workTeams" :key="t" :label="t" :value="t" />
+                </el-select>
+                <span v-else>{{ row.work_team || '—' }}</span>
+              </template>
+              <template v-else-if="col.key === 'work_line'">
+                <el-select
+                  v-if="!row.account_only && row.id"
+                  :model-value="row.work_line || ''"
+                  filterable
+                  allow-create
+                  default-first-option
+                  clearable
+                  size="small"
+                  placeholder="选择或输入"
+                  style="width: 148px"
+                  @change="(v: string) => onOrgFieldChange(row, 'work_line', v)"
+                >
+                  <el-option v-for="l in workLines" :key="l" :label="l" :value="l" />
+                </el-select>
+                <span v-else>{{ row.work_line || '—' }}</span>
+              </template>
+              <span v-else-if="col.key === 'hire_grade'">{{ row.hire_grade || '—' }}</span>
+              <template v-else-if="col.key === 'dorm'">
+                <template v-if="row.lives_in_dorm">{{ row.dorm_room || '住宿' }}</template>
+                <template v-else>—</template>
+              </template>
+              <el-tag v-else-if="col.key === 'is_active'" :type="row.is_active ? 'success' : 'info'" size="small">
                 {{ row.is_active ? '在职' : '离职' }}
               </el-tag>
+              <span v-else>{{ col.prop ? row[col.prop as keyof HrEmployee] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="220" fixed="right" align="center">
+          <el-table-column v-if="canOps" label="操作" width="220" fixed="right" align="center">
             <template #default="{ row }">
               <el-button link type="primary" size="small" @click="openEdit(row)">
                 {{ can('hr-staff', 'edit') ? '编辑' : '查看' }}
               </el-button>
               <el-button
-                v-if="can('hr-staff', 'edit') && row.account_id && !row.account_locked"
+                v-if="can('hr-staff', 'edit') && row.account_id && canResetAccount(row)"
                 link
                 type="warning"
                 size="small"
@@ -228,19 +229,18 @@
             </template>
           </el-table-column>
         </el-table>
-
-        <div style="margin-top: 12px; display: flex; justify-content: flex-end">
-          <el-pagination
-            v-model:current-page="page"
-            v-model:page-size="pageSize"
-            :total="total"
-            layout="total, prev, pager, next"
-            @current-change="load"
-            @size-change="load"
-          />
-        </div>
-      </div>
-    </div>
+      <TableLayoutDialog
+        v-model="layoutDialogOpen"
+        :order="layoutOrder"
+        :widths="layoutWidths"
+        :visible="layoutVisible"
+        :frozen="layoutFrozen"
+        :order-labels="ORDER_LABELS"
+        :default-order="DEFAULT_ORDER"
+        :default-widths="DEFAULT_WIDTHS"
+        @apply="applyLayout"
+      />
+    </KgwListPage>
 
     <el-drawer
       v-model="formOpen"
@@ -259,23 +259,27 @@
         <el-form-item v-if="form.account_id && form.account_only" label="系统账号">
           <el-input :model-value="form.account_username" disabled />
         </el-form-item>
-        <el-form-item v-if="!form.account_locked" label="系统角色">
+        <el-form-item v-if="!formRoleLocked" label="系统角色">
           <el-select
             v-model="form.account_role"
             clearable
             placeholder="选择即开通账号"
             style="width: 100%"
           >
-            <el-option v-for="r in accountRoles" :key="r.code" :label="r.name" :value="r.code" />
+            <el-option v-for="r in accountRoles" :key="r.code" :label="roleOptionLabel(r)" :value="r.code" />
           </el-select>
           <div style="margin-top: 4px; color: var(--erp-text-muted); font-size: 12px">
             未开通时选角色即用工号开户，初始密码 888888，首次登录须改密。
+            <template v-if="form.account_scan_locked">扫码专户可由管理员改角色。</template>
           </div>
         </el-form-item>
         <el-form-item v-else-if="form.account_id" label="系统角色">
           <el-select v-model="form.account_role" disabled style="width: 100%">
-            <el-option v-for="r in accountRoles" :key="r.code" :label="r.name" :value="r.code" />
+            <el-option v-for="r in accountRoles" :key="r.code" :label="roleOptionLabel(r)" :value="r.code" />
           </el-select>
+          <div style="margin-top: 4px; color: var(--erp-text-muted); font-size: 12px">
+            全局管理员账号角色不可在人事里修改。
+          </div>
         </el-form-item>
         <el-form-item v-if="!form.account_only" label="工号" required>
           <el-input v-model="form.employee_no" :disabled="!!editingId" placeholder="如 JL001" />
@@ -400,9 +404,16 @@
       <template #footer>
         <el-button @click="formOpen = false">取消</el-button>
         <el-button
-          v-if="form.account_id && !form.account_locked"
+          v-if="form.account_id && canResetAccount(form)"
           :loading="saving"
-          @click="onResetPassword({ id: editingId || 0, account_id: form.account_id, account_locked: form.account_locked })"
+          @click="
+            onResetPassword({
+              id: editingId || 0,
+              account_id: form.account_id,
+              account_locked: form.account_locked,
+              account_scan_locked: form.account_scan_locked,
+            })
+          "
         >
           重置密码
         </el-button>
@@ -445,7 +456,8 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { computed, onBeforeUnmount, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   createHrEmployee,
@@ -463,9 +475,72 @@ import {
 } from '@/api/hr'
 import { ApiError } from '@/api/http'
 import { usePerms } from '@/composables/usePerms'
+import { useTableLayout } from '@/composables/useTableLayout'
+import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { downloadExcel } from '@/utils/exportExcel'
+import { isGlobalAdminUser } from '@/menu'
+import { useAuthStore } from '@/stores/auth'
+import { usePageReload } from '@/composables/usePageReload'
+import { usePersistedPager } from '@/composables/usePersistedPager'
+const { canOps } = usePagePerms('hr-staff')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'employee_no', label: '工号', prop: 'employee_no', width: 100 },
+  { key: 'name', label: '姓名', prop: 'name', width: 90 },
+  { key: 'account_username', label: '系统账号', width: 110, tooltip: true },
+  { key: 'account_role', label: '系统角色', width: 168 },
+  { key: 'position', label: '职位', width: 150 },
+  { key: 'department', label: '部门', width: 150 },
+  { key: 'work_team', label: '班组', width: 140 },
+  { key: 'work_line', label: '线体', width: 160 },
+  { key: 'gender', label: '性别', prop: 'gender', width: 56, align: 'center' },
+  { key: 'phone', label: '电话', prop: 'phone', width: 118 },
+  { key: 'hire_date', label: '入职', prop: 'hire_date', width: 104 },
+  { key: 'hire_grade', label: '评审', width: 64, align: 'center' },
+  { key: 'dorm', label: '宿舍', width: 100, tooltip: true },
+  { key: 'leave_date', label: '离职日', prop: 'leave_date', width: 104 },
+  { key: 'leave_reason', label: '离职原因', prop: 'leave_reason', width: 120, tooltip: true },
+  { key: 'is_active', label: '状态', width: 70, align: 'center' },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'hr.staff',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const { can } = usePerms()
+const auth = useAuthStore()
+const canManageScanAccounts = computed(() => isGlobalAdminUser(auth.user))
 
 const loading = ref(false)
 const exporting = ref(false)
@@ -474,8 +549,17 @@ const roleSavingKey = ref('')
 const accountRoles = ref<{ code: string; name: string }[]>([])
 const rows = ref<HrEmployee[]>([])
 const total = ref(0)
-const page = ref(1)
-const pageSize = ref(100)
+const { page, pageSize, applyPageSize, applyCurrentPage } = usePersistedPager({ key: 'hr.staff', defaultPageSize: 100 })
+
+function onPageChange(p: number) {
+  if (!applyCurrentPage(p)) return
+  void load()
+}
+
+function onPageSizeChange(size: number) {
+  if (!applyPageSize(size)) return
+  void load()
+}
 const meta = ref<HrMeta | null>(null)
 const departments = ref<string[]>([])
 const positions = ref<string[]>([])
@@ -526,8 +610,13 @@ const form = reactive({
   account_username: '',
   account_role: '',
   account_locked: false,
+  account_scan_locked: false,
   account_only: false,
 })
+
+const formRoleLocked = computed(
+  () => !!form.account_locked || (!!form.account_scan_locked && !canManageScanAccounts.value),
+)
 
 const resignOpen = ref(false)
 const resignRow = ref<HrEmployee | null>(null)
@@ -571,6 +660,7 @@ function resetForm() {
   form.account_username = ''
   form.account_role = ''
   form.account_locked = false
+  form.account_scan_locked = false
   form.account_only = false
   pendingPhoto.value = null
   revokePhotoPreview()
@@ -620,6 +710,13 @@ function roleName(code?: string | null) {
   const c = (code || '').trim()
   if (!c) return ''
   return accountRoles.value.find((r) => r.code === c)?.name || c
+}
+
+function roleOptionLabel(r: { code: string; name: string }) {
+  const code = (r.code || '').trim()
+  const name = (r.name || '').trim()
+  if (code && name && name !== code) return `${code} · ${name}`
+  return name || code
 }
 
 async function fetchAllEmployees() {
@@ -754,6 +851,7 @@ function openEdit(row: HrEmployee) {
   form.account_username = row.account_username || ''
   form.account_role = row.account_role || ''
   form.account_locked = !!row.account_locked
+  form.account_scan_locked = !!row.account_scan_locked
   form.account_only = !!row.account_only
   formOpen.value = true
   if (!row.account_only && row.id) void loadPhoto(row.id, row.has_photo)
@@ -777,8 +875,31 @@ async function onOrgFieldChange(row: HrEmployee, field: 'position' | 'department
   }
 }
 
-async function onResetPassword(row: Pick<HrEmployee, 'id' | 'account_id' | 'account_locked'>) {
-  if (row.account_locked) return
+function roleSelectDisabled(row: HrEmployee) {
+  if (roleSavingKey.value === roleKey(row)) return true
+  if (row.account_locked) return true
+  if (row.account_scan_locked && !canManageScanAccounts.value) return true
+  return false
+}
+
+function roleSelectTitle(row: HrEmployee) {
+  if (row.account_locked) return '全局管理员账号角色不可改'
+  if (row.account_scan_locked && !canManageScanAccounts.value) return '扫码专户仅管理员可改角色'
+  return ''
+}
+
+function canResetAccount(
+  row: Pick<HrEmployee, 'account_locked' | 'account_scan_locked'> | typeof form,
+) {
+  if (row.account_locked) return false
+  if (row.account_scan_locked && !canManageScanAccounts.value) return false
+  return true
+}
+
+async function onResetPassword(
+  row: Pick<HrEmployee, 'id' | 'account_id' | 'account_locked' | 'account_scan_locked'>,
+) {
+  if (!canResetAccount(row)) return
   if (!row.account_id && !row.id) return
   try {
     await ElMessageBox.confirm('重置后密码为 888888，对方下次登录必须改密。', '重置登录密码', {
@@ -819,7 +940,7 @@ function accountSavedMessage(updated: HrEmployee, fallback: string) {
 }
 
 async function onRoleChange(row: HrEmployee, role: string) {
-  if (row.account_locked) return
+  if (roleSelectDisabled(row)) return
   if (!role) return
   if (role === (row.account_role || '')) return
   if (!row.account_id && !row.id) return
@@ -891,7 +1012,7 @@ async function onSave() {
     }
     if (editingId.value) {
       await updateHrEmployee(editingId.value, payload)
-      if (form.account_role && !form.account_locked) {
+      if (form.account_role && !formRoleLocked.value) {
         const acc = await updateHrAccountRole({
           employee_id: editingId.value,
           ...(form.account_id ? { user_id: form.account_id } : {}),
@@ -978,7 +1099,7 @@ async function onRehire(row: HrEmployee) {
   }
 }
 
-onMounted(async () => {
+usePageReload(async () => {
   await loadMeta()
   await load()
 })
@@ -989,6 +1110,22 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.hr-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: 8px;
+  white-space: nowrap;
+}
+.hr-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.hr-filter :deep(.el-form-item) {
+  margin-bottom: 0;
+  margin-right: 0;
+}
 .hr-id-photo {
   width: 105px;
   height: 147px;

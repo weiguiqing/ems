@@ -76,6 +76,14 @@ export function confirmSalesReturn(id: number) {
   return apiFetch<SalesReturn>(`/aftersales/returns/${id}/confirm`, { method: 'POST' })
 }
 
+export function reverseSalesReturn(id: number) {
+  return apiFetch<SalesReturn>(`/aftersales/returns/${id}/reverse`, { method: 'POST' })
+}
+
+export function reverseSalesReturnBranch(id: number) {
+  return apiFetch<SalesReturn>(`/aftersales/returns/${id}/branch/reverse`, { method: 'POST' })
+}
+
 export function setReturnDefect(id: number, defect_kind: 'internal' | 'incoming') {
   return apiFetch<SalesReturn>(`/aftersales/returns/${id}/defect`, {
     method: 'POST',
@@ -108,6 +116,10 @@ export function returnSampleLoan(id: number, restock = true) {
     method: 'POST',
     body: JSON.stringify({ restock }),
   })
+}
+
+export function reverseSampleLoanReturn(id: number) {
+  return apiFetch<SampleLoan>(`/aftersales/sample-loans/${id}/return/reverse`, { method: 'POST' })
 }
 
 export function convertSampleLoan(id: number, unit_price = 0) {

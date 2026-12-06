@@ -149,8 +149,8 @@ async function onSubmit() {
       barcode.value = ''
     } else if (res.pre_oven_confirm_required && res.barcode && props.station === 'post_solder') {
       lastKind.value = 'warn'
-      lastMsg.value = res.message || '炉前AOI不良'
-      ElMessage.warning(res.message || '炉前AOI不良')
+      lastMsg.value = res.message || '插件AOI不良'
+      ElMessage.warning(res.message || '插件AOI不良')
       speakScanMessage(lastMsg.value, 'warn')
       pendingScanCode.value = code
       preOvenConfirmPayload.value = {

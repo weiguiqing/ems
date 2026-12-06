@@ -113,6 +113,10 @@ export function fetchInspects() {
   return apiFetch<{ items: InspectDoc[] }>('/purchase/inspects')
 }
 
+export function reverseInspect(id: number) {
+  return apiFetch<InspectDoc>(`/purchase/inspects/${id}/reverse`, { method: 'POST' })
+}
+
 export function judgeInspect(id: number, lines: Array<{ line_id: number; pass_qty: number; fail_qty: number }>) {
   return apiFetch<InspectDoc>(`/purchase/inspects/${id}/judge`, {
     method: 'POST',
@@ -132,6 +136,10 @@ export function postReceipt(id: number) {
   return apiFetch<ReceiptDoc>(`/purchase/receipts/${id}/post`, { method: 'POST' })
 }
 
+export function reverseReceipt(id: number) {
+  return apiFetch<ReceiptDoc>(`/purchase/receipts/${id}/reverse`, { method: 'POST' })
+}
+
 export function createReturnFromInspect(inspectId: number) {
   return apiFetch<ReturnDoc>(`/purchase/returns/from-inspect/${inspectId}`, { method: 'POST' })
 }
@@ -142,4 +150,8 @@ export function fetchReturns() {
 
 export function confirmReturn(id: number) {
   return apiFetch<ReturnDoc>(`/purchase/returns/${id}/confirm`, { method: 'POST' })
+}
+
+export function reverseReturn(id: number) {
+  return apiFetch<ReturnDoc>(`/purchase/returns/${id}/reverse`, { method: 'POST' })
 }

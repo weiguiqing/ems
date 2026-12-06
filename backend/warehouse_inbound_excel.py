@@ -27,6 +27,8 @@ MIN_PACK_HEADERS = (
 )
 
 INBOUND_TEMPLATE_HEADERS = ["入库号", "物料编码", "数量", "品名", "规格", "条码号", "备注"]
+# 单次 Excel 解析/提交上限（品名规格由后端批量带出，勿前端逐行打接口）
+MAX_INBOUND_IMPORT_ROWS = 10000
 
 
 def build_inbound_template_workbook() -> Workbook:
@@ -148,6 +150,8 @@ def parse_inbound_excel(content: bytes) -> dict:
         min_pack_no = ""
         if min_pack_col is not None and min_pack_col < len(cells):
             min_pack_no = _norm_header(cells[min_pack_col])
+        if len(items) >= MAX_INBOUND_IMPORT_ROWS:
+            raise ValueError(f"单次最多导入 {MAX_INBOUND_IMPORT_ROWS} 行，请拆分后导入")
         items.append(
             {
                 "material_code": code,

@@ -2,17 +2,23 @@
   <div class="erp-content">
     <div class="erp-page-card">
       <div class="erp-page-toolbar">
-        <div>
-          <h2 style="margin: 0; font-size: 18px">委外单</h2>
-          <p style="margin: 4px 0 0; color: var(--erp-text-muted); font-size: 13px">
-            手工建单或从委外计划下推 → 确认 → 发料扣库存 → 条码 → 送检
-          </p>
+        <div style="display: flex; align-items: center; gap: 8px; min-width: 0">
+          <h2 style="margin: 0; font-size: 15px; white-space: nowrap">委外单</h2>
         </div>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap">
-          <el-input v-model="q" clearable placeholder="单号/供应商" style="width: 160px" @keyup.enter="load" />
-          <el-button @click="load">查询</el-button>
-          <el-button type="primary" @click="openEdit()">新建</el-button>
-          <el-button @click="openFromPlan">从计划下推</el-button>
+        <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center">
+          <el-input
+            v-model="q"
+            clearable
+            size="small"
+            placeholder="单号/供应商"
+            style="width: 160px"
+            @keyup.enter="onSearch"
+            @clear="onClearSearch"
+          />
+          <el-button size="small" type="primary" plain @click="layoutDialogOpen = true">列设置</el-button>
+          <el-button size="small" @click="onSearch">查询</el-button>
+          <el-button v-if="canAdd" size="small" type="primary" @click="openEdit()">新建</el-button>
+          <el-button size="small" @click="openFromPlan">从计划下推</el-button>
         </div>
       </div>
       <div class="erp-page-body">
@@ -23,23 +29,35 @@
           border
           stripe
           size="small"
-          max-height="calc(100vh - 260px)"
+          height="100%"
           highlight-current-row
           :row-class-name="rowClassName"
         >
-          <el-table-column prop="ww_no" label="委外单号" width="150" />
-          <el-table-column prop="supplier_name" label="委外厂" width="140" />
-          <el-table-column prop="process" label="工序" width="100" />
-          <el-table-column prop="source_plan_no" label="来源计划" width="140" />
-          <el-table-column prop="status" label="状态" width="90" />
-          <el-table-column label="行摘要" min-width="180">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') || '—' }}
+              <span v-if="col.key === 'lines'">{{ (row.lines || []).map((l: WwLine) => `${l.material_code}×${l.qty}`).join('；') || '—' }}</span>
+              <span v-else>{{ col.prop ? row[col.prop as keyof OutsourceOrder] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="360" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="360" fixed="right">
             <template #default="{ row }">
-              <el-button v-if="row.status === 'draft'" link type="success" @click="onStatus(row, 'confirmed')">确认</el-button>
+              <el-button
+                v-if="canAudit && row.status === 'draft'"
+                link
+                type="success"
+                @click="onStatus(row, 'confirmed')"
+              >
+                确认
+              </el-button>
               <el-button
                 v-if="row.status === 'confirmed' || row.status === 'shipped' || row.status === 'partial'"
                 link
@@ -48,6 +66,15 @@
                 @click="onShip(row)"
               >
                 发料
+              </el-button>
+              <el-button
+                v-if="(row.status === 'shipped' || row.status === 'partial') && canUnaudit"
+                link
+                type="danger"
+                :loading="acting === `unship-${row.id}`"
+                @click="onReverseShip(row)"
+              >
+                反审发料
               </el-button>
               <el-button
                 v-if="row.status === 'confirmed' || row.status === 'shipped' || row.status === 'partial'"
@@ -68,6 +95,17 @@
             </template>
           </el-table-column>
         </el-table>
+        <TableLayoutDialog
+          v-model="layoutDialogOpen"
+          :order="layoutOrder"
+          :widths="layoutWidths"
+          :visible="layoutVisible"
+          :frozen="layoutFrozen"
+          :order-labels="ORDER_LABELS"
+          :default-order="DEFAULT_ORDER"
+          :default-widths="DEFAULT_WIDTHS"
+          @apply="applyLayout"
+        />
       </div>
     </div>
 
@@ -94,7 +132,7 @@
       </el-form>
       <template #footer>
         <el-button @click="open = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onSave">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onSave">保存</el-button>
       </template>
     </el-dialog>
 
@@ -106,7 +144,7 @@
       </el-form>
       <template #footer>
         <el-button @click="bcOpen = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onBarcode">登记</el-button>
+        <el-button v-if="canAdd" type="primary" :loading="saving" @click="onBarcode">登记</el-button>
       </template>
     </el-dialog>
 
@@ -124,21 +162,74 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, reactive, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import {
-  confirmShip,
+    confirmShip,
   createInspectFromWw,
   createOutsourceOrder,
   createShipFromWw,
   createWwFromPlan,
   fetchOutsourceOrders,
+  fetchShips,
   registerBarcode,
+  reverseShip,
   setOutsourceOrderStatus,
-  type OutsourceOrder } from '@/api/outsource'
+  type OutsourceOrder,
+  type WwLine 
+} from '@/api/outsource'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('prd-outsource-order')
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'ww_no', label: '委外单号', prop: 'ww_no', width: 150 },
+  { key: 'supplier_name', label: '委外厂', prop: 'supplier_name', width: 140 },
+  { key: 'process', label: '工序', prop: 'process', width: 100 },
+  { key: 'source_plan_no', label: '来源计划', prop: 'source_plan_no', width: 140 },
+  { key: 'status', label: '状态', prop: 'status', width: 90 },
+  { key: 'lines', label: '行摘要', width: 180 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'outsource.order',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const router = useRouter()
 const route = useRoute()
@@ -149,7 +240,11 @@ const routeSoId = computed(() => {
 const loading = ref(false)
 const saving = ref(false)
 const acting = ref('')
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id', 'id'],
+    seedFromSoId: true,
+  })
 const focusId = ref(Number(route.query.id || 0) || 0)
 const rows = ref<OutsourceOrder[]>([])
 const open = ref(false)
@@ -178,8 +273,21 @@ function rowClassName({ row }: { row: OutsourceOrder }) {
   return focusId.value > 0 && row.id === focusId.value ? 'is-focus-ww' : ''
 }
 
-async function load() {
-  loading.value = true
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const pid = routePlanId.value
     const apiQ = pid > 0 ? undefined : q.value || undefined
@@ -189,7 +297,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -228,8 +336,9 @@ function focusFromQuery() {
 
 watch(
   () => [route.query.so_id, route.query.q, route.query.id, route.query.create, route.query.plan_id],
-  () => {
-    if (route.query.q != null) q.value = String(route.query.q || '')
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
     const pid = Number(route.query.plan_id || 0)
     if (pid > 0) planId.value = pid
     if (String(route.query.create || '') === '1') autoFromPlan.value = false
@@ -266,16 +375,11 @@ async function onStatus(row: OutsourceOrder, status: string) {
     ElMessage.success(`已 → ${status}`)
     await load()
     if (status === 'confirmed') {
-      try {
-        await ElMessageBox.confirm('委外单已确认。下一步：发料扣库存。', '下一步', {
-          type: 'success',
-          confirmButtonText: '去发料',
-          cancelButtonText: '稍后',
-        })
-        await onShip(row)
-      } catch {
-        /* 稍后 */
-      }
+      await offerNextStep(router, {
+        message: '委外单已确认。下一步：发料扣库存。',
+        primary: { label: '去发料', run: () => onShip(row) },
+        type: 'success',
+      })
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')
@@ -289,19 +393,37 @@ async function onShip(row: OutsourceOrder) {
     await confirmShip(ship.id)
     ElMessage.success(`已发料 ${ship.ship_no}（扣内部库存）`)
     await load()
-    try {
-      await ElMessageBox.confirm('发料完成。下一步：登记条码或建送检。', '下一步', {
-        type: 'success',
-        confirmButtonText: '去送检',
-        cancelButtonText: '登记条码',
-        distinguishCancelAndClose: true,
-      })
-      await onInspect(row)
-    } catch (e) {
-      if (e === 'cancel') openBarcode(row)
-    }
+    await offerNextStep(
+      router,
+      {
+        ...NextStepPresets.afterOutsourceShipped({ q: row.ww_no }),
+        primary: { label: '去委外送检', run: () => onInspect(row) },
+        secondary: { label: '登记条码', run: () => openBarcode(row) },
+      },
+    )
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '发料失败')
+  } finally {
+    acting.value = ''
+  }
+}
+
+async function onReverseShip(row: OutsourceOrder) {
+  acting.value = `unship-${row.id}`
+  try {
+    const ships = (await fetchShips()).items || []
+    const hit = ships
+      .filter((s) => s.ww_id === row.id && s.status === 'confirmed')
+      .sort((a, b) => b.id - a.id)[0]
+    if (!hit) {
+      ElMessage.warning('没有可反审的已确认发料单')
+      return
+    }
+    await reverseShip(hit.id)
+    ElMessage.success(`已反审发料 ${hit.ship_no}（库存已回）`)
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审发料失败')
   } finally {
     acting.value = ''
   }
@@ -326,16 +448,12 @@ async function onBarcode() {
     ElMessage.success('条码已登记')
     bcOpen.value = false
     if (bcRow.value) {
-      try {
-        await ElMessageBox.confirm('条码已登记。下一步：建送检。', '下一步', {
-          type: 'success',
-          confirmButtonText: '去送检',
-          cancelButtonText: '稍后',
-        })
-        await onInspect(bcRow.value)
-      } catch {
-        /* 稍后 */
-      }
+      const ww = bcRow.value
+      await offerNextStep(router, {
+        message: '条码已登记。下一步：建送检。',
+        primary: { label: '去送检', run: () => onInspect(ww) },
+        type: 'success',
+      })
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '登记失败')

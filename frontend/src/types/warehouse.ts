@@ -1,6 +1,8 @@
 export interface WarehouseCustomer {
   id: string
   name: string
+  /** 客户码；筛选值仍用 id */
+  code?: string
 }
 
 /** 成品库存行：结存 = 订单数量 − 客户收货数 − 入库数 */
@@ -18,6 +20,39 @@ export interface FinishedGoodsRow {
   shipped_qty: number
   balance_qty: number
   is_completed: boolean
+  ship_plan_id?: number | null
+  ship_plan_no?: string
+  plan_remain_qty?: number
+  plan_date?: string
+  /** 出货计划数 */
+  plan_qty?: number
+  /** 计划已发数（回写） */
+  plan_shipped_qty?: number
+  /** 可发数 = min(封箱库存, 计划剩余) */
+  shippable_qty?: number
+  /** 已发待审数量 */
+  awaiting_qty?: number
+  /** 已包装数（扫码入库合计） */
+  packed_qty?: number
+  /** 今日计划待完成数 */
+  plan_todo_qty?: number
+  /** 订单剩余未包装数 */
+  order_unpack_qty?: number
+  /** 包装箱总数（含开箱/已封/已发） */
+  box_count?: number
+  /** 已封箱数 */
+  sealed_box_count?: number
+  /** 开箱中箱数 */
+  open_box_count?: number
+  /** 箱号摘要 */
+  box_nos?: string
+  /** 已封待发箱号摘要 */
+  sealed_box_nos?: string
+  category?: string
+  /** PCBA 半成品仓库存（已封箱待发） */
+  board_stock_qty?: number
+  /** 整机成品仓库存（已封箱待发） */
+  finished_stock_qty?: number
 }
 
 export interface WarehouseMaterial {

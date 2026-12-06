@@ -4,15 +4,19 @@
     :loading="loading"
     :total="total"
     search-placeholder="PCBA编码 / 工单号 / 销售单 / 品名"
-    show-add
+    :show-add="canAdd"
     @add="open = true"
     @refresh="load"
     @search="onSearch"
+    @clear="onClearSearch"
   >
     <template #extra-actions>
       <span v-if="q.trim()" class="mo-line-hint">查询「{{ q.trim() }}」：命中 {{ total }} 张加工单</span>
-      <el-button size="small" @click="exportExcel">导出Excel</el-button>
-      <el-button size="small" @click="planOpen = true">从计划下推</el-button>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
+      <el-button v-if="canExport" size="small" @click="exportExcel">导出Excel</el-button>
+      <el-button v-if="canAdd" size="small" @click="planOpen = true">从计划下推</el-button>
     </template>
 
         <FlowBacklink v-if="routeSoId" :so-id="routeSoId" style="margin: 8px 10px 0" />
@@ -38,6 +42,7 @@
           max-height="640"
           row-key="line_key"
           class="mo-line-table"
+          style="width: 100%"
           :expand-row-keys="expandedLineKeys"
           @expand-change="onLineExpand"
         >
@@ -75,11 +80,19 @@
                   <el-table-column prop="issued_sets" label="发料套" width="72" align="right" />
                   <el-table-column prop="qa_pass_qty" label="QA合格" width="72" align="right" />
                   <el-table-column prop="fg_qty" label="入库" width="64" align="right" />
-                  <el-table-column label="操作" width="320" fixed="right">
+                  <el-table-column v-if="canOps" label="操作" width="320" fixed="right">
                     <template #default="{ row: mo }">
-                      <el-button v-if="mo.status === 'draft'" link type="success" size="small" @click="onStatus(mo, 'released')">下达</el-button>
                       <el-button
-                        v-if="['draft', 'released', 'issuing', 'in_process', 'qa'].includes(mo.status)"
+                        v-if="canAudit && mo.status === 'draft'"
+                        link
+                        type="success"
+                        size="small"
+                        @click="onStatus(mo, 'released')"
+                      >
+                        下达
+                      </el-button>
+                      <el-button
+                        v-if="canDelete && ['draft', 'released', 'issuing', 'in_process', 'qa'].includes(mo.status)"
                         link
                         type="danger"
                         size="small"
@@ -89,10 +102,14 @@
                       </el-button>
                       <el-button link type="primary" size="small" @click="openFusion(mo)">链路</el-button>
                       <el-button link size="small" @click="openRuleCodes(mo)">全部编码</el-button>
+                      <span
+                        v-if="isMoPickDone(mo)"
+                        class="mo-pick-done"
+                      >{{ moPickDoneLabel(mo) }}</span>
                       <el-button
-                        v-if="['released', 'issuing', 'in_process'].includes(mo.status)"
+                        v-else-if="['released', 'issuing', 'in_process'].includes(mo.status)"
                         link
-                        :type="moPickButtonType(mo)"
+                        type="warning"
                         size="small"
                         @click="onIssue(mo)"
                       >
@@ -119,37 +136,42 @@
             </template>
           </el-table-column>
           <el-table-column type="index" label="序号" width="56" :index="(i: number) => i + 1" />
-          <el-table-column label="类型" width="80">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
               <el-tag
+                v-if="col.key === 'type'"
                 size="small"
                 :type="row.type === 'SMT' ? 'primary' : row.type === 'DIP' ? 'success' : row.type === 'UNASSIGNED' ? 'warning' : 'info'"
               >
                 {{ row.type_label || row.type || '—' }}
               </el-tag>
+              <span v-else-if="col.key === 'line_no'">
+                {{ row.line_no === 'unassigned' ? '未排线' : row.line_no }}
+              </span>
+              <span v-else-if="col.key === 'line_name'">
+                {{ row.line_no === 'unassigned' ? '下达时未指定 SMT/DIP' : row.line_name || '—' }}
+              </span>
+              <span v-else-if="col.key === 'hint'" class="muted">
+                {{ row.line_no === 'unassigned' ? '下达时未指定线体' : '点左侧展开查看加工单' }}
+              </span>
+              <span v-else>{{ col.prop ? row[col.prop] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="line_no" label="线体编号" min-width="160" show-overflow-tooltip>
-            <template #default="{ row }">
-              {{ row.line_no === 'unassigned' ? '未排线' : row.line_no }}
-            </template>
-          </el-table-column>
-          <el-table-column prop="line_name" label="线体名称" min-width="140" show-overflow-tooltip>
-            <template #default="{ row }">
-              {{ row.line_no === 'unassigned' ? '下达时未指定 SMT/DIP' : row.line_name || '—' }}
-            </template>
-          </el-table-column>
-          <el-table-column prop="mo_count" label="加工单数" width="96" align="right" />
-          <el-table-column label="说明" min-width="140">
-            <template #default="{ row }">
-              <span class="muted">{{ row.line_no === 'unassigned' ? '下达时未指定线体' : '点左侧展开查看加工单' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="120" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="120" fixed="right">
             <template #default="{ row }">
               <template v-if="row.line_no !== 'unassigned'">
-                <el-button link type="primary" size="small" @click="openEditLine(row)">修改</el-button>
+                <el-button v-if="canEdit" link type="primary" size="small" @click="openEditLine(row)">修改</el-button>
                 <el-button
+                  v-if="canDelete"
                   link
                   type="danger"
                   size="small"
@@ -165,6 +187,18 @@
             </template>
           </el-table-column>
         </el-table>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
 
         <el-empty
           v-if="!loading && !lineRows.length"
@@ -199,7 +233,7 @@
       </el-form>
       <template #footer>
         <el-button @click="lineEditOpen = false">取消</el-button>
-        <el-button type="primary" :loading="lineEditSaving" @click="onSaveLineEdit">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="lineEditSaving" @click="onSaveLineEdit">保存</el-button>
       </template>
     </el-dialog>
 
@@ -212,11 +246,11 @@
       </el-form>
       <template #footer>
         <el-button @click="open = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onSave">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onSave">保存</el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="planOpen" title="从生产计划下推" width="360px">
+    <el-dialog v-model="planOpen" title="从排产计划下推" width="360px">
       <el-form-item label="计划ID"><el-input-number v-model="planId" :min="1" /></el-form-item>
       <template #footer>
         <el-button @click="planOpen = false">取消</el-button>
@@ -235,7 +269,7 @@
           <el-option label="全部位置" value="" />
           <el-option v-for="name in codeStationOptions" :key="name" :label="name" :value="name" />
         </el-select>
-        <el-button size="small" type="primary" @click="exportRuleCodes">导出给工程</el-button>
+        <el-button v-if="canExport" size="small" type="primary" @click="exportRuleCodes">导出给工程</el-button>
         <span class="code-count">{{ filteredCodes.length }} 张</span>
       </div>
       <el-table v-loading="codeLoading" :data="pagedCodes" border size="small" max-height="460">
@@ -274,7 +308,7 @@
       </el-table>
       <el-empty v-if="!shortageLoading && !shortageRows.length" description="当前无缺料行" :image-size="64" />
       <template #footer>
-        <el-button
+        <el-button v-if="canExport"
           type="success"
           :disabled="shortageLoading || !shortageRows.length"
           @click="exportShortageLines"
@@ -361,7 +395,7 @@
         :image-size="64"
       />
       <template #footer>
-        <el-button type="success" :disabled="pickLoading || !pickVisibleRows.length" @click.stop="exportPickLines">
+        <el-button v-if="canExport" type="success" :disabled="pickLoading || !pickVisibleRows.length" @click.stop="exportPickLines">
           导出（入库导入格式）
         </el-button>
         <el-button @click="fillPickSuggest">按建议填满</el-button>
@@ -380,11 +414,17 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { usePersistedPager } from '@/composables/usePersistedPager'
 import { useListRefresh } from '@/composables/useListRefresh'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
+import { usePagePerms } from '@/composables/usePagePerms'
 import { useRoute, useRouter } from 'vue-router'
+
 import FlowBacklink from '@/components/FlowBacklink.vue'
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
 import MoFusionDrawer from '@/components/production/MoFusionDrawer.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   createMaterialDoc,
@@ -408,8 +448,58 @@ import {
 import { fetchMoIntelBatch, fetchMoShortage, type ObjectIntel, type ShortageLine } from '@/api/intelligence'
 import { downloadExcel } from '@/utils/exportExcel'
 
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('prd-process')
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'type', label: '类型', width: 80 },
+  { key: 'line_no', label: '线体编号', prop: 'line_no', width: 160, tooltip: true },
+  { key: 'line_name', label: '线体名称', prop: 'line_name', width: 140, tooltip: true },
+  { key: 'mo_count', label: '加工单数', prop: 'mo_count', width: 96, align: 'right' },
+  { key: 'hint', label: '说明', width: 140 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'production.orders',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+  // 宽屏吃满：文字列用 min-width；类型/数量/操作仍固定
+  flexKeys: ['line_no', 'line_name', 'hint'],
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
+
 const router = useRouter()
 const route = useRoute()
+const { q, syncRouteFromInput, replaceQuerySilent, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id'],
+    seedFromSoId: true,
+  })
 const routeSoId = computed(() => {
   const n = Number(route.query.so_id || 0)
   return n > 0 ? n : undefined
@@ -479,9 +569,7 @@ function openFusion(mo: Mo) {
   fusionOpen.value = true
 }
 const saving = ref(false)
-const q = ref(String(route.query.q || ''))
-const page = ref(1)
-const pageSize = ref(50)
+const { page, pageSize } = usePersistedPager({ key: 'prd.orders', defaultPageSize: 50 })
 const total = ref(0)
 const rows = ref<Mo[]>([])
 const lineBoard = ref<MoWorkLineBoard | null>(null)
@@ -556,6 +644,19 @@ type LineRow = MoWorkLineOption & { line_key: string }
 const lineMoCache = ref<Record<string, Mo[]>>({})
 const lineMoLoading = ref<Record<string, boolean>>({})
 const expandedLineKeys = ref<string[]>([])
+/** 同一线体子表只允许一条在途请求，杜绝展开事件叠刷 */
+const lineMoInflight = new Map<string, Promise<void>>()
+let lineMosQueryToken = ''
+
+function currentLineMosQueryToken() {
+  return `${q.value.trim()}|${routeSoId.value || ''}`
+}
+
+function setExpandedLineKeys(keys: string[]) {
+  const prev = expandedLineKeys.value
+  if (prev.length === keys.length && prev.every((k, i) => k === keys[i])) return
+  expandedLineKeys.value = keys
+}
 
 const lineRows = computed<LineRow[]>(() => {
   const b = lineBoard.value
@@ -593,44 +694,63 @@ const emptyHint = computed(() => {
 })
 
 async function loadLineMos(lineKey: string, force = false, quiet = false) {
+  if (!lineKey) return
   if (!force && lineMoCache.value[lineKey]) return
-  if (!quiet) lineMoLoading.value = { ...lineMoLoading.value, [lineKey]: true }
+  const existing = lineMoInflight.get(lineKey)
+  if (existing) {
+    await existing
+    if (!force || lineMoCache.value[lineKey]) return
+  }
+  const token = currentLineMosQueryToken()
+  const run = (async () => {
+    if (!quiet) lineMoLoading.value = { ...lineMoLoading.value, [lineKey]: true }
+    try {
+      const res = await fetchMos({
+        q: q.value || undefined,
+        so_id: routeSoId.value,
+        work_line: lineKey,
+        page: 1,
+        page_size: 100,
+      })
+      // 查询条件已变：丢弃过期结果，避免旧请求回来又点亮转圈
+      if (token !== currentLineMosQueryToken()) return
+      lineMoCache.value = { ...lineMoCache.value, [lineKey]: res.items || [] }
+      const ids = (res.items || []).slice(0, 20).map((r) => r.id)
+      if (ids.length) {
+        void fetchMoIntelBatch(ids)
+          .then((intelRes) => {
+            const next = { ...intelMap.value }
+            for (const [k, v] of Object.entries(intelRes.items || {})) {
+              const id = Number(k)
+              if (id && v) next[id] = v
+            }
+            intelMap.value = next
+          })
+          .catch(() => {})
+      }
+    } catch (e) {
+      if (!quiet && token === currentLineMosQueryToken()) {
+        ElMessage.error(e instanceof Error ? e.message : '加载线体加工单失败')
+        lineMoCache.value = { ...lineMoCache.value, [lineKey]: [] }
+      }
+    } finally {
+      if (!quiet) lineMoLoading.value = { ...lineMoLoading.value, [lineKey]: false }
+    }
+  })()
+  lineMoInflight.set(lineKey, run)
   try {
-    const res = await fetchMos({
-      q: q.value || undefined,
-      so_id: routeSoId.value,
-      work_line: lineKey,
-      page: 1,
-      page_size: 100,
-    })
-    lineMoCache.value = { ...lineMoCache.value, [lineKey]: res.items || [] }
-    const ids = (res.items || []).slice(0, 20).map((r) => r.id)
-    if (ids.length) {
-      void fetchMoIntelBatch(ids)
-        .then((intelRes) => {
-          const next = { ...intelMap.value }
-          for (const [k, v] of Object.entries(intelRes.items || {})) {
-            const id = Number(k)
-            if (id && v) next[id] = v
-          }
-          intelMap.value = next
-        })
-        .catch(() => {})
-    }
-  } catch (e) {
-    if (!quiet) {
-      ElMessage.error(e instanceof Error ? e.message : '加载线体加工单失败')
-      lineMoCache.value = { ...lineMoCache.value, [lineKey]: [] }
-    }
+    await run
   } finally {
-    if (!quiet) lineMoLoading.value = { ...lineMoLoading.value, [lineKey]: false }
+    if (lineMoInflight.get(lineKey) === run) lineMoInflight.delete(lineKey)
   }
 }
 
 function onLineExpand(row: LineRow, expanded: LineRow[]) {
-  expandedLineKeys.value = expanded.map((r) => r.line_key)
-  const open = expanded.some((r) => r.line_key === row.line_key)
-  if (open) void loadLineMos(row.line_key)
+  const keys = expanded.map((r) => r.line_key)
+  setExpandedLineKeys(keys)
+  const open = keys.includes(row.line_key)
+  // 已有缓存或在途时不再打：挡住 expand-row-keys 受控回写触发的叠刷
+  if (open) void loadLineMos(row.line_key, false)
 }
 
 function openEditLine(row: LineRow) {
@@ -722,34 +842,85 @@ async function openShortage(row: { id: number; mo_no?: string }) {
   }
 }
 
-async function load(opts?: { quiet?: boolean }) {
+/** 合并并发 load，避免深链/watch/挂载叠在一起一直转圈 */
+let loadBoardSeq = 0
+let loadBoardInflight: Promise<void> | null = null
+
+async function loadBoard(opts?: { quiet?: boolean; skipFocus?: boolean }) {
   const quiet = !!opts?.quiet && !!lineBoard.value
-  if (!quiet) loading.value = true
-  try {
-    const boardRes = await fetchMoWorkLineBoard({
-      q: q.value || undefined,
-      so_id: routeSoId.value,
-    })
-    lineBoard.value = boardRes
-    total.value = Number(boardRes.total_mo || 0)
-    const opened = quiet
-      ? expandedLineKeys.value.filter((k) => lineMoCache.value[k])
-      : Object.keys(lineMoCache.value)
-    if (!quiet) lineMoCache.value = {}
-    for (const key of opened) {
-      void loadLineMos(key, true, quiet)
+  const skipFocus = !!opts?.skipFocus
+  const seq = ++loadBoardSeq
+  const run = async () => {
+    await ensureInitialSeed()
+    if (seq !== loadBoardSeq) return
+    if (!quiet) loading.value = true
+    try {
+      const boardRes = await fetchMoWorkLineBoard({
+        q: q.value || undefined,
+        so_id: routeSoId.value,
+      })
+      if (seq !== loadBoardSeq) return
+      lineBoard.value = boardRes
+      total.value = Number(boardRes.total_mo || 0)
+      const nextToken = currentLineMosQueryToken()
+      const queryChanged = nextToken !== lineMosQueryToken
+      lineMosQueryToken = nextToken
+      const opened = quiet
+        ? expandedLineKeys.value.filter((k) => lineMoCache.value[k])
+        : [...expandedLineKeys.value]
+      // 仅查询条件变化才清空子表缓存；否则保留，避免展开行被反复强制重拉
+      if (!quiet && queryChanged) {
+        lineMoCache.value = {}
+        lineMoInflight.clear()
+      }
+      for (const key of opened) {
+        void loadLineMos(key, queryChanged, quiet)
+      }
+      // 领料深链：只开窗；普通 mo 定位：只展开。禁止再写搜索框 q
+      if (!quiet && !skipFocus) {
+        if (wantPickFromRoute()) void openPickFromRoute()
+        else void focusMoLocateOnly()
+      }
+    } catch (e) {
+      if (!quiet && seq === loadBoardSeq) {
+        ElMessage.error(e instanceof Error ? e.message : '加载失败')
+      }
+    } finally {
+      if (!quiet && seq === loadBoardSeq) loading.value = false
     }
-    if (!quiet) focusMo()
-  } catch (e) {
-    if (!quiet) ElMessage.error(e instanceof Error ? e.message : '加载失败')
-  } finally {
-    if (!quiet) loading.value = false
   }
+  // 非静默请求互相合并；静默可跟在当前请求后
+  if (!quiet && loadBoardInflight) {
+    await loadBoardInflight
+    if (seq !== loadBoardSeq) return
+  }
+  const p = run().finally(() => {
+    if (loadBoardInflight === p) loadBoardInflight = null
+  })
+  if (!quiet) loadBoardInflight = p
+  await p
 }
 
-function onSearch() {
+async function load(opts?: { quiet?: boolean }) {
+  await loadBoard(opts)
+}
+
+async function onSearch() {
   page.value = 1
   lineMoCache.value = {}
+  lineMoInflight.clear()
+  lineMosQueryToken = ''
+  await syncRouteFromInput()
+  void load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  page.value = 1
+  lineMoCache.value = {}
+  lineMoInflight.clear()
+  lineMosQueryToken = ''
+  await syncRouteFromInput()
   void load()
 }
 
@@ -786,7 +957,7 @@ async function onStatus(row: Mo, status: string) {
 async function onVoid(row: Mo) {
   try {
     await ElMessageBox.confirm(
-      `作废加工单 ${row.mo_no}？作废后若来自生产计划，数量会退回可下达余量。`,
+      `作废加工单 ${row.mo_no}？作废后若来自排产计划，该计划行可重新下推一张加工单。`,
       '作废加工单',
       { type: 'warning', confirmButtonText: '作废', cancelButtonText: '取消' },
     )
@@ -817,7 +988,7 @@ const codeTitle = computed(() => {
 })
 
 const codeStationOptions = computed(() => {
-  const order = ['未生产', '预加工', 'SMT-AOI', '插件', '炉前AOI', '后焊', 'ICT', '烧录', 'ATE', '三防', '组装', '整机测试']
+  const order = ['未生产', 'SMT AOI', '成型', '插件', '插件AOI', '炉后AOI', '后焊', 'ICT', '烧录', 'ATE', '三防', '组装', '整机测试', '包装']
   const present = new Set(codeRows.value.map((r) => r.station_label || '未生产'))
   return order.filter((name) => present.has(name))
 })
@@ -1023,17 +1194,26 @@ watch(pickGroupTab, (tab, prev) => {
   }
 })
 
-function moPickButtonLabel(mo: Mo) {
+function isMoPickDone(mo: Mo) {
   const lab = String(mo.components_label || '').trim()
-  if (lab === '线边已够' || lab === '已领齐') return lab
-  if (lab === '部分已领') return '继续领料'
-  return '仓库发料'
+  if (lab === '已领齐' || lab === '线边已够' || lab === '无需发料') return true
+  const qty = Number(mo.qty) || 0
+  const issued = Number(mo.issued_sets) || 0
+  // 发料套已满也不再显示仓库发料
+  if (qty > 0 && issued + 1e-9 >= qty) return true
+  return false
 }
 
-function moPickButtonType(mo: Mo) {
+function moPickDoneLabel(mo: Mo) {
   const lab = String(mo.components_label || '').trim()
-  if (lab === '线边已够' || lab === '已领齐') return 'success'
-  return 'warning'
+  if (lab === '线边已够') return '线边已够'
+  return '已领齐'
+}
+
+function moPickButtonLabel(mo: Mo) {
+  const lab = String(mo.components_label || '').trim()
+  if (lab === '部分已领') return '继续领料'
+  return '仓库发料'
 }
 
 async function onIssue(row: Mo) {
@@ -1218,8 +1398,14 @@ async function confirmPick() {
         rawNext && soId && !rawNext.includes('so_id=')
           ? rawNext + (rawNext.includes('?') ? '&' : '?') + `so_id=${soId}`
           : rawNext
-      if (next.includes('/production/floor')) {
-        next = soId ? `/orders?so_id=${soId}` : '/orders'
+      // 工序扫码不再独立入口：旧 floor/stations 无工序时改回订单进度
+      if (next.includes('/production/floor') || /\/production\/stations\/?(\?|$)/.test(next.split('&')[0])) {
+        const hasStation = /[?&]station=/.test(next)
+        if (!hasStation) {
+          const qq = encodeURIComponent(posted.mo_no || pickMoNo.value || q.value || '')
+          const parts = [qq ? `q=${qq}` : '', soId ? `so_id=${soId}` : ''].filter(Boolean)
+          next = parts.length ? `/orders?${parts.join('&')}` : '/orders'
+        }
       }
       if (next) {
         await router.push(next)
@@ -1363,65 +1549,148 @@ function exportExcel() {
   )
 }
 
-usePageReload(load)
+usePageReload(load, {
+  busy: () =>
+    expandedLineKeys.value.length > 0 ||
+    open.value ||
+    pickOpen.value ||
+    fusionOpen.value ||
+    lineEditOpen.value ||
+    planOpen.value ||
+    codeOpen.value ||
+    shortageOpen.value,
+})
 
+function wantPickFromRoute() {
+  const pick = String(route.query.pick || '').trim()
+  const open = String(route.query.open || '').trim().toLowerCase()
+  return pick === '1' || open === 'pick' || open === 'issue'
+}
+
+function wantFusionFromRoute() {
+  const open = String(route.query.open || '').trim().toLowerCase()
+  return open === 'fusion' || open === 'chain' || String(route.query.fusion || '') === '1'
+}
+
+const lastFocusedMoId = ref(0)
+/** 深链定位进行中：禁止重入 */
+let focusMoInflight = false
+/** 领料深链处理中，防止 pick watch 与列表 load 互踢 */
+let pickFromRouteInflight = false
+
+async function clearPickQueryFlag() {
+  if (!wantPickFromRoute()) return
+  const next: Record<string, unknown> = { ...route.query }
+  delete next.pick
+  const op = String(next.open || '').toLowerCase()
+  if (op === 'pick' || op === 'issue') delete next.open
+  await replaceQuerySilent(next)
+}
+
+/** 仅展开定位，绝不改搜索框 q、绝不自动弹全链路 */
+async function focusMoLocateOnly() {
+  const id = Number(route.query.mo_id || route.query.id || 0)
+  if (!(id > 0) || focusMoInflight || wantPickFromRoute()) return
+  if (lastFocusedMoId.value === id && !wantFusionFromRoute()) return
+  focusMoInflight = true
+  try {
+    const doFusion = wantFusionFromRoute() && lastFocusedMoId.value !== id
+    lastFocusedMoId.value = id
+
+    const expandOnly = async (key: string, mo: Mo) => {
+      if (!expandedLineKeys.value.includes(key)) {
+        setExpandedLineKeys([...expandedLineKeys.value, key])
+      }
+      await loadLineMos(key, false)
+      if (doFusion) openFusion(mo)
+    }
+
+    for (const [key, list] of Object.entries(lineMoCache.value)) {
+      const hit = list.find((r) => r.id === id)
+      if (hit) {
+        await expandOnly(key, hit)
+        return
+      }
+    }
+
+    let mo: Mo
+    try {
+      mo = await fetchMo(id)
+    } catch {
+      return
+    }
+
+    const available = new Set(lineRows.value.map((r) => r.line_key))
+    const candidates = [
+      (mo.work_line_smt || '').trim(),
+      (mo.work_line || '').trim(),
+      (mo.work_line_dip || '').trim(),
+      'unassigned',
+    ].filter(Boolean)
+    const key = candidates.find((k) => available.has(k)) || candidates[0] || 'unassigned'
+    await expandOnly(key, mo)
+  } finally {
+    focusMoInflight = false
+  }
+}
+
+/** 进度/全链路点领料：只开领料窗，不改搜索、不刷列表 */
+async function openPickFromRoute() {
+  const id = Number(route.query.mo_id || route.query.id || 0)
+  if (!(id > 0) || !wantPickFromRoute() || pickFromRouteInflight) return
+  pickFromRouteInflight = true
+  try {
+    let mo: Mo | undefined
+    for (const list of Object.values(lineMoCache.value)) {
+      mo = list.find((r) => r.id === id)
+      if (mo) break
+    }
+    if (!mo) {
+      try {
+        mo = await fetchMo(id)
+      } catch (e) {
+        ElMessage.error(e instanceof Error ? e.message : '加工单加载失败')
+        await clearPickQueryFlag()
+        return
+      }
+    }
+    await onIssue(mo)
+    await clearPickQueryFlag()
+  } finally {
+    pickFromRouteInflight = false
+  }
+}
+
+// 搜索/so 变化：只刷列表，不跑领料深链
 watch(
-  () => [route.query.q, route.query.so_id, route.query.mo_id, route.query.id],
-  () => {
-    if (route.query.q != null) q.value = String(route.query.q || '')
-    void load()
+  () => [route.query.q, route.query.so_id] as const,
+  async () => {
+    if (isSyncingFromInput()) return
+    if (wantPickFromRoute()) return
+    await seedFromRoute()
+    void loadBoard({ skipFocus: true })
   },
 )
 
-const lastFocusedMoId = ref(0)
+// mo 定位（无领料意图）
+watch(
+  () => [route.query.mo_id, route.query.id, route.query.fusion, route.query.open] as const,
+  async () => {
+    if (isSyncingFromInput() || wantPickFromRoute()) return
+    void focusMoLocateOnly()
+  },
+)
 
-async function focusMo() {
-  const id = Number(route.query.mo_id || route.query.id || 0)
-  if (!(id > 0)) return
-  const openDrawer = lastFocusedMoId.value !== id
-  lastFocusedMoId.value = id
-
-  const expandAndOpen = async (key: string, mo: Mo) => {
-    if (!expandedLineKeys.value.includes(key)) {
-      expandedLineKeys.value = [...expandedLineKeys.value, key]
-    }
-    await loadLineMos(key, true)
-    if (openDrawer) openFusion(mo)
-  }
-
-  for (const [key, list] of Object.entries(lineMoCache.value)) {
-    const hit = list.find((r) => r.id === id)
-    if (hit) {
-      await expandAndOpen(key, hit)
-      return
-    }
-  }
-
-  let mo: Mo
-  try {
-    mo = await fetchMo(id)
-  } catch {
-    return
-  }
-
-  // 无查询时用工单号收窄线体板，便于定位
-  if (mo.mo_no && !q.value.trim()) {
-    q.value = mo.mo_no
-    lastFocusedMoId.value = 0 // 重载后再开抽屉
-    await load({ quiet: true })
-    return
-  }
-
-  const available = new Set(lineRows.value.map((r) => r.line_key))
-  const candidates = [
-    (mo.work_line_smt || '').trim(),
-    (mo.work_line || '').trim(),
-    (mo.work_line_dip || '').trim(),
-    'unassigned',
-  ].filter(Boolean)
-  const key = candidates.find((k) => available.has(k)) || candidates[0] || 'unassigned'
-  await expandAndOpen(key, mo)
-}
+// 领料深链：必须监听 pick；keep-alive 下再次带 pick=1 进来也要开窗
+watch(
+  () => [route.query.pick, route.query.open, route.query.mo_id, route.query.id] as const,
+  async () => {
+    if (isSyncingFromInput()) return
+    if (!wantPickFromRoute()) return
+    await openPickFromRoute()
+  },
+  { flush: 'post' },
+)
 </script>
 
 <style scoped>
@@ -1437,7 +1706,14 @@ async function focusMo() {
   color: var(--erp-text-muted);
 }
 .mo-line-table {
-  margin: 0 10px;
+  width: 100%;
+  margin: 0;
+}
+/* 防止 100% 宽 + 外边距把 kgw-table-wrap 撑出横向滚动条 */
+.mo-line-table :deep(.el-table__inner-wrapper),
+.mo-line-table :deep(.el-table__header),
+.mo-line-table :deep(.el-table__body) {
+  width: 100% !important;
 }
 .mo-expand {
   padding: 8px 12px 12px 40px;
@@ -1477,6 +1753,14 @@ async function focusMo() {
 .mo-lines-empty {
   font-size: 12px;
   color: var(--erp-text-muted);
+}
+.mo-pick-done {
+  display: inline-block;
+  margin: 0 4px;
+  font-size: 12px;
+  color: var(--el-color-success);
+  cursor: default;
+  user-select: none;
 }
 .code-tip {
   margin-bottom: 8px;

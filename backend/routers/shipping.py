@@ -35,7 +35,7 @@ from shipping_service import (
     void_delivery,
     void_issue,
 )
-from system_auth import AuthPrincipal, require_system_auth
+from system_auth import AuthPrincipal, deny_unless_action, require_system_auth
 
 router = APIRouter(
     prefix="/api/shipping",
@@ -108,15 +108,23 @@ def api_issue_ready(db: Session = Depends(get_db), _: AuthPrincipal = Depends(re
 
 @router.get("/issues")
 def api_list_issues(q: str = Query(""), status: str = Query(""), db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_ship)):
-    items = []
-    for r in list_issues(db, q=q, status=status):
-        _, lines = get_issue(db, r.id)
-        items.append(issue_to_dict(r, lines))
-    return {"items": items}
+    from list_batch import batch_by_fk
+    from models import SalesIssueLine
+
+    rows = list_issues(db, q=q, status=status)
+    by = batch_by_fk(
+        db,
+        SalesIssueLine,
+        "issue_id",
+        [int(r.id) for r in rows],
+        order_cols=(SalesIssueLine.sort_order, SalesIssueLine.id),
+    )
+    return {"items": [issue_to_dict(r, by.get(int(r.id), [])) for r in rows]}
 
 
 @router.post("/issues")
 def api_create_issue(body: IssueIn, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
+    deny_unless_action(principal, 'ship-issue', 'add')
     try:
         row = create_issue(db, _dump(body), user=principal.username)
         db.commit()
@@ -129,6 +137,7 @@ def api_create_issue(body: IssueIn, db: Session = Depends(get_db), principal: Au
 
 @router.post("/issues/from-so/{so_id}")
 def api_from_so(so_id: int, body: FromSoIn = FromSoIn(), db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
+    deny_unless_action(principal, 'ship-issue', 'add')
     try:
         row = create_issue_from_so(db, so_id, user=principal.username, line_qtys=body.line_qtys or None)
         db.commit()
@@ -141,6 +150,7 @@ def api_from_so(so_id: int, body: FromSoIn = FromSoIn(), db: Session = Depends(g
 
 @router.post("/issues/from-fg/{fg_id}")
 def api_from_fg(fg_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
+    deny_unless_action(principal, 'ship-issue', 'add')
     try:
         row = create_issue_from_fg(db, fg_id, user=principal.username)
         db.commit()
@@ -153,6 +163,7 @@ def api_from_fg(fg_id: int, db: Session = Depends(get_db), principal: AuthPrinci
 
 @router.post("/issues/{issue_id}/post")
 def api_post(issue_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
+    deny_unless_action(principal, 'ship-issue', 'audit')
     try:
         post_issue(db, issue_id, user=principal.username)
         db.commit()
@@ -166,6 +177,7 @@ def api_post(issue_id: int, db: Session = Depends(get_db), principal: AuthPrinci
 @router.post("/issues/{issue_id}/approve")
 def api_approve_issue(issue_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
     """审核出库单（=过账）。"""
+    deny_unless_action(principal, 'ship-issue', 'audit')
     try:
         approve_issue(db, issue_id, user=principal.username)
         db.commit()
@@ -179,6 +191,7 @@ def api_approve_issue(issue_id: int, db: Session = Depends(get_db), principal: A
 @router.post("/issues/{issue_id}/reverse")
 def api_reverse_issue(issue_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
     """反审出库单。"""
+    deny_unless_action(principal, 'ship-issue', 'unaudit')
     try:
         reverse_issue(db, issue_id, user=principal.username)
         db.commit()
@@ -200,6 +213,7 @@ def api_get_issue(issue_id: int, db: Session = Depends(get_db), _: AuthPrincipal
 
 @router.post("/issues/{issue_id}/void")
 def api_void(issue_id: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
+    deny_unless_action(principal, 'ship-issue', 'delete')
     try:
         void_issue(db, issue_id, user=principal.username)
         db.commit()
@@ -239,6 +253,7 @@ def api_list_pack(issue_id: int, db: Session = Depends(get_db), principal: AuthP
 
 @router.post("/deliveries/from-issue/{issue_id}")
 def api_del_from(issue_id: int, body: DeliveryIn = DeliveryIn(), db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
+    deny_unless_action(principal, 'ship-delivery', 'add')
     try:
         row = create_delivery_from_issue(
             db,
@@ -266,11 +281,12 @@ def api_delivery_ready(db: Session = Depends(get_db), _: AuthPrincipal = Depends
 
 @router.get("/deliveries")
 def api_list_del(db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_ship)):
-    items = []
-    for r in list_deliveries(db):
-        _, lines = get_delivery(db, r.id)
-        items.append(delivery_to_dict(r, lines))
-    return {"items": items}
+    from list_batch import batch_by_fk
+    from models import DeliveryNoteLine
+
+    rows = list_deliveries(db)
+    by = batch_by_fk(db, DeliveryNoteLine, "delivery_id", [int(r.id) for r in rows])
+    return {"items": [delivery_to_dict(r, by.get(int(r.id), [])) for r in rows]}
 
 
 @router.get("/deliveries/{did}")
@@ -310,6 +326,7 @@ def api_update_del(
 
 @router.post("/deliveries/{did}/confirm")
 def api_confirm_del(did: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
+    deny_unless_action(principal, 'ship-delivery', 'audit')
     try:
         confirm_delivery(db, did, user=principal.username)
         db.commit()
@@ -323,6 +340,7 @@ def api_confirm_del(did: int, db: Session = Depends(get_db), principal: AuthPrin
 @router.post("/deliveries/{did}/approve")
 def api_approve_del(did: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
     """审核发货单（=确认发货）。"""
+    deny_unless_action(principal, 'ship-delivery', 'audit')
     try:
         approve_delivery(db, did, user=principal.username)
         db.commit()
@@ -336,6 +354,7 @@ def api_approve_del(did: int, db: Session = Depends(get_db), principal: AuthPrin
 @router.post("/deliveries/{did}/reverse")
 def api_reverse_del(did: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
     """反审发货单。"""
+    deny_unless_action(principal, 'ship-delivery', 'unaudit')
     try:
         reverse_delivery(db, did, user=principal.username)
         db.commit()
@@ -348,6 +367,7 @@ def api_reverse_del(did: int, db: Session = Depends(get_db), principal: AuthPrin
 
 @router.post("/deliveries/{did}/void")
 def api_void_del(did: int, db: Session = Depends(get_db), principal: AuthPrincipal = Depends(require_ship)):
+    deny_unless_action(principal, 'ship-delivery', 'delete')
     try:
         void_delivery(db, did, user=principal.username)
         db.commit()

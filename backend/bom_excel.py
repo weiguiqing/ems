@@ -441,10 +441,10 @@ def _parse_bom_rows(rows: list, internal_code: str) -> ParsedBom:
     from eng_customer_rules import bom_parse_profile_for
 
     profile = bom_parse_profile_for(internal_code)
-    # 景立发行 BOM（料号 + 物料名称 + 用量）
+    # 景立发行 BOM（料号 + 名称/描述 + 用量；组装表常用「描述」）
     if (
         _pick_col(headers, "料号", "物料编号", "物料编码") is not None
-        and _pick_col(headers, "物料名称", "品名") is not None
+        and _pick_col(headers, "物料名称", "品名", "描述") is not None
         and _pick_col(headers, "用量", "数量") is not None
         and _pick_col(headers, "元件品号", "元件料号", "子物料编码", "子项物料编码") is None
     ):
@@ -526,7 +526,7 @@ def _parse_jingli_rows(rows: list, header_idx: int) -> ParsedBom:
     headers = _header_map(rows[header_idx])
     idx_seq = _pick_col(headers, "序号")
     idx_code = _pick_col(headers, "料号", "物料编号", "物料编码")
-    idx_name = _pick_col(headers, "物料名称", "品名")
+    idx_name = _pick_col(headers, "物料名称", "品名", "描述")
     idx_spec = _pick_col(headers, "型号/规格", "型号规格", "规格", "型号")
     idx_qty = _pick_col(headers, "用量", "数量")
     idx_pos = _pick_col(headers, "位置号", "位号", "插件位置")

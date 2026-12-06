@@ -23,29 +23,34 @@
             @keyup.enter="load"
           />
           <el-button type="primary" :loading="loading" @click="load">查询</el-button>
-          <el-button :disabled="!rows.length" @click="onExport">导出 Excel</el-button>
+          <el-button v-if="canExport" :disabled="!rows.length" @click="onExport">导出 Excel</el-button>
+          <el-button title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">列设置</el-button>
         </div>
-        <span class="muted">共 {{ rows.length }} 条 · SMT/插件绑料明细</span>
+        <span class="muted">共 {{ rows.length }} 条 · 插件/后焊/组装绑料明细</span>
       </div>
       <div class="erp-page-body">
         <el-table v-loading="loading" :data="rows" size="small" border height="100%">
           <el-table-column type="index" label="序号" width="58" :index="1" />
-          <el-table-column prop="scanned_at" label="绑定时间" width="160" />
-          <el-table-column prop="barcode" label="板码" min-width="150" show-overflow-tooltip />
-          <el-table-column prop="material_lot" label="物料序列号" min-width="160" show-overflow-tooltip />
-          <el-table-column prop="material_code" label="物料编码" width="120" show-overflow-tooltip />
-          <el-table-column prop="purchase_no" label="订单" min-width="130" show-overflow-tooltip />
-          <el-table-column prop="mo_no" label="加工单" width="140" show-overflow-tooltip />
-          <el-table-column prop="model_code" label="料号" width="120" show-overflow-tooltip />
-          <el-table-column prop="station_label" label="工序" width="110" show-overflow-tooltip>
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              {{ row.station_label || row.station || '—' }}
+              <span v-if="col.key === 'station_label'">
+                {{ row.station_label || row.station || '—' }}
+              </span>
+              <span v-else>{{ col.prop ? row[col.prop as keyof BindRecord] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="operator" label="操作人" width="88" show-overflow-tooltip />
-          <el-table-column label="操作" width="80" fixed="right" align="center">
+          <el-table-column v-if="canOps" label="操作" width="80" fixed="right" align="center">
             <template #default="{ row }">
-              <el-button
+              <el-button v-if="canDelete"
                 link
                 type="danger"
                 :loading="deletingId === row.id"
@@ -56,17 +61,80 @@
             </template>
           </el-table-column>
         </el-table>
+
+        <TableLayoutDialog
+          v-model="layoutDialogOpen"
+          :order="layoutOrder"
+          :widths="layoutWidths"
+          :visible="layoutVisible"
+          :frozen="layoutFrozen"
+          :order-labels="ORDER_LABELS"
+          :default-order="DEFAULT_ORDER"
+          :default-widths="DEFAULT_WIDTHS"
+          @apply="applyLayout"
+        />
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { deleteBindRecord, fetchBindRecords, type BindRecord } from '@/api/processScan'
 import { downloadExcel } from '@/utils/exportExcel'
 import { usePageReload } from '@/composables/usePageReload'
+import { useTableLayout } from '@/composables/useTableLayout'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('prd-binds')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'scanned_at', label: '绑定时间', prop: 'scanned_at', width: 160 },
+  { key: 'barcode', label: '板码', prop: 'barcode', width: 150, tooltip: true },
+  { key: 'material_lot', label: '物料序列号', prop: 'material_lot', width: 160, tooltip: true },
+  { key: 'material_code', label: '物料编码', prop: 'material_code', width: 120, tooltip: true },
+  { key: 'purchase_no', label: '订单', prop: 'purchase_no', width: 130, tooltip: true },
+  { key: 'mo_no', label: '加工单', prop: 'mo_no', width: 140, tooltip: true },
+  { key: 'model_code', label: '料号', prop: 'model_code', width: 120, tooltip: true },
+  { key: 'station_label', label: '工序', width: 110, tooltip: true },
+  { key: 'operator', label: '操作人', prop: 'operator', width: 88, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'production.bind-records',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const loading = ref(false)
 const deletingId = ref<number | null>(null)
@@ -77,8 +145,9 @@ const station = ref('')
 const keyword = ref('')
 const rows = ref<BindRecord[]>([])
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const out = await fetchBindRecords({
       purchase_no: purchaseNo.value.trim() || undefined,
@@ -93,7 +162,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -160,7 +229,6 @@ function onExport() {
 }
 
 usePageReload(load)
-onMounted(load)
 </script>
 
 <style scoped>

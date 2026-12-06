@@ -33,10 +33,14 @@ def _touch(row: Any) -> None:
 
 
 def _ap_open(row: ApPayableStub) -> float:
+    if (getattr(row, "status", None) or "").strip() == "void":
+        return 0.0
     return round(float(row.amount or 0) - float(getattr(row, "settled_amount", 0) or 0), 4)
 
 
 def _ar_open(row: ArReceivableStub) -> float:
+    if (getattr(row, "status", None) or "").strip() == "void":
+        return 0.0
     return round(float(row.amount or 0) - float(getattr(row, "settled_amount", 0) or 0), 4)
 
 
@@ -72,7 +76,7 @@ def ap_to_dict(row: ApPayableStub) -> dict:
         "supplier_name": row.supplier_name,
         "amount": row.amount,
         "settled_amount": settled,
-        "open_amount": round(float(row.amount or 0) - settled, 4),
+        "open_amount": _ap_open(row),
         "status": row.status,
         "remark": row.remark or "",
         "created_at": row.created_at,
@@ -89,7 +93,7 @@ def ar_to_dict(row: ArReceivableStub) -> dict:
         "customer_name": row.customer_name,
         "amount": row.amount,
         "settled_amount": settled,
-        "open_amount": round(float(row.amount or 0) - settled, 4),
+        "open_amount": _ar_open(row),
         "status": row.status,
         "remark": row.remark or "",
         "created_at": row.created_at,
@@ -113,6 +117,8 @@ def list_ar(db: Session, *, status: str = "", limit: int = 200) -> list[ArReceiv
 def ap_summary_by_supplier(db: Session) -> list[dict]:
     buckets: dict[str, dict] = defaultdict(lambda: {"supplier_name": "", "amount": 0.0, "settled": 0.0, "open": 0.0, "count": 0})
     for row in list_ap(db, limit=2000):
+        if (row.status or "").strip() == "void":
+            continue
         key = row.supplier_name or "(未填供应商)"
         b = buckets[key]
         b["supplier_name"] = key
@@ -137,6 +143,8 @@ def ap_summary_by_supplier(db: Session) -> list[dict]:
 def ar_summary_by_customer(db: Session) -> list[dict]:
     buckets: dict[str, dict] = defaultdict(lambda: {"customer_name": "", "amount": 0.0, "settled": 0.0, "open": 0.0, "count": 0})
     for row in list_ar(db, limit=2000):
+        if (row.status or "").strip() == "void":
+            continue
         key = row.customer_name or "(未填客户)"
         b = buckets[key]
         b["customer_name"] = key
@@ -194,6 +202,38 @@ def create_other_income(db: Session, data: dict, *, user: str) -> ArReceivableSt
         remark=(data.get("remark") or "其他费用收入").strip() or "其他费用收入",
     )
     db.add(row)
+    db.flush()
+    return row
+
+
+def void_ap_stub(db: Session, ap_id: int, *, user: str = "") -> ApPayableStub:
+    """作废应付台账（未核销）。其他费用等可直接作废；已有付款核销则拦截。"""
+    row = db.query(ApPayableStub).filter(ApPayableStub.id == ap_id).first()
+    if not row:
+        raise ValueError("应付不存在")
+    if (row.status or "").strip() == "void":
+        raise ValueError("应付已作废")
+    settled = float(getattr(row, "settled_amount", 0) or 0)
+    if settled > 1e-9:
+        raise ValueError(f"已核销 {settled:g}，请先反审付款后再作废")
+    row.status = "void"
+    row.remark = ((row.remark or "") + f" · 作废 {user}").strip(" ·")
+    db.flush()
+    return row
+
+
+def void_ar_stub(db: Session, ar_id: int, *, user: str = "") -> ArReceivableStub:
+    """作废应收台账（未核销）。其他收入等可直接作废；已有收款核销则拦截。"""
+    row = db.query(ArReceivableStub).filter(ArReceivableStub.id == ar_id).first()
+    if not row:
+        raise ValueError("应收不存在")
+    if (row.status or "").strip() == "void":
+        raise ValueError("应收已作废")
+    settled = float(getattr(row, "settled_amount", 0) or 0)
+    if settled > 1e-9:
+        raise ValueError(f"已核销 {settled:g}，请先反审收款后再作废")
+    row.status = "void"
+    row.remark = ((row.remark or "") + f" · 作废 {user}").strip(" ·")
     db.flush()
     return row
 
@@ -376,6 +416,73 @@ def transfer_accounts(db: Session, data: dict, *, user: str) -> tuple[CashLedger
     return out_led, in_led
 
 
+_REVERSIBLE_CASH = frozenset({"manual", "reimbursement", "transfer_out", "transfer_in"})
+
+
+def _cash_already_reversed(row: CashLedger) -> bool:
+    remark = row.remark or ""
+    return "·已反审" in remark or (row.movement_type or "").endswith("_reverse")
+
+
+def _find_transfer_peer(db: Session, led: CashLedger) -> CashLedger | None:
+    mt = (led.movement_type or "").strip()
+    if mt not in ("transfer_out", "transfer_in"):
+        return None
+    peer_type = "transfer_in" if mt == "transfer_out" else "transfer_out"
+    amt = abs(float(led.amount or 0))
+    # 同次调拨通常连续 id
+    for cand_id in (int(led.id) + 1, int(led.id) - 1):
+        if cand_id <= 0:
+            continue
+        peer = db.query(CashLedger).filter(CashLedger.id == cand_id).first()
+        if (
+            peer
+            and (peer.movement_type or "") == peer_type
+            and (peer.ref_type or "") == "transfer"
+            and abs(abs(float(peer.amount or 0)) - amt) < 1e-6
+            and not _cash_already_reversed(peer)
+        ):
+            return peer
+    return None
+
+
+def reverse_cash_ledger(db: Session, ledger_id: int, *, user: str = "") -> list[CashLedger]:
+    """反审出纳流水：手工/报销/调拨。收付款请走单据反审。"""
+    row = db.query(CashLedger).filter(CashLedger.id == int(ledger_id)).first()
+    if not row:
+        raise ValueError("流水不存在")
+    mt = (row.movement_type or "").strip()
+    if mt not in _REVERSIBLE_CASH:
+        raise ValueError(f"类型 {mt} 不可从此处反审（收付款请走单据反审）")
+    if _cash_already_reversed(row):
+        raise ValueError("该流水已反审")
+    peers = [row]
+    peer = _find_transfer_peer(db, row)
+    if peer:
+        peers.append(peer)
+    out: list[CashLedger] = []
+    for led in peers:
+        acc = db.query(CashAccount).filter(CashAccount.id == int(led.account_id)).first()
+        if not acc:
+            raise ValueError(f"账户#{led.account_id} 不存在")
+        rev_amt = -float(led.amount or 0)
+        rev = _post_ledger(
+            db,
+            acc,
+            movement_type=f"{led.movement_type}_reverse",
+            amount=rev_amt,
+            ref_type="cash_void",
+            ref_no=str(led.id),
+            counterparty=led.counterparty or "",
+            remark=f"反审流水#{led.id} {user}".strip(),
+            operator=user,
+        )
+        led.remark = ((led.remark or "") + f" ·已反审→#{rev.id}").strip()
+        out.append(rev)
+    db.flush()
+    return out
+
+
 # —— 付款申请 / 审批 / 付款 ——
 
 
@@ -463,6 +570,38 @@ def approve_payment_request(db: Session, rid: int, *, user: str, approve: bool =
     return row
 
 
+def reverse_payment_request(db: Session, rid: int, *, user: str = "") -> PaymentRequest:
+    """反审付款申请：approved → submitted。已付款须先反审付款；草稿付款单一并作废。"""
+    row, _ = get_payment_request(db, rid)
+    st = (row.status or "").strip()
+    if st == "paid":
+        raise ValueError("已付款，请先反审付款单")
+    if st != "approved":
+        raise ValueError(f"申请状态 {st} 不可反审，仅已审批可反审")
+    if row.payment_id:
+        pay = db.query(PaymentDoc).filter(PaymentDoc.id == int(row.payment_id)).first()
+        if pay and (pay.status or "") == "posted":
+            raise ValueError("已关联过账付款，请先反审付款单")
+        if pay and (pay.status or "") == "draft":
+            pay.status = "void"
+            pay.remark = ((pay.remark or "") + f" · 申请反审作废 {user}").strip(" ·")
+        row.payment_id = None
+    # 扫无关联的草稿付款（生成后未写 payment_id 的历史）
+    for orphan in (
+        db.query(PaymentDoc)
+        .filter(PaymentDoc.request_id == row.id, PaymentDoc.status == "draft")
+        .all()
+    ):
+        orphan.status = "void"
+        orphan.remark = ((orphan.remark or "") + f" · 申请反审作废 {user}").strip(" ·")
+    row.status = "submitted"
+    row.approved_by = ""
+    row.approved_at = None
+    _touch(row)
+    db.flush()
+    return row
+
+
 def create_payment_from_request(db: Session, request_id: int, *, account_id: int, user: str) -> PaymentDoc:
     ensure_default_accounts(db)
     req, lines = get_payment_request(db, request_id)
@@ -536,6 +675,46 @@ def post_payment(db: Session, payment_id: int, *, user: str) -> PaymentDoc:
         )
     except Exception:
         pass
+    return doc
+
+
+def reverse_payment(db: Session, payment_id: int, *, user: str) -> PaymentDoc:
+    """反审付款：回滚应付核销与现金账，单据回草稿；申请回到已审批。"""
+    doc = db.query(PaymentDoc).filter(PaymentDoc.id == payment_id).first()
+    if not doc:
+        raise ValueError("付款单不存在")
+    if doc.status != "posted":
+        raise ValueError(f"付款单状态 {doc.status} 不可反审，仅已过账可反审")
+    if not doc.request_id:
+        raise ValueError("付款单未关联申请")
+    req, lines = get_payment_request(db, doc.request_id)
+    acc = db.query(CashAccount).filter(CashAccount.id == doc.account_id).first()
+    if not acc:
+        raise ValueError("账户不存在")
+    for ln in lines:
+        ap = db.query(ApPayableStub).filter(ApPayableStub.id == ln.ap_id).first()
+        if not ap:
+            raise ValueError(f"应付#{ln.ap_id} 不存在")
+        pay = float(ln.amount or 0)
+        ap.settled_amount = round(max(0.0, float(getattr(ap, "settled_amount", 0) or 0) - pay), 4)
+        _sync_ap_status(ap)
+    _post_ledger(
+        db,
+        acc,
+        movement_type="payment_reverse",
+        amount=float(doc.amount or 0),
+        ref_type="payment",
+        ref_no=doc.payment_no,
+        counterparty=doc.supplier_name,
+        remark=f"付款反审 {doc.payment_no}",
+        operator=user,
+    )
+    doc.status = "draft"
+    doc.posted_by = ""
+    doc.posted_at = None
+    req.status = "approved"
+    _touch(req)
+    db.flush()
     return doc
 
 
@@ -670,6 +849,42 @@ def post_receipt(db: Session, receipt_id: int, *, user: str) -> ReceiptDoc:
         )
     except Exception:
         pass
+    return row
+
+
+def reverse_receipt(db: Session, receipt_id: int, *, user: str) -> ReceiptDoc:
+    """反审收款：回滚应收核销与现金账，单据回草稿。"""
+    row, lines = get_receipt(db, receipt_id)
+    if row.status != "posted":
+        raise ValueError(f"收款单状态 {row.status} 不可反审，仅已过账可反审")
+    acc = db.query(CashAccount).filter(CashAccount.id == row.account_id).first()
+    if not acc:
+        raise ValueError("账户不存在")
+    amt = float(row.amount or 0)
+    if amt > float(acc.balance or 0) + 1e-6:
+        raise ValueError(f"账户 {acc.code} 余额不足，无法冲回收款（当前 {acc.balance}）")
+    for ln in lines:
+        ar = db.query(ArReceivableStub).filter(ArReceivableStub.id == ln.ar_id).first()
+        if not ar:
+            raise ValueError(f"应收#{ln.ar_id} 不存在")
+        recv = float(ln.amount or 0)
+        ar.settled_amount = round(max(0.0, float(getattr(ar, "settled_amount", 0) or 0) - recv), 4)
+        _sync_ar_status(ar)
+    _post_ledger(
+        db,
+        acc,
+        movement_type="receipt_reverse",
+        amount=-amt,
+        ref_type="receipt",
+        ref_no=row.receipt_no,
+        counterparty=row.customer_name,
+        remark=f"收款反审 {row.receipt_no}",
+        operator=user,
+    )
+    row.status = "draft"
+    row.posted_by = ""
+    row.posted_at = None
+    db.flush()
     return row
 
 

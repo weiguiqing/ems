@@ -27,11 +27,17 @@ def _keys_for_so(so: ErpSalesOrder) -> list[str]:
 
 
 def _exec_delete(db: Session, sql: str, params: dict[str, Any]) -> int:
+    """单表删除；失败只回滚本语句（SAVEPOINT），不吞掉整单清理事务。"""
     try:
+        db.execute(text("SAVEPOINT ems_so_purge"))
         r = db.execute(text(sql), params)
+        db.execute(text("RELEASE SAVEPOINT ems_so_purge"))
         return int(r.rowcount or 0)
     except Exception:
-        db.rollback()
+        try:
+            db.execute(text("ROLLBACK TO SAVEPOINT ems_so_purge"))
+        except Exception:
+            pass
         # 表不存在等：跳过，不阻断主流程
         return 0
 
@@ -155,8 +161,55 @@ def purge_sales_order_downstream(
             db, "DELETE FROM production_dispatch_lines WHERE mo_no = :m", {"m": mo_no}
         )
 
-    # 5) 计划 / 锁帐 / 客供 / 出库等挂 so_id（先清子表）
+    # 5a) 锁料：尽量先解锁还账，再删锁单/明细（避免库存悬空）
+    try:
+        from mc_kitting_lock import unlock_and_restore_so_materials
+
+        unlock_and_restore_so_materials(db, so_id, "so_cascade_purge")
+        stats["material_unlock"] = 1
+    except Exception:
+        stats["material_unlock"] = 0
+
+    # 5b) 清尾子表 → 清尾主档（按 so_id + 单号）
+    stats["pmc_clearance_barcodes"] = _exec_delete(
+        db,
+        "DELETE FROM pmc_clearance_barcodes WHERE item_id IN "
+        "(SELECT id FROM pmc_clearance_items WHERE so_id = :id)",
+        {"id": so_id},
+    )
+    stats["pmc_clearance_rounds"] = _exec_delete(
+        db,
+        "DELETE FROM pmc_clearance_rounds WHERE item_id IN "
+        "(SELECT id FROM pmc_clearance_items WHERE so_id = :id)",
+        {"id": so_id},
+    )
+    for pn in keys:
+        stats["pmc_clearance_barcodes"] += _exec_delete(
+            db,
+            "DELETE FROM pmc_clearance_barcodes WHERE item_id IN "
+            "(SELECT id FROM pmc_clearance_items WHERE purchase_no = :pn)",
+            {"pn": pn},
+        )
+        stats["pmc_clearance_rounds"] += _exec_delete(
+            db,
+            "DELETE FROM pmc_clearance_rounds WHERE item_id IN "
+            "(SELECT id FROM pmc_clearance_items WHERE purchase_no = :pn)",
+            {"pn": pn},
+        )
+        stats["pmc_clearance_items"] = stats.get("pmc_clearance_items", 0) + _exec_delete(
+            db, "DELETE FROM pmc_clearance_items WHERE purchase_no = :pn", {"pn": pn}
+        )
+    stats["pmc_clearance_items"] = stats.get("pmc_clearance_items", 0) + _exec_delete(
+        db, "DELETE FROM pmc_clearance_items WHERE so_id = :id", {"id": so_id}
+    )
+
+    # 5c) 计划 / 锁帐 / 客供 / 出库等挂 so_id（先清子表）
     for sql, label in [
+        (
+            "DELETE FROM so_material_lock_lines WHERE lock_id IN "
+            "(SELECT id FROM so_material_locks WHERE so_id = :id)",
+            "so_material_lock_lines",
+        ),
         (
             "DELETE FROM pre_production_plan_lines WHERE plan_id IN "
             "(SELECT id FROM pre_production_plans WHERE so_id = :id)",
@@ -181,6 +234,9 @@ def purge_sales_order_downstream(
         stats[label] = _exec_delete(db, sql, {"id": so_id})
 
     so_id_tables = [
+        ("pmc_schedule_tasks", "so_id"),
+        ("pmc_auto_events", "so_id"),
+        ("mc_shortage_notices", "so_id"),
         ("so_material_locks", "so_id"),
         ("pre_production_plans", "so_id"),
         ("customer_supply_orders", "so_id"),
@@ -196,10 +252,52 @@ def purge_sales_order_downstream(
     for table, col in so_id_tables:
         stats[table] = _exec_delete(db, f"DELETE FROM {table} WHERE {col} = :id", {"id": so_id})
 
+    # PMC / MC：按单号兜底（历史行可能未写 so_id）
+    for pn in keys:
+        for table, col in (
+            ("pmc_schedule_tasks", "so_no"),
+            ("pmc_schedule_tasks", "external_po_no"),
+            ("mc_shortage_notices", "so_no"),
+            ("mc_shortage_notices", "external_po_no"),
+        ):
+            stats[f"{table}_by_{col}"] = stats.get(f"{table}_by_{col}", 0) + _exec_delete(
+                db, f"DELETE FROM {table} WHERE {col} = :pn", {"pn": pn}
+            )
+
+    # 待办：清尾 / 订单相关
+    for pn in keys:
+        stats["sys_todos"] = stats.get("sys_todos", 0) + _exec_delete(
+            db,
+            "DELETE FROM sys_todos WHERE path LIKE :p OR summary LIKE :s",
+            {"p": f"%{pn}%", "s": f"%{pn}%"},
+        )
+
     # 计划明细（采购/生产/委外）
     for table in ("purchase_plan_lines", "production_plan_lines", "outsource_plan_lines"):
         stats[table] = _exec_delete(
             db, f"DELETE FROM {table} WHERE source_so_id = :id", {"id": so_id}
+        )
+
+    # 明细被级联删光后，空表头会变成「空白计划」；一并作废，避免列表占位假行
+    for table in ("production_plans", "purchase_plans", "outsource_plans"):
+        line_table = table.replace("_plans", "_plan_lines")
+        stats[f"{table}_empty_void"] = _exec_delete(
+            db,
+            f"""
+            UPDATE {table}
+               SET status = 'void',
+                   updated_at = CURRENT_TIMESTAMP,
+                   remark = CASE
+                     WHEN coalesce(remark, '') LIKE '%无明细自动作废%' THEN remark
+                     WHEN coalesce(remark, '') = '' THEN '无明细自动作废'
+                     ELSE remark || ' · 无明细自动作废'
+                   END
+             WHERE status <> 'void'
+               AND NOT EXISTS (
+                     SELECT 1 FROM {line_table} ln WHERE ln.plan_id = {table}.id
+                   )
+            """,
+            {},
         )
 
     # 6) 加工单本身

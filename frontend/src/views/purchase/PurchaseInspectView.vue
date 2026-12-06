@@ -1,61 +1,74 @@
 <template>
-  <div class="erp-content">
-    <div class="erp-page-card">
-      <div class="erp-page-toolbar">
-        <div>
-          <h2 style="margin: 0; font-size: 18px">采购入库送检</h2>
-          <p style="margin: 4px 0 0; color: var(--erp-text-muted); font-size: 13px">
-            IQC 判定合格/不合格 → 合格生成入库单，不合格生成退货单
-          </p>
-        </div>
-        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
-          <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
-          <el-button @click="load">刷新</el-button>
-        </div>
-      </div>
-      <div class="erp-page-body">
-        <el-table
-          v-loading="loading"
-          :data="displayRows"
-          border
-          stripe
-          size="small"
-          highlight-current-row
-          :row-class-name="rowClassName"
+  <div class="erp-content erp-content--flush inspect-page">
+    <KgwListPage :loading="loading" :total="displayRows.length" :show-search="false" @refresh="load">
+      <template #actions>
+        <span class="inspect-title">采购入库送检</span>
+        <el-button size="small" type="primary" plain @click="layoutDialogOpen = true">列设置</el-button>
+        <el-button size="small" :loading="loading" @click="load">刷新</el-button>
+      </template>
+      <template #extra-actions>
+        <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
+      </template>
+      <el-table
+        v-loading="loading"
+        :data="displayRows"
+        border
+        stripe
+        size="small"
+        height="100%"
+        highlight-current-row
+        :row-class-name="rowClassName"
+      >
+        <el-table-column
+          v-for="col in visibleCols"
+          :key="col.key"
+          :prop="col.prop"
+          :label="col.label"
+          v-bind="colSizeProps(col.key, col.width)"
+          :fixed="colFixed(col.key)"
+          :align="col.align || 'left'"
+          :show-overflow-tooltip="col.tooltip"
         >
-          <el-table-column prop="inspect_no" label="送检单号" width="150" />
-          <el-table-column prop="po_no" label="采购单" width="140" />
-          <el-table-column prop="status" label="状态" width="90" />
-          <el-table-column prop="result" label="结果" width="90" />
-          <el-table-column label="行摘要" min-width="200">
-            <template #default="{ row }">
-              {{ (row.lines || []).map((l) => `${l.material_code} 送${l.qty}/合${l.pass_qty}/不${l.fail_qty}`).join('；') }}
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="280" fixed="right">
-            <template #default="{ row }">
-              <el-button v-if="row.status === 'draft'" link type="primary" @click="openJudge(row)">IQC判定</el-button>
-              <el-button
-                v-if="row.status === 'judged' && (row.result === 'pass' || row.result === 'partial')"
-                link
-                type="success"
-                @click="onReceipt(row)"
-              >
-                生成入库
-              </el-button>
-              <el-button
-                v-if="row.status === 'judged' && (row.result === 'fail' || row.result === 'partial')"
-                link
-                type="danger"
-                @click="onReturn(row)"
-              >
-                生成退货
-              </el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-      </div>
-    </div>
+          <template #default="{ row }">
+            <span v-if="col.key === 'lines'">{{ (row.lines || []).map((l: InspectLine) => `${l.material_code} 送${l.qty}/合${l.pass_qty}/不${l.fail_qty}`).join('；') }}</span>
+            <span v-else>{{ col.prop ? row[col.prop as keyof InspectDoc] : '' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="canOps" label="操作" width="340" fixed="right">
+          <template #default="{ row }">
+            <el-button v-if="row.status === 'draft'" link type="primary" @click="openJudge(row)">IQC判定</el-button>
+            <el-button v-if="(row.status === 'judged') && canUnaudit" link type="warning" @click="onReverseJudge(row)">反审判定</el-button>
+            <el-button
+              v-if="row.status === 'judged' && (row.result === 'pass' || row.result === 'partial')"
+              link
+              type="success"
+              @click="onReceipt(row)"
+            >
+              生成入库
+            </el-button>
+            <el-button
+              v-if="row.status === 'judged' && (row.result === 'fail' || row.result === 'partial')"
+              link
+              type="danger"
+              @click="onReturn(row)"
+            >
+              生成退货
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <TableLayoutDialog
+        v-model="layoutDialogOpen"
+        :order="layoutOrder"
+        :widths="layoutWidths"
+        :visible="layoutVisible"
+        :frozen="layoutFrozen"
+        :order-labels="ORDER_LABELS"
+        :default-order="DEFAULT_ORDER"
+        :default-widths="DEFAULT_WIDTHS"
+        @apply="applyLayout"
+      />
+    </KgwListPage>
 
     <el-dialog v-model="judgeOpen" title="IQC 判定" width="640px" destroy-on-close>
       <el-table :data="judgeLines" border size="small">
@@ -77,17 +90,70 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
 import {
   createReceiptFromInspect,
   createReturnFromInspect,
   fetchInspects,
   judgeInspect,
-  type InspectDoc } from '@/api/purchase'
+  reverseInspect,
+  type InspectDoc,
+} from '@/api/purchase'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+import KgwListPage from '@/components/kgw/KgwListPage.vue'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('prd-purchase-inspect')
+
+
+
+type InspectLine = NonNullable<InspectDoc['lines']>[number]
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'inspect_no', label: '送检单号', prop: 'inspect_no', width: 150 },
+  { key: 'po_no', label: '采购单', prop: 'po_no', width: 140 },
+  { key: 'status', label: '状态', prop: 'status', width: 90 },
+  { key: 'result', label: '结果', prop: 'result', width: 90 },
+  { key: 'lines', label: '行摘要', width: 200 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'purchase.inspect',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const router = useRouter()
 const route = useRoute()
@@ -127,15 +193,16 @@ function rowClassName({ row }: { row: InspectDoc }) {
   return focusId.value > 0 && row.id === focusId.value ? 'is-focus-doc' : ''
 }
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     rows.value = (await fetchInspects()).items || []
     await focusFromQuery()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -146,7 +213,8 @@ function openJudge(row: InspectDoc) {
     material_code: l.material_code,
     qty: l.qty,
     pass_qty: l.qty,
-    fail_qty: 0 }))
+    fail_qty: 0,
+  }))
   judgeOpen.value = true
 }
 
@@ -166,28 +234,19 @@ async function onJudge() {
     const row = rows.value.find((r) => r.id === id)
     if (!row) return
     if (passSum > 0) {
-      try {
-        await ElMessageBox.confirm('判定完成。下一步：合格生成入库单并过账。', '下一步', {
-          type: 'success',
-          confirmButtonText: '生成入库',
-          cancelButtonText: failSum > 0 ? '先建退货' : '稍后',
-          distinguishCancelAndClose: true,
-        })
-        await onReceipt(row)
-      } catch (e) {
-        if (e === 'cancel' && failSum > 0) await onReturn(row)
-      }
+      await offerNextStep(router, {
+        ...NextStepPresets.afterPurchaseInspectPass({ q: row.inspect_no || row.po_no }),
+        primary: { label: '去采购入库', run: () => onReceipt(row) },
+        ...(failSum > 0
+          ? { secondary: { label: '先建退货', run: () => onReturn(row) } }
+          : { laterText: '稍后' }),
+      })
     } else if (failSum > 0) {
-      try {
-        await ElMessageBox.confirm('判定全部不合格。下一步：生成退货单。', '下一步', {
-          type: 'warning',
-          confirmButtonText: '生成退货',
-          cancelButtonText: '稍后',
-        })
-        await onReturn(row)
-      } catch {
-        /* 稍后 */
-      }
+      await offerNextStep(router, {
+        message: '判定全部不合格。下一步：生成退货单。',
+        primary: { label: '生成退货', run: () => onReturn(row) },
+        type: 'warning',
+      })
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '判定失败')
@@ -196,25 +255,40 @@ async function onJudge() {
   }
 }
 
+async function onReverseJudge(row: InspectDoc) {
+  try {
+    await ElMessageBox.confirm(
+      `反审判定 ${row.inspect_no}？将回退采购行合格/不合格量，送检回草稿。若已生成入库/退货须先处理。`,
+      '反审判定',
+      { type: 'warning', confirmButtonText: '确认反审', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await reverseInspect(row.id)
+    ElMessage.success('判定已反审')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
+  }
+}
+
 async function onReceipt(row: InspectDoc) {
   try {
     const r = await createReceiptFromInspect(row.id)
     ElMessage.success(`已建入库单 ${r.receipt_no}`)
-    try {
-      await ElMessageBox.confirm('入库单已生成。下一步：过账入 RAW。', '下一步', {
-        type: 'success',
-        confirmButtonText: '打开入库单',
-        cancelButtonText: '稍后',
-      })
-    } catch {
-      /* 稍后仍跳转定位 */
-    }
     const parts = [
       `id=${r.id}`,
       routeSoId.value ? `so_id=${routeSoId.value}` : '',
       r.receipt_no || row.po_no ? `q=${encodeURIComponent(r.receipt_no || row.po_no || '')}` : '',
     ].filter(Boolean)
-    await router.push(`/purchase/receipt?${parts.join('&')}`)
+    const path = `/purchase/receipt?${parts.join('&')}`
+    await offerNextStep(router, {
+      message: '入库单已生成。下一步：过账入 RAW。',
+      primary: { label: '打开入库单', path },
+    })
+    if (router.currentRoute.value.fullPath !== path) await router.push(path)
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')
   }
@@ -224,21 +298,17 @@ async function onReturn(row: InspectDoc) {
   try {
     const r = await createReturnFromInspect(row.id)
     ElMessage.success(`已建退货单 ${r.return_no}`)
-    try {
-      await ElMessageBox.confirm('退货单已生成。下一步：确认退货。', '下一步', {
-        type: 'success',
-        confirmButtonText: '打开退货单',
-        cancelButtonText: '稍后',
-      })
-    } catch {
-      /* 稍后仍跳转定位 */
-    }
     const parts = [
       `id=${r.id}`,
       routeSoId.value ? `so_id=${routeSoId.value}` : '',
       r.return_no || row.po_no ? `q=${encodeURIComponent(r.return_no || row.po_no || '')}` : '',
     ].filter(Boolean)
-    await router.push(`/purchase/return?${parts.join('&')}`)
+    const path = `/purchase/return?${parts.join('&')}`
+    await offerNextStep(router, {
+      message: '退货单已生成。下一步：确认退货。',
+      primary: { label: '打开退货单', path },
+    })
+    if (router.currentRoute.value.fullPath !== path) await router.push(path)
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')
   }
@@ -266,6 +336,17 @@ usePageReload(async () => {
 </script>
 
 <style scoped>
+.inspect-page {
+  height: 100%;
+  min-height: 0;
+  position: relative;
+}
+.inspect-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #0f172a;
+  margin-right: 4px;
+}
 :deep(tr.is-focus-doc > td.el-table__cell) {
   background: #eff6ff !important;
 }

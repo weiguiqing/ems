@@ -10,6 +10,9 @@
           <p class="wh-path-info">{{ shareInfo }}</p>
         </div>
         <div class="wh-toolbar-actions">
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
           <el-button type="primary" @click="batchInboundOpen = true">批量来料</el-button>
           <el-button type="primary" plain @click="batchIssueOpen = true">按订单发料</el-button>
           <el-button @click="downloadWarehouseTemplate">下载模板</el-button>
@@ -20,8 +23,22 @@
       <div class="erp-page-body">
         <el-form :inline="true" class="wh-filter" @submit.prevent="onSearch">
           <el-form-item label="客户">
-            <el-select v-model="customerId" clearable placeholder="全部客户" style="width: 140px" @change="onCustomerChange">
-              <el-option v-for="c in customers" :key="c.id" :label="c.name" :value="c.id" />
+            <el-select
+              v-model="customerId"
+              clearable
+              filterable
+              :filter-method="filterCustomer"
+              placeholder="客户码/名称"
+              style="width: 220px"
+              @change="onCustomerChange"
+              @visible-change="onCustomerDropdown"
+            >
+              <el-option
+                v-for="c in customerOptions"
+                :key="c.id"
+                :label="warehouseCustomerLabel(c)"
+                :value="c.id"
+              />
             </el-select>
           </el-form-item>
           <el-form-item>
@@ -113,39 +130,45 @@
           border
           size="small"
           class="wh-table-click wh-materials-table"
-          max-height="calc(100vh - 300px)"
+          height="100%"
           @row-click="onOpenOrderClick"
         >
-          <el-table-column prop="purchase_no" label="订单号" width="150" show-overflow-tooltip />
-          <el-table-column prop="model_code" label="机型" width="140" show-overflow-tooltip />
-          <el-table-column prop="model_name" label="品名" min-width="140" show-overflow-tooltip />
-          <el-table-column label="订单数量" width="88" align="right">
-            <template #default="{ row }">{{ fmtWhQty(row.order_qty) }}</template>
-          </el-table-column>
-          <el-table-column label="BOM" width="110" align="center">
+          <el-table-column
+            v-for="col in ordersVisibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="ordersColSizeProps(col.key, col.width)"
+            :fixed="ordersColFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <el-tag v-if="row.bom_status === 'imported'" size="small" type="success" effect="plain">
-                已确认 {{ row.line_count }} 项
-              </el-tag>
-              <el-tag v-else size="small" type="info" effect="plain">待导入</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="齐料状态" width="100" align="center">
-            <template #default="{ row }">
-              <el-tag size="small" :type="statusTagType(row.material_status)" effect="plain">
+              <span v-if="col.key === 'order_qty'">{{ fmtWhQty(row.order_qty) }}</span>
+              <template v-else-if="col.key === 'bom'">
+                <el-tag v-if="row.bom_status === 'imported'" size="small" type="success" effect="plain">
+                  已确认 {{ row.line_count }} 项
+                </el-tag>
+                <el-tag v-else size="small" type="info" effect="plain">待导入</el-tag>
+              </template>
+              <el-tag
+                v-else-if="col.key === 'material_status'"
+                size="small"
+                :type="statusTagType(row.material_status)"
+                effect="plain"
+              >
                 {{ row.material_status_label || statusLabel(row.material_status) }}
               </el-tag>
+              <template v-else-if="col.key === 'customer_kit'">
+                <span v-if="row.customer_kit_status === 'na'" class="cell-muted">—</span>
+                <el-tag v-else size="small" :type="kitTagType(row.customer_kit_status)" effect="plain">
+                  {{ row.customer_kit_status_label }}
+                </el-tag>
+              </template>
+              <span v-else>{{ col.prop ? row[col.prop as keyof WarehouseOpenOrder] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="客户齐套" width="100" align="center">
-            <template #default="{ row }">
-              <span v-if="row.customer_kit_status === 'na'" class="cell-muted">—</span>
-              <el-tag v-else size="small" :type="kitTagType(row.customer_kit_status)" effect="plain">
-                {{ row.customer_kit_status_label }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="88" align="center" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="88" align="center" fixed="right">
             <template #default>
               <el-button link type="primary" size="small">查看 BOM</el-button>
             </template>
@@ -161,42 +184,42 @@
           border
           size="small"
           class="wh-table-click wh-materials-table"
-          max-height="calc(100vh - 320px)"
+          height="100%"
           @row-click="onModelRowClick"
         >
-          <el-table-column prop="material_code" label="料号" width="128" show-overflow-tooltip />
-          <el-table-column prop="material_name" label="品名" width="90" show-overflow-tooltip />
-          <el-table-column prop="spec" label="规格" min-width="140" show-overflow-tooltip />
-          <el-table-column label="位号" min-width="180">
+          <el-table-column
+            v-for="col in modelVisibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="modelColSizeProps(col.key, col.width)"
+            :fixed="modelColFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <span class="wh-refdes">{{ row.position || '—' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="单位用量" width="72" align="right">
-            <template #default="{ row }">{{ fmtWhQty(row.qty_per) }}</template>
-          </el-table-column>
-          <el-table-column label="需求" width="64" align="right">
-            <template #default="{ row }">{{ fmtWhQty(row.required_qty) }}</template>
-          </el-table-column>
-          <el-table-column label="库存" width="56" align="right">
-            <template #default="{ row }">
-              <span :class="{ 'qty-negative': row.stock_qty < 0 }">{{ fmtWhQty(row.stock_qty) }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="可用" width="64" align="right">
-            <template #default="{ row }">
-              <strong>{{ fmtWhQty(row.available_qty) }}</strong>
-              <span v-if="row.substitute_codes?.length" class="cell-muted"> ·{{ row.substitute_codes.length }}关联</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="缺料" width="56" align="right">
-            <template #default="{ row }">
-              <span :class="{ 'qty-negative': row.shortage_qty > 0 }">{{ fmtWhQty(row.shortage_qty) }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="状态" width="64" align="center">
-            <template #default="{ row }">
-              <el-tag size="small" :type="statusTagType(row.status)" effect="plain">{{ statusLabel(row.status) }}</el-tag>
+              <span v-if="col.key === 'position'" class="wh-refdes">{{ row.position || '—' }}</span>
+              <span v-else-if="col.key === 'qty_per'">{{ fmtWhQty(row.qty_per) }}</span>
+              <span v-else-if="col.key === 'required_qty'">{{ fmtWhQty(row.required_qty) }}</span>
+              <span v-else-if="col.key === 'stock_qty'" :class="{ 'qty-negative': row.stock_qty < 0 }">
+                {{ fmtWhQty(row.stock_qty) }}
+              </span>
+              <template v-else-if="col.key === 'available_qty'">
+                <strong>{{ fmtWhQty(row.available_qty) }}</strong>
+                <span v-if="row.substitute_codes?.length" class="cell-muted"> ·{{ row.substitute_codes.length }}关联</span>
+              </template>
+              <span v-else-if="col.key === 'shortage_qty'" :class="{ 'qty-negative': row.shortage_qty > 0 }">
+                {{ fmtWhQty(row.shortage_qty) }}
+              </span>
+              <el-tag
+                v-else-if="col.key === 'status'"
+                size="small"
+                :type="statusTagType(row.status)"
+                effect="plain"
+              >
+                {{ statusLabel(row.status) }}
+              </el-tag>
+              <span v-else>{{ col.prop ? row[col.prop as keyof WarehouseModelMaterialLine] : '' }}</span>
             </template>
           </el-table-column>
         </el-table>
@@ -210,68 +233,73 @@
           border
           size="small"
           class="wh-table-click wh-materials-table"
-          max-height="calc(100vh - 300px)"
+          height="100%"
           @row-click="onMaterialRowClick"
         >
-          <el-table-column prop="customer_name" label="客户" width="64" show-overflow-tooltip />
-          <el-table-column label="料号" width="128" show-overflow-tooltip>
+          <el-table-column
+            v-for="col in listVisibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="listColSizeProps(col.key, col.width)"
+            :fixed="listColFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <span v-if="row.is_substitute_alias" class="cell-muted">[替] </span>{{ row.material_code }}
-            </template>
-          </el-table-column>
-          <el-table-column prop="material_name" label="品名" width="80" show-overflow-tooltip />
-          <el-table-column prop="spec" label="规格" min-width="140" show-overflow-tooltip />
-          <el-table-column label="库存" width="56" align="right">
-            <template #default="{ row }">
-              <span :class="{ 'qty-negative': row.qty < 0 }">{{ fmtWhQty(row.qty) }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="盘点+来料" width="72" align="right">
-            <template #default="{ row }">
-              {{ fmtWhQty((row.excel_count_qty ?? 0) + (row.excel_in_qty ?? 0)) }}
-            </template>
-          </el-table-column>
-          <el-table-column label="可用" width="64" align="right" show-overflow-tooltip>
-            <template #default="{ row }">
-              <strong>{{ fmtWhQty(row.available_qty) }}</strong>
-              <span v-if="row.substitute_codes?.length" class="cell-muted"> ·{{ row.substitute_codes.length }}关联</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="来料数" width="56" align="right">
-            <template #default="{ row }">{{ fmtWhQty(row.excel_in_qty) }}</template>
-          </el-table-column>
-          <el-table-column label="需求数" width="56" align="right">
-            <template #default="{ row }">{{ fmtWhQty(row.excel_demand_qty) }}</template>
-          </el-table-column>
-          <el-table-column label="最近操作" width="168" show-overflow-tooltip>
-            <template #default="{ row }">
-              <template v-if="row.last_op_at">
-                {{ row.last_op_type_name || '操作' }} {{ fmtDate(row.last_op_at) }}
-                · {{ compactParty(row) }}
+              <template v-if="col.key === 'material_code'">
+                <span v-if="row.is_substitute_alias" class="cell-muted">[替] </span>{{ row.material_code }}
               </template>
-              <span v-else class="cell-muted">—</span>
+              <span v-else-if="col.key === 'qty'" :class="{ 'qty-negative': row.qty < 0 }">{{ fmtWhQty(row.qty) }}</span>
+              <span v-else-if="col.key === 'excel_count_in'">
+                {{ fmtWhQty((row.excel_count_qty ?? 0) + (row.excel_in_qty ?? 0)) }}
+              </span>
+              <template v-else-if="col.key === 'available_qty'">
+                <strong>{{ fmtWhQty(row.available_qty) }}</strong>
+                <span v-if="row.substitute_codes?.length" class="cell-muted"> ·{{ row.substitute_codes.length }}关联</span>
+              </template>
+              <span v-else-if="col.key === 'excel_in_qty'">{{ fmtWhQty(row.excel_in_qty) }}</span>
+              <span v-else-if="col.key === 'excel_demand_qty'">{{ fmtWhQty(row.excel_demand_qty) }}</span>
+              <template v-else-if="col.key === 'last_op'">
+                <template v-if="row.last_op_at">
+                  {{ row.last_op_type_name || '操作' }} {{ fmtDate(row.last_op_at) }}
+                  · {{ compactParty(row) }}
+                </template>
+                <span v-else class="cell-muted">—</span>
+              </template>
+              <span v-else-if="col.key === 'excel_synced_at'">{{ fmtDate(row.excel_synced_at) }}</span>
+              <span v-else>{{ col.prop ? row[col.prop as keyof WarehouseMaterial] : '' }}</span>
             </template>
-          </el-table-column>
-          <el-table-column label="同步时间" width="136">
-            <template #default="{ row }">{{ fmtDate(row.excel_synced_at) }}</template>
           </el-table-column>
         </el-table>
         <div v-if="viewMode === 'list'" style="display: flex; justify-content: flex-end; margin-top: 8px">
           <el-pagination
-            v-model:current-page="page"
-            v-model:page-size="pageSize"
+            :current-page="page"
+            :page-size="pageSize"
             :total="materialsTotal"
             :page-sizes="[20, 50, 100]"
             layout="total, sizes, prev, pager, next"
             small
             background
-            @current-change="loadMaterials"
+            @current-change="onMaterialsPageChange"
             @size-change="onMaterialsPageSizeChange"
           />
         </div>
         </template>
       </div>
     </div>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="activeLayoutOrder"
+      :widths="activeLayoutWidths"
+      :visible="activeLayoutVisible"
+      :frozen="activeLayoutFrozen"
+      :order-labels="activeOrderLabels"
+      :default-order="activeDefaultOrder"
+      :default-widths="activeDefaultWidths"
+      @apply="applyActiveLayout"
+    />
 
     <MaterialDetailDrawer
       v-model="detailOpen"
@@ -285,7 +313,8 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   downloadWarehouseTemplate,
@@ -301,6 +330,9 @@ import {
 import BatchInboundDialog from '@/components/warehouse/BatchInboundDialog.vue'
 import BatchIssueDialog from '@/components/warehouse/BatchIssueDialog.vue'
 import MaterialDetailDrawer from '@/components/warehouse/MaterialDetailDrawer.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+import { usePersistedPager } from '@/composables/usePersistedPager'
+import { useTableLayout } from '@/composables/useTableLayout'
 import type {
   WarehouseBomModelCandidate,
   WarehouseCustomer,
@@ -310,7 +342,179 @@ import type {
   WarehouseOpenOrder,
 } from '@/types/warehouse'
 import { fmtDate } from '@/utils/format'
-import { fmtWhQty } from '@/utils/warehouse'
+import { fmtWhQty, warehouseCustomerLabel, warehouseCustomerMatches } from '@/utils/warehouse'
+const { canOps } = usePagePerms('info-goods')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const ORDERS_COL_DEFS: ColDef[] = [
+  { key: 'purchase_no', label: '订单号', prop: 'purchase_no', width: 150, tooltip: true },
+  { key: 'model_code', label: '机型', prop: 'model_code', width: 140, tooltip: true },
+  { key: 'model_name', label: '品名', prop: 'model_name', width: 140, tooltip: true },
+  { key: 'order_qty', label: '订单数量', width: 88, align: 'right' },
+  { key: 'bom', label: 'BOM', width: 110, align: 'center' },
+  { key: 'material_status', label: '齐料状态', width: 100, align: 'center' },
+  { key: 'customer_kit', label: '客户齐套', width: 100, align: 'center' },
+]
+const MODEL_COL_DEFS: ColDef[] = [
+  { key: 'material_code', label: '料号', prop: 'material_code', width: 128, tooltip: true },
+  { key: 'material_name', label: '品名', prop: 'material_name', width: 90, tooltip: true },
+  { key: 'spec', label: '规格', prop: 'spec', width: 140, tooltip: true },
+  { key: 'position', label: '位号', width: 180 },
+  { key: 'qty_per', label: '单位用量', width: 72, align: 'right' },
+  { key: 'required_qty', label: '需求', width: 64, align: 'right' },
+  { key: 'stock_qty', label: '库存', width: 56, align: 'right' },
+  { key: 'available_qty', label: '可用', width: 64, align: 'right' },
+  { key: 'shortage_qty', label: '缺料', width: 56, align: 'right' },
+  { key: 'status', label: '状态', width: 64, align: 'center' },
+]
+const LIST_COL_DEFS: ColDef[] = [
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 64, tooltip: true },
+  { key: 'material_code', label: '料号', prop: 'material_code', width: 128, tooltip: true },
+  { key: 'material_name', label: '品名', prop: 'material_name', width: 80, tooltip: true },
+  { key: 'spec', label: '规格', prop: 'spec', width: 140, tooltip: true },
+  { key: 'qty', label: '库存', width: 56, align: 'right' },
+  { key: 'excel_count_in', label: '盘点+来料', width: 72, align: 'right' },
+  { key: 'available_qty', label: '可用', width: 64, align: 'right', tooltip: true },
+  { key: 'excel_in_qty', label: '来料数', width: 56, align: 'right' },
+  { key: 'excel_demand_qty', label: '需求数', width: 56, align: 'right' },
+  { key: 'last_op', label: '最近操作', width: 168, tooltip: true },
+  { key: 'excel_synced_at', label: '同步时间', width: 136 },
+]
+
+function makeColMeta(defs: ColDef[]) {
+  return Object.fromEntries(defs.map((c) => [c.key, c])) as Record<string, ColDef>
+}
+function makeDefaults(defs: ColDef[]) {
+  return {
+    order: defs.map((c) => c.key),
+    widths: Object.fromEntries(defs.map((c) => [c.key, c.width])) as Record<string, number>,
+    labels: defs.map((c) => ({ key: c.key, label: c.label })),
+  }
+}
+
+const ordersColMeta = makeColMeta(ORDERS_COL_DEFS)
+const modelColMeta = makeColMeta(MODEL_COL_DEFS)
+const listColMeta = makeColMeta(LIST_COL_DEFS)
+const ordersDefaults = makeDefaults(ORDERS_COL_DEFS)
+const modelDefaults = makeDefaults(MODEL_COL_DEFS)
+const listDefaults = makeDefaults(LIST_COL_DEFS)
+
+const {
+  order: ordersLayoutOrder,
+  widths: ordersLayoutWidths,
+  visible: ordersLayoutVisible,
+  frozen: ordersLayoutFrozen,
+  colWidth: ordersColWidth,
+  colSizeProps: ordersColSizeProps,
+  colFixed: ordersColFixed,
+  isColVisible: ordersIsColVisible,
+  applyLayout: applyOrdersLayout,
+} = useTableLayout({
+  tableKey: 'warehouse.stock.orders',
+  defaultOrder: [...ordersDefaults.order],
+  defaultWidths: { ...ordersDefaults.widths },
+  flexKeys: ['purchase_no', 'model_code', 'model_name'],
+})
+const {
+  order: modelLayoutOrder,
+  widths: modelLayoutWidths,
+  visible: modelLayoutVisible,
+  frozen: modelLayoutFrozen,
+  colWidth: modelColWidth,
+  colSizeProps: modelColSizeProps,
+  colFixed: modelColFixed,
+  isColVisible: modelIsColVisible,
+  applyLayout: applyModelLayout,
+} = useTableLayout({
+  tableKey: 'warehouse.stock.bom-lines',
+  defaultOrder: [...modelDefaults.order],
+  defaultWidths: { ...modelDefaults.widths },
+  flexKeys: ['material_code', 'material_name', 'spec', 'position'],
+})
+const {
+  order: listLayoutOrder,
+  widths: listLayoutWidths,
+  visible: listLayoutVisible,
+  frozen: listLayoutFrozen,
+  colWidth: listColWidth,
+  colSizeProps: listColSizeProps,
+  colFixed: listColFixed,
+  isColVisible: listIsColVisible,
+  applyLayout: applyListLayout,
+} = useTableLayout({
+  tableKey: 'warehouse.stock.inventory',
+  defaultOrder: [...listDefaults.order],
+  defaultWidths: { ...listDefaults.widths },
+  flexKeys: ['customer_name', 'material_code', 'material_name', 'spec', 'last_op'],
+})
+
+const layoutDialogOpen = ref(false)
+const viewMode = ref<'list' | 'model' | 'orders'>('list')
+const ordersVisibleCols = computed(() =>
+  ordersLayoutOrder.value
+    .map((k) => ordersColMeta[k])
+    .filter((c): c is ColDef => !!c && ordersIsColVisible(c.key)),
+)
+const modelVisibleCols = computed(() =>
+  modelLayoutOrder.value
+    .map((k) => modelColMeta[k])
+    .filter((c): c is ColDef => !!c && modelIsColVisible(c.key)),
+)
+const listVisibleCols = computed(() =>
+  listLayoutOrder.value
+    .map((k) => listColMeta[k])
+    .filter((c): c is ColDef => !!c && listIsColVisible(c.key)),
+)
+
+const activeLayoutOrder = computed(() => {
+  if (viewMode.value === 'orders') return ordersLayoutOrder.value
+  if (viewMode.value === 'model') return modelLayoutOrder.value
+  return listLayoutOrder.value
+})
+const activeLayoutWidths = computed(() => {
+  if (viewMode.value === 'orders') return ordersLayoutWidths
+  if (viewMode.value === 'model') return modelLayoutWidths
+  return listLayoutWidths
+})
+const activeLayoutVisible = computed(() => {
+  if (viewMode.value === 'orders') return ordersLayoutVisible
+  if (viewMode.value === 'model') return modelLayoutVisible
+  return listLayoutVisible
+})
+const activeLayoutFrozen = computed(() => {
+  if (viewMode.value === 'orders') return ordersLayoutFrozen
+  if (viewMode.value === 'model') return modelLayoutFrozen
+  return listLayoutFrozen
+})
+const activeOrderLabels = computed(() => {
+  if (viewMode.value === 'orders') return ordersDefaults.labels
+  if (viewMode.value === 'model') return modelDefaults.labels
+  return listDefaults.labels
+})
+const activeDefaultOrder = computed(() => {
+  if (viewMode.value === 'orders') return ordersDefaults.order
+  if (viewMode.value === 'model') return modelDefaults.order
+  return listDefaults.order
+})
+const activeDefaultWidths = computed(() => {
+  if (viewMode.value === 'orders') return ordersDefaults.widths
+  if (viewMode.value === 'model') return modelDefaults.widths
+  return listDefaults.widths
+})
+function applyActiveLayout(next: Parameters<typeof applyOrdersLayout>[0]) {
+  if (viewMode.value === 'orders') applyOrdersLayout(next)
+  else if (viewMode.value === 'model') applyModelLayout(next)
+  else applyListLayout(next)
+}
 
 function compactParty(row: WarehouseMaterial) {
   const giver = row.last_op_giver || '—'
@@ -354,12 +558,25 @@ const batchInboundOpen = ref(false)
 const batchIssueOpen = ref(false)
 
 const customers = ref<WarehouseCustomer[]>([])
+const customerOptions = ref<WarehouseCustomer[]>([])
 const materials = ref<WarehouseMaterial[]>([])
+
+function filterCustomer(query: string) {
+  const q = (query || '').trim()
+  customerOptions.value = q
+    ? customers.value.filter((c) => warehouseCustomerMatches(c, q))
+    : customers.value.slice()
+}
+
+function onCustomerDropdown(open: boolean) {
+  if (open) customerOptions.value = customers.value.slice()
+}
 const materialsTotal = ref(0)
-const page = ref(1)
-const pageSize = ref(50)
+const { page, pageSize, applyPageSize, applyCurrentPage } = usePersistedPager({
+  key: 'warehouse.materials',
+  defaultPageSize: 50,
+})
 const openOrders = ref<WarehouseOpenOrder[]>([])
-const viewMode = ref<'list' | 'model' | 'orders'>('list')
 const modelInfo = ref<WarehouseModelMaterials | null>(null)
 const modelLines = ref<WarehouseModelMaterialLine[]>([])
 const candidates = ref<WarehouseBomModelCandidate[]>([])
@@ -390,6 +607,7 @@ async function loadConfig() {
 
 async function loadCustomers() {
   customers.value = await fetchWarehouseCustomers()
+  customerOptions.value = customers.value.slice()
 }
 
 async function loadOpenOrders() {
@@ -448,8 +666,13 @@ async function loadMaterials() {
   }
 }
 
-function onMaterialsPageSizeChange() {
-  page.value = 1
+function onMaterialsPageChange(p: number) {
+  if (!applyCurrentPage(p)) return
+  void loadMaterials()
+}
+
+function onMaterialsPageSizeChange(size: number) {
+  if (!applyPageSize(size)) return
   void loadMaterials()
 }
 

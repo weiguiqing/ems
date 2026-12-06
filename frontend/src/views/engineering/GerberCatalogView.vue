@@ -10,6 +10,9 @@
     <template #extra-actions>
       <el-button size="small" type="primary" @click="$router.push('/engineering/gerber-import')">Gerber导入</el-button>
       <el-button size="small" @click="load">查询</el-button>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
     </template>
 
     <el-table
@@ -22,22 +25,29 @@
       highlight-current-row
     >
       <el-table-column type="index" label="#" width="48" />
-      <el-table-column prop="model_code" label="成品编码" width="150" show-overflow-tooltip />
-      <el-table-column prop="model_name" label="成品名称" min-width="140" show-overflow-tooltip />
-      <el-table-column prop="internal_code" label="客户码" width="90" show-overflow-tooltip />
-      <el-table-column label="资料状态" width="100" align="center">
+      <el-table-column
+        v-for="col in visibleCols"
+        :key="col.key"
+        :prop="col.prop"
+        :label="col.label"
+        v-bind="colSizeProps(col.key, col.width)"
+        :fixed="colFixed(col.key)"
+        :align="col.align || 'left'"
+        :show-overflow-tooltip="col.tooltip"
+      >
         <template #default="{ row }">
-          <el-tag :type="statusType(row.asset_status || row.status)" size="small" effect="plain">
+          <el-tag
+            v-if="col.key === 'asset_status'"
+            :type="statusType(row.asset_status || row.status)"
+            size="small"
+            effect="plain"
+          >
             {{ statusLabel(row.asset_status || row.status) }}
           </el-tag>
+          <span v-else>{{ col.prop ? row[col.prop as keyof GerberRow] : '' }}</span>
         </template>
       </el-table-column>
-      <el-table-column prop="file_count" label="文件数" width="80" align="right" />
-      <el-table-column prop="package_name" label="资料包" min-width="120" show-overflow-tooltip />
-      <el-table-column prop="source" label="来源" width="80" show-overflow-tooltip />
-      <el-table-column prop="audit_status" label="审核" width="90" show-overflow-tooltip />
-      <el-table-column prop="audit_message" label="审核说明" min-width="140" show-overflow-tooltip />
-      <el-table-column label="操作" width="260" fixed="right">
+      <el-table-column v-if="canOps" label="操作" width="260" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" size="small" @click="goImport(row)">重新导入</el-button>
           <el-button link type="primary" size="small" :disabled="!row.id" @click="openFiles(row)">文件</el-button>
@@ -47,6 +57,18 @@
         </template>
       </el-table-column>
     </el-table>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
   </KgwListPage>
 
   <el-drawer v-model="filesOpen" :title="`Gerber 文件 · ${filesTitle}`" size="50%">
@@ -68,11 +90,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useTableLayout } from '@/composables/useTableLayout'
 import {
   deleteGerber,
   exportGerber,
@@ -83,6 +108,53 @@ import {
   type GerberFile,
   type GerberRow,
 } from '@/api/engineeringAssets'
+
+const { canOps } = usePagePerms('eng-gerber')
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'model_code', label: '成品编码', prop: 'model_code', width: 150, tooltip: true },
+  { key: 'model_name', label: '成品名称', prop: 'model_name', width: 140, tooltip: true },
+  { key: 'internal_code', label: '客户码', prop: 'internal_code', width: 90, tooltip: true },
+  { key: 'asset_status', label: '资料状态', width: 100, align: 'center' },
+  { key: 'file_count', label: '文件数', prop: 'file_count', width: 80, align: 'right' },
+  { key: 'package_name', label: '资料包', prop: 'package_name', width: 120, tooltip: true },
+  { key: 'source', label: '来源', prop: 'source', width: 80, tooltip: true },
+  { key: 'audit_status', label: '审核', prop: 'audit_status', width: 90, tooltip: true },
+  { key: 'audit_message', label: '审核说明', prop: 'audit_message', width: 140, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'engineering.gerber-catalog',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const router = useRouter()
 const loading = ref(false)
@@ -105,14 +177,15 @@ function statusType(s?: string) {
   return 'info'
 }
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     rows.value = await fetchGerbers({ keyword: q.value.trim() })
   } catch (e: any) {
     ElMessage.error(e?.message || '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 

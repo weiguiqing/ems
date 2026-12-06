@@ -13,6 +13,24 @@
           {{ summary.statusLabel }}
         </el-tag>
         <el-tag
+          v-if="summary.computed"
+          size="small"
+          type="info"
+          effect="plain"
+          title="本单本次运算的成品机型数"
+        >
+          共运算 {{ summary.fgCount }} 款
+        </el-tag>
+        <el-tag
+          v-if="summary.computed"
+          size="small"
+          :type="summary.readyFgCount > 0 ? 'success' : 'info'"
+          effect="plain"
+          title="其中物料齐套的成品机型数"
+        >
+          齐料 {{ summary.readyFgCount }} 款
+        </el-tag>
+        <el-tag
           size="small"
           :type="summary.locked ? 'warning' : 'info'"
           effect="plain"
@@ -30,6 +48,7 @@
 
       <div class="kit-actions">
         <el-button
+          v-if="canKitEdit"
           size="small"
           :loading="running"
           :disabled="summary.locked"
@@ -45,7 +64,7 @@
           {{ summary.locked ? '已运算' : computedOnce ? '按BOM重算' : '刷新运算' }}
         </el-button>
         <el-button
-          v-if="!summary.locked"
+          v-if="canKitAudit && !summary.locked"
           size="small"
           type="warning"
           :loading="locking"
@@ -55,7 +74,7 @@
           锁料（占库）
         </el-button>
         <el-button
-          v-else
+          v-else-if="canKitUnaudit && summary.locked"
           size="small"
           type="danger"
           plain
@@ -64,7 +83,14 @@
         >
           解锁
         </el-button>
-        <el-button size="small" :disabled="!flatComponents.length" @click="exportRows">导出</el-button>
+        <el-button
+          v-if="canKitExport"
+          size="small"
+          :disabled="!flatComponents.length"
+          @click="exportRows"
+        >
+          导出
+        </el-button>
         <el-radio-group v-model="filter" size="small">
           <el-radio-button value="all">全部</el-radio-button>
           <el-radio-button value="short">仅缺料</el-radio-button>
@@ -178,6 +204,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { usePerms } from '@/composables/usePerms'
 import {
   fetchLockedMcKitting,
   lockMcKittingSo,
@@ -188,6 +215,13 @@ import {
   type McKittingResult,
 } from '@/api/planning'
 import { downloadExcel } from '@/utils/exportExcel'
+
+const { can } = usePerms()
+const KIT_PAGES = ['plan-mc-kitting', 'plan-pmc-pool', 'plan-pmc-schedule', 'plan-mc-workbench'] as const
+const canKitEdit = computed(() => KIT_PAGES.some((p) => can(p, 'edit')))
+const canKitAudit = computed(() => KIT_PAGES.some((p) => can(p, 'audit') || can(p, 'edit')))
+const canKitUnaudit = computed(() => KIT_PAGES.some((p) => can(p, 'unaudit') || can(p, 'edit')))
+const canKitExport = computed(() => KIT_PAGES.some((p) => can(p, 'export')))
 
 type FlatComp = McKittingComponent & { fg_code: string; so_no?: string }
 
@@ -296,16 +330,29 @@ const summary = computed(() => {
       statusLabel = shortageCount > 0 ? '部分齐' : '齐套'
     }
   }
+  const computed = result.value?.mode === 'run'
+  const fgCount = items.length
+  const readyFgCount = items.filter((r) => {
+    const short = Number(r.shortage_count || 0) > 0
+    const st = String(r.kitting_status || '')
+    if (short || st === 'shortage' || st === 'partial' || st === 'lack' || st === 'short') return false
+    if (st === 'ready') return true
+    // 已运算且无缺料项，视作齐料
+    return computed && !short && st !== 'pending' && st !== 'no_bom'
+  }).length
   return {
-    status: result.value?.mode === 'run' ? status || 'ready' : 'pending',
-    statusLabel: result.value?.mode === 'run' ? statusLabel || '齐套' : '未运算',
+    status: computed ? status || 'ready' : 'pending',
+    statusLabel: computed ? statusLabel || '齐套' : '未运算',
     locked,
     lockLabel: first?.material_lock_status_label || (locked ? '已锁料' : ''),
     lockNo: first?.material_lock_no || result.value?.lock_no || '',
-    shortageCount: result.value?.mode === 'run' ? shortageCount : 0,
+    shortageCount: computed ? shortageCount : 0,
     soNo: first?.so_no || props.soNo || '',
     runAt: formatTime(result.value?.run_at),
     frozen,
+    computed,
+    fgCount,
+    readyFgCount,
   }
 })
 
@@ -625,7 +672,7 @@ async function confirmLockWithPriority() {
         ? `${res.so_no} 已按机型部分锁料（${lockedLineIds.length} 机型，仍欠 ${res.short_count || 0} 项）`
         : `${res.so_no} 已按机型锁料 ${lockedLineIds.length} 机型，单号 ${res.lock_no}` +
             (autoPlan?.plan_no
-              ? `；已自动生成生产计划草稿 ${autoPlan.plan_no}`
+              ? `；已自动生成排产计划草稿 ${autoPlan.plan_no}`
               : ''),
     )
     const lockedSet = new Set(lockedLineIds)
@@ -654,20 +701,20 @@ async function confirmLockWithPriority() {
     emitKitPatch({ lockedLineIds })
     try {
       const planTip = autoPlan?.plan_no
-        ? `已自动生成生产计划草稿 ${autoPlan.plan_no}（${autoPlan.line_count || 0} 机型）。`
+        ? `已自动生成计划草稿 ${autoPlan.plan_no}（${autoPlan.line_count || 0} 机型），到指挥台挂线下达即可。`
         : res.partial
           ? '本批未齐套，未自动建计划；齐套锁料后会自动生成草稿。'
-          : '若本批已齐套将自动生成草稿；可到生产计划查看。'
+          : '若本批已齐套将自动生成草稿；可到生产指挥台下达。'
       await ElMessageBox.confirm(
         `锁料完成：仅本机型行占库、未扣仓库账。${planTip}同单其它机型可另行运算锁料。`,
         '下一步',
-        { type: 'success', confirmButtonText: '去生产计划', cancelButtonText: '留在本页' },
+        { type: 'success', confirmButtonText: '去生产指挥台', cancelButtonText: '留在本页' },
       )
       await router.push({
-        path: '/planning/production-plan',
+        path: '/planning/pmc-schedule',
         query: {
           so_id: String(props.soId),
-          q: autoPlan?.plan_no || summary.value.soNo || props.soNo || '',
+          q: summary.value.soNo || props.soNo || '',
         },
       })
       emit('update:modelValue', false)

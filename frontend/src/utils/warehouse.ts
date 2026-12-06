@@ -1,3 +1,5 @@
+export { codeNameLabel as warehouseCustomerLabel, codeNameMatches as warehouseCustomerMatches } from '@/utils/codeNameSearch'
+
 export function fmtWhQty(v?: number | null): string {
   if (v == null || Number.isNaN(Number(v))) return '—'
   const n = Number(v)

@@ -11,15 +11,29 @@
         </div>
         <div class="actions">
           <template v-if="editing">
-            <el-button size="small" type="primary" :loading="saving" @click="onSave">保存</el-button>
+            <el-button v-if="canEdit" size="small" type="primary" :loading="saving" @click="onSave">保存</el-button>
             <el-button size="small" :disabled="saving" @click="onCancelEdit">取消</el-button>
           </template>
           <template v-else>
-            <el-button size="small" type="primary" :disabled="!detail" @click="startEdit">修改</el-button>
-            <el-button size="small" type="danger" :disabled="!detail" :loading="deleting" @click="onDelete">
+            <el-button v-if="canEdit" size="small" type="primary" :disabled="!detail" @click="startEdit">修改</el-button>
+            <el-button
+              v-if="canDelete"
+              size="small"
+              type="danger"
+              :disabled="!detail"
+              :loading="deleting"
+              @click="onDelete"
+            >
               删除
             </el-button>
-            <el-button size="small" type="success" :disabled="!detail" :loading="exporting" @click="onExport">
+            <el-button
+              v-if="canExport"
+              size="small"
+              type="success"
+              :disabled="!detail"
+              :loading="exporting"
+              @click="onExport"
+            >
               导出清单
             </el-button>
             <el-button size="small" @click="goImport">继续导入</el-button>
@@ -102,10 +116,52 @@
 
         <div class="lines-head">
           <span>物料明细</span>
-          <span class="muted">共 {{ form.lines.length }} 行 · 工序决定领料拆 SMT/DIP/组装；未填则按品名规则兜底</span>
-          <el-button v-if="editing" size="small" type="primary" link @click="addLine">+ 增行</el-button>
+          <span class="muted">
+            共 {{ form.lines.length }} 行
+            <template v-if="editing"> · 未填 {{ emptyProcessCount }} · 已选 {{ selectedLines.length }}</template>
+            · 工序写死优先；智能填空按品名/规格分 SMT/DIP
+          </span>
+          <div v-if="editing" class="lines-actions">
+            <el-button size="small" type="primary" :loading="guessing" @click="onSmartFillEmpty">
+              智能填空
+            </el-button>
+            <el-select
+              v-model="batchProcess"
+              size="small"
+              clearable
+              placeholder="批量设为"
+              style="width: 110px"
+              :disabled="!selectedLines.length"
+            >
+              <el-option
+                v-for="opt in PROCESS_OPTIONS"
+                :key="opt.value"
+                :label="opt.label"
+                :value="opt.value"
+              />
+            </el-select>
+            <el-button
+              size="small"
+              type="warning"
+              :disabled="!selectedLines.length || !batchProcess"
+              @click="onBatchSetProcess"
+            >
+              应用到选中
+            </el-button>
+            <el-button size="small" type="primary" link @click="addLine">+ 增行</el-button>
+          </div>
         </div>
-        <el-table :data="form.lines" border stripe size="small" max-height="58vh">
+        <el-table
+          ref="tableRef"
+          :data="form.lines"
+          border
+          stripe
+          size="small"
+          max-height="58vh"
+          row-key="_rowKey"
+          @selection-change="onSelectionChange"
+        >
+          <el-table-column v-if="editing" type="selection" width="42" fixed />
           <el-table-column type="index" label="#" width="48" />
           <el-table-column label="物料编号" width="140">
             <template #default="{ row }">
@@ -182,7 +238,7 @@
               <span v-else>{{ row.remark }}</span>
             </template>
           </el-table-column>
-          <el-table-column v-if="editing" label="操作" width="72" fixed="right">
+          <el-table-column v-if="(editing) && canOps" label="操作" width="72" fixed="right">
             <template #default="{ $index }">
               <el-button link type="danger" size="small" @click="removeLine($index)">删</el-button>
             </template>
@@ -195,13 +251,17 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
+import { usePagePerms } from '@/composables/usePagePerms'
+
 import { usePageReload } from '@/composables/usePageReload'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { apiFetch } from '@/api/http'
 import { exportBomModelBlob } from '@/api/sales'
 
-/** BOM 行工序：领料按此拆 SMT/DIP/组装；空则退回品名规则 */
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('info-bom')
+
+/** BOM 行工序：写死优先；空/未确认按品名规格描述自动分 */
 const PROCESS_OPTIONS = [
   { value: 'SMT', label: 'SMT' },
   { value: 'DIP', label: 'DIP' },
@@ -211,6 +271,7 @@ const PROCESS_OPTIONS = [
 
 type BomLine = {
   id?: number
+  _rowKey?: string
   material_code: string
   material_name: string
   process: string
@@ -251,7 +312,16 @@ const saving = ref(false)
 const deleting = ref(false)
 const exporting = ref(false)
 const editing = ref(false)
+const guessing = ref(false)
 const detail = ref<BomDetail | null>(null)
+const tableRef = ref<{ clearSelection?: () => void } | null>(null)
+const selectedLines = ref<BomLine[]>([])
+const batchProcess = ref('')
+let rowKeySeq = 0
+
+const emptyProcessCount = computed(
+  () => form.lines.filter((ln) => !(ln.process || '').trim()).length,
+)
 
 const form = reactive({
   model_code: '',
@@ -355,8 +425,14 @@ function processTagType(raw: string): 'success' | 'warning' | 'info' | 'danger' 
   return 'info'
 }
 
+function nextRowKey() {
+  rowKeySeq += 1
+  return `bom-line-${rowKeySeq}`
+}
+
 function emptyLine(): BomLine {
   return {
+    _rowKey: nextRowKey(),
     material_code: '',
     material_name: '',
     process: '',
@@ -366,6 +442,78 @@ function emptyLine(): BomLine {
     position: '',
     remark: '',
   }
+}
+
+function onSelectionChange(rows: BomLine[]) {
+  selectedLines.value = rows || []
+}
+
+function clearLineSelection() {
+  selectedLines.value = []
+  batchProcess.value = ''
+  tableRef.value?.clearSelection?.()
+}
+
+async function onSmartFillEmpty() {
+  if (!form.lines.length) {
+    ElMessage.info('没有物料行')
+    return
+  }
+  const emptyN = emptyProcessCount.value
+  if (!emptyN) {
+    ElMessage.info('没有未填工序的行')
+    return
+  }
+  guessing.value = true
+  try {
+    const res = await apiFetch<{
+      filled: number
+      items: Array<{ index: number; process: string; filled: boolean }>
+    }>('/planning/boms/guess-process', {
+      method: 'POST',
+      body: JSON.stringify({
+        only_empty: true,
+        lines: form.lines.map((ln) => ({
+          material_code: ln.material_code,
+          material_name: ln.material_name,
+          spec: ln.spec,
+          position: ln.position,
+          process: ln.process,
+        })),
+      }),
+    })
+    let n = 0
+    for (const it of res.items || []) {
+      if (!it.filled) continue
+      const row = form.lines[it.index]
+      if (!row) continue
+      row.process = normalizeProcess(it.process)
+      n += 1
+    }
+    ElMessage.success(`已智能填充 ${n} 行工序`)
+  } catch (e: any) {
+    ElMessage.error(e?.message || '智能填充失败')
+  } finally {
+    guessing.value = false
+  }
+}
+
+function onBatchSetProcess() {
+  const proc = normalizeProcess(batchProcess.value)
+  if (!proc) {
+    ElMessage.warning('请先选择要设置的工序')
+    return
+  }
+  const rows = selectedLines.value
+  if (!rows.length) {
+    ElMessage.warning('请先勾选要设置的行')
+    return
+  }
+  for (const row of rows) {
+    row.process = proc
+  }
+  ElMessage.success(`已将 ${rows.length} 行设为 ${processLabel(proc)}`)
+  clearLineSelection()
 }
 
 function applyDetail(d: BomDetail) {
@@ -387,26 +535,30 @@ function applyDetail(d: BomDetail) {
   form.is_default = d.is_default !== false
   form.lines = (d.lines || []).map((ln) => ({
     id: ln.id,
+    _rowKey: nextRowKey(),
     material_code: ln.material_code || '',
     material_name: ln.material_name || '',
-    process: normalizeProcess(ln.process || ln.category || ''),
+    process: normalizeProcess(ln.process || (ln as { category?: string }).category || ''),
     spec: ln.spec || '',
     unit: ln.unit || 'PCS',
     qty_per: Number(ln.qty_per || 0),
     position: ln.position || '',
     remark: ln.remark || '',
   }))
+  clearLineSelection()
 }
 
 function startEdit() {
   if (!detail.value) return
   applyDetail(detail.value)
   editing.value = true
+  clearLineSelection()
 }
 
 function onCancelEdit() {
   if (detail.value) applyDetail(detail.value)
   editing.value = false
+  clearLineSelection()
 }
 
 function addLine() {
@@ -534,10 +686,11 @@ async function onDelete() {
   }
 }
 
-async function load() {
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
   const id = currentBomId()
   if (!id) return
-  loading.value = true
+  if (!quiet) loading.value = true
   try {
     const d = await apiFetch<BomDetail>(`/planning/boms/${id}`)
     detail.value = d
@@ -551,7 +704,7 @@ async function load() {
     ElMessage.error(e?.message || '加载 BOM 失败')
     detail.value = null
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -598,10 +751,19 @@ usePageReload(load)
 }
 .lines-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   margin: 4px 0 8px;
   font-weight: 600;
+}
+.lines-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-weight: 400;
 }
 .muted {
   font-weight: 400;

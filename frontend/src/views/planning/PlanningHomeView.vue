@@ -11,21 +11,13 @@
       </div>
       <div class="erp-page-body" style="max-width: 640px">
         <div class="entry-list">
-          <div class="entry" @click="$router.push('/planning/pre-production')">
-            <div class="entry-title">预生产计划</div>
-            <div class="entry-desc">入库汇合通过后，由销售订单生成并确认</div>
-          </div>
-          <div class="entry" @click="$router.push('/planning/production-plan')">
-            <div class="entry-title">生产计划</div>
-            <div class="entry-desc">由已确认预生产计划下推，确认后进入派工</div>
-          </div>
-          <div class="entry" @click="$router.push('/orders?open=kit')">
+          <div class="entry" @click="$router.push('/planning/mc-workbench')">
             <div class="entry-title">MC齐套运算</div>
             <div class="entry-desc">销售订单 × BOM × 库存，计算齐套与缺料</div>
           </div>
           <div class="entry" @click="$router.push('/planning/pmc-schedule')">
-            <div class="entry-title">PMC排产</div>
-            <div class="entry-desc">SMT / DIP 产线排产、日计划与备料状态</div>
+            <div class="entry-title">生产指挥台</div>
+            <div class="entry-desc">挂线 · 日排 · 下达加工单（含原排产计划）· 达成</div>
           </div>
         </div>
         <div style="margin-top: 16px">

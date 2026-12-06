@@ -36,6 +36,12 @@ TIME_KEYS = (
 )
 # 「测试用时」是时长秒数，不是时刻，勿纳入 TIME_KEYS
 _FILENAME_TS = re.compile(r"(?<!\d)(\d{14})(?:\.\w+)?$", re.IGNORECASE)
+# 本厂模板面别：优先独立面别段（-T-/-B-/_T1-/_B-），避免料号里的 B1414… 误判
+# 多命中时取最后一个（程序名尾部面别更可靠）
+_SIDE_IN_PROGRAM_RE = re.compile(
+    r"(?:^|[-_/])(T面|B面|TOP|BOTTOM|BOT|(?:T|B)(?=\d*(?:[-_./]|$)))",
+    re.IGNORECASE,
+)
 
 
 def _aoi_cfg() -> dict[str, Any]:
@@ -184,19 +190,54 @@ def format_aoi_defect_summary(remark: str = "") -> str:
 
 
 # 复测/改判常带空字段；有值的缺陷与主板码不可被空值冲掉
+# 注意：side 不在 sticky 里——程序名面别必须能覆盖机台错报的 T面
 _STICKY_NONEMPTY = (
     "main_pcb_seq",
     "aoi_remark",
     "defect_summary",
     "defect_detail",
     "program_name",
-    "side",
     "machine",
     "line_name",
     "site_no",
+    "operator_no",
+    "operator_name",
+    "manual_result",
     "prod_no",
 )
 _STICKY_POSITIVE_INT = ("bad_point_qty", "point_qty")
+
+
+def side_from_program_name(program: str) -> str:
+    """写死：程序/模板名含 -T-/-B- 则强制面别（高于报文 board 字段）。"""
+    name = (program or "").strip()
+    if not name:
+        return ""
+    hits = _SIDE_IN_PROGRAM_RE.findall(name)
+    if not hits:
+        return ""
+    tok = str(hits[-1]).strip().upper()
+    if tok in ("B", "BOT", "BOTTOM", "B面"):
+        return "B面"
+    if tok in ("T", "TOP", "T面"):
+        return "T面"
+    return ""
+
+
+def _force_side_from_program(merged: dict) -> None:
+    """入库前最后一道：程序名面别覆盖一切（含机台 board=T面 错报）。"""
+    forced = side_from_program_name(str(merged.get("program_name") or ""))
+    if forced:
+        old = (merged.get("side") or "").strip()
+        merged["side"] = forced
+        if old and old != forced:
+            logger.info(
+                "AOI side override by program: %s %s -> %s (%s)",
+                merged.get("barcode"),
+                old,
+                forced,
+                merged.get("program_name"),
+            )
 
 
 def _upsert_board(db: Session, payload: dict) -> None:
@@ -237,15 +278,106 @@ def _upsert_board(db: Session, payload: dict) -> None:
             old_ori = (getattr(row, "ori_result", None) or "").strip()
             if not new_ori and old_ori:
                 merged["ori_result"] = old_ori
+        # 维修关单已放出复测：旧报文不得抹掉 [REPAIR_CLEARED]；仅更新时间更晚的真复测才改写
+        old_remark = (getattr(row, "aoi_remark", None) or "")
+        if "REPAIR_CLEARED" in old_remark:
+            old_t = getattr(row, "tested_at", None)
+            new_t = merged.get("tested_at")
+            newer = False
+            if new_t and old_t:
+                try:
+                    newer = new_t > old_t
+                except Exception:
+                    newer = False
+            elif new_t and not old_t:
+                newer = True
+            if not newer:
+                # 同文件/旧 FAIL 重推：保持库内结果与放行标记
+                merged["result"] = getattr(row, "result", None)
+                merged["aoi_remark"] = old_remark
+            else:
+                # 真实复测（新 PASS 或新 FAIL）：清掉放行标记
+                import re as _re
+
+                rem = _re.sub(
+                    r"\[REPAIR_CLEARED(?::[^\]]*)?\]",
+                    "",
+                    (merged.get("aoi_remark") or old_remark),
+                ).strip()
+                merged["aoi_remark"] = rem
+    # 写死：程序名 -T-/-B- 最终覆盖报文 board（二号机常错报 T面）
+    if not (merged.get("program_name") or "").strip() and existed:
+        merged["program_name"] = getattr(row, "program_name", None) or merged.get("program_name")
+    _force_side_from_program(merged)
     for k, v in merged.items():
         setattr(row, k, v)
     row.synced_at = now
-    batch = find_laser_batch_for_barcode(db, barcode)
-    if batch:
-        row.purchase_no = batch.purchase_no
-        row.customer_id = batch.customer_id
+    from aoi_match_service import (
+        extract_model_code,
+        extract_model_from_program,
+        is_auto_device_sn,
+        is_placeholder_prod_no,
+        is_plausible_model_code,
+        models_compatible,
+        resolve_smt_purchase,
+    )
+
+    auto_sn = is_auto_device_sn(barcode)
+    prog_mc = extract_model_from_program(str(row.program_name or "")) or extract_model_code(
+        {"programName": row.program_name or "", "program": row.program_name or ""},
+        barcode=barcode,
+    )
+    cur_mc = (row.model_code or "").strip()
+    if prog_mc and (
+        not cur_mc
+        or is_auto_device_sn(cur_mc)
+        or not is_plausible_model_code(cur_mc)
+        or not models_compatible(cur_mc, prog_mc)
+    ):
+        row.model_code = prog_mc
+    elif cur_mc and not is_plausible_model_code(cur_mc):
+        row.model_code = prog_mc or None
+
+    raw_prod = (getattr(row, "prod_no", None) or merged.get("prod_no") or "").strip()
+    if raw_prod and is_placeholder_prod_no(raw_prod):
+        raw_prod = ""
+    batch = None if auto_sn else find_laser_batch_for_barcode(db, barcode)
+    hit = resolve_smt_purchase(
+        db,
+        barcode=barcode,
+        model_code=(row.model_code or prog_mc or "") or "",
+        program_name=str(row.program_name or ""),
+        device_pn=raw_prod,
+        raw_pn=raw_prod,
+        batch_pn=(batch.purchase_no if batch else "") or "",
+        laser_batch_id=getattr(batch, "id", None) if batch else None,
+    )
+    if hit.purchase_no:
+        row.purchase_no = hit.purchase_no
+    if hit.customer_id and not (row.customer_id or "").strip():
+        row.customer_id = hit.customer_id
+    if hit.laser_batch_id:
+        row.laser_batch_id = hit.laser_batch_id
+    elif batch is not None:
         row.laser_batch_id = batch.id
-        row.model_code = batch.model_code
+    if hit.model_code and (
+        not (row.model_code or "").strip() or is_auto_device_sn(row.model_code or "")
+    ):
+        row.model_code = hit.model_code
+    lk = (getattr(hit, "line_key", None) or "").strip()
+    if lk and hasattr(row, "line_key"):
+        row.line_key = lk
+    elif barcode and hasattr(row, "line_key"):
+        try:
+            from order_barcode_lookup import enrich_row_sales_line
+
+            enrich_row_sales_line(db, row, barcode)
+        except Exception:
+            pass
+    # 最终写死：程序名面别高于一切
+    forced = side_from_program_name(str(row.program_name or ""))
+    if forced:
+        row.side = forced
 
 
 def _sync_one_machine(
@@ -406,7 +538,10 @@ def _sync_one_machine(
                 break
 
     try:
-        db.commit()
+        from database import suppress_data_revision
+
+        with suppress_data_revision():
+            db.commit()
     except Exception as e:
         logger.exception("AOI 提交失败 %s", mid)
         db.rollback()
@@ -450,4 +585,11 @@ def sync_aoi_from_share(db: Session, *, force_all: bool = False) -> dict[str, An
             one.get("boards_upserted"),
             len(one.get("errors") or []),
         )
+    if int(total.get("boards_upserted") or 0) > 0:
+        try:
+            from board_progress import invalidate_device_count_maps_cache
+
+            invalidate_device_count_maps_cache()
+        except Exception:
+            pass
     return total

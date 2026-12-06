@@ -59,13 +59,20 @@
         v-model="customerId"
         filterable
         clearable
+        :filter-method="filterCustomer"
         size="large"
-        placeholder="请先选客户"
+        placeholder="客户码/名称（如 139）"
         class="full"
         :disabled="rows.length > 0"
         @change="onCustomerChange"
+        @visible-change="onCustomerDropdown"
       >
-        <el-option v-for="c in customers" :key="c.id" :label="c.name" :value="c.id" />
+        <el-option
+          v-for="c in customerOptions"
+          :key="c.id"
+          :label="warehouseCustomerLabel(c)"
+          :value="c.id"
+        />
       </el-select>
       <div class="grid2">
         <div>
@@ -77,15 +84,9 @@
           <el-input-number v-model="defaultQty" :min="0.0001" :precision="4" size="large" controls-position="right" class="full" />
         </div>
       </div>
-      <div class="grid2">
-        <div>
-          <label class="lbl">送货人 <em>*</em></label>
-          <el-input v-model="giver" size="large" placeholder="送货人" />
-        </div>
-        <div>
-          <label class="lbl">接收人 <em>*</em></label>
-          <el-input v-model="receiver" size="large" placeholder="仓管" />
-        </div>
+      <div>
+        <label class="lbl">接收人 <em>*</em></label>
+        <el-input v-model="receiver" size="large" placeholder="仓管" />
       </div>
     </section>
 
@@ -176,6 +177,7 @@ import {
   type BatchInboundLine,
   type WarehouseCustomer,
 } from '@/api/warehouse'
+import { warehouseCustomerLabel, warehouseCustomerMatches } from '@/utils/warehouse'
 
 const router = useRouter()
 const {
@@ -198,9 +200,20 @@ const isLoopback =
     window.location.hostname === 'localhost' ||
     window.location.hostname === '::1')
 const customers = ref<WarehouseCustomer[]>([])
+const customerOptions = ref<WarehouseCustomer[]>([])
 const customerId = ref('')
 const docNo = ref('')
-const giver = ref('')
+
+function filterCustomer(query: string) {
+  const q = (query || '').trim()
+  customerOptions.value = q
+    ? customers.value.filter((c) => warehouseCustomerMatches(c, q))
+    : customers.value.slice()
+}
+
+function onCustomerDropdown(open: boolean) {
+  if (open) customerOptions.value = customers.value.slice()
+}
 const receiver = ref('')
 const defaultQty = ref(1)
 const rows = ref<BatchInboundLine[]>([])
@@ -413,7 +426,6 @@ async function onSubmit() {
   const owner = customerId.value.trim()
   if (!owner) return ElMessage.error('请选择客户')
   if (!docNo.value.trim()) return ElMessage.error('请填写单据号')
-  if (!giver.value.trim()) return ElMessage.error('请填写送货人')
   if (!receiver.value.trim()) return ElMessage.error('请填写接收人')
   if (pendingRow.value) return ElMessage.error('还有行未绑包装码')
   const items = rows.value
@@ -432,7 +444,7 @@ async function onSubmit() {
   try {
     const res = await batchInbound(owner, items, {
       ref_no: docNo.value.trim(),
-      giver: giver.value.trim(),
+      giver: '',
       receiver: receiver.value.trim(),
     })
     ElMessage.success(`已提交 ${res.success_count} 行待审核`)
@@ -469,8 +481,10 @@ watch(scanText, (v) => {
 onMounted(async () => {
   try {
     customers.value = await fetchWarehouseCustomers()
+    customerOptions.value = customers.value.slice()
   } catch {
     customers.value = []
+    customerOptions.value = []
   }
   await refreshBonded()
   focusInput()

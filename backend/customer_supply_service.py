@@ -560,6 +560,24 @@ def post_supply_pass(db: Session, sid: int, *, user: str) -> dict:
     }
 
 
+def reverse_supply_pass(db: Session, sid: int, *, user: str = "") -> CustomerSupplyOrder:
+    """反审齐料核实：清 posted_qty，单据从 closed 回到 judged/confirmed。"""
+    row, lines = get_supply(db, sid)
+    if row.status not in ("closed", "judged", "confirmed"):
+        raise ValueError(f"状态 {row.status} 不可反审齐料核实")
+    has_posted = any(float(ln.posted_qty or 0) > 1e-9 for ln in lines)
+    if not has_posted and row.status != "closed":
+        raise ValueError("尚未齐料核实，无需反审")
+    for ln in lines:
+        ln.posted_qty = 0.0
+    # 有不合格登记则回 judged，否则回 confirmed
+    any_fail = any(float(ln.fail_qty or 0) > 1e-9 for ln in lines)
+    row.status = "judged" if any_fail or row.status == "judged" else "confirmed"
+    _touch(row)
+    db.flush()
+    return row
+
+
 def confirm_supply_return(db: Session, sid: int, *, user: str, remark: str = "") -> CustomerSupplyReturn:
     """不合格退客户（不入 GOOD 库存）。须先登记 fail_qty（可选登记入口）。"""
     row, lines = get_supply(db, sid)
@@ -592,6 +610,35 @@ def confirm_supply_return(db: Session, sid: int, *, user: str, remark: str = "")
         float(ln.fail_qty or 0) <= float(ln.returned_qty or 0) + 1e-9 for ln in lines
     ):
         row.status = "closed"
+    _touch(row)
+    db.flush()
+    return ret
+
+
+def reverse_supply_return(db: Session, rid: int, *, user: str = "") -> CustomerSupplyReturn:
+    """反审客供退客户：回退 returned_qty，退货单作废；主单若因退货关闭则重开。"""
+    ret = db.query(CustomerSupplyReturn).filter(CustomerSupplyReturn.id == rid).first()
+    if not ret:
+        raise ValueError("客供退货单不存在")
+    if ret.status != "confirmed":
+        raise ValueError(f"退货单状态 {ret.status} 不可反审")
+    row, lines = get_supply(db, int(ret.supply_id))
+    # 按本次退货总量从行上倒扣（与确认时「一次退清剩余 fail」对称）
+    remain = float(ret.total_qty or 0)
+    for ln in lines:
+        if remain <= 1e-9:
+            break
+        cur = float(ln.returned_qty or 0)
+        if cur <= 1e-9:
+            continue
+        take = min(cur, remain)
+        ln.returned_qty = round(cur - take, 4)
+        remain = round(remain - take, 4)
+    ret.status = "void"
+    ret.remark = ((ret.remark or "") + f" · 反审 {user}").strip(" ·")
+    if row.status == "closed":
+        any_fail = any(float(ln.fail_qty or 0) > 1e-9 for ln in lines)
+        row.status = "judged" if any_fail else "confirmed"
     _touch(row)
     db.flush()
     return ret

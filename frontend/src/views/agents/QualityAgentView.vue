@@ -10,8 +10,19 @@
         </div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
           <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
-          <el-input v-model="q" clearable placeholder="检验单/来源单/SO" style="width: 200px" @keyup.enter="load" />
-          <el-button type="primary" :loading="loading" @click="load">刷新</el-button>
+          <el-input
+            v-model="q"
+            clearable
+            placeholder="检验单/来源单/SO"
+            style="width: 200px"
+            @keyup.enter="onSearch"
+            @clear="onClearSearch"
+          />
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
+          <el-button type="primary" :loading="loading" @click="onSearch">查询</el-button>
+          <el-button :loading="loading" @click="load">刷新</el-button>
         </div>
       </div>
       <div class="erp-page-body">
@@ -29,22 +40,29 @@
           border
           stripe
           size="small"
-          max-height="calc(100vh - 260px)"
+          height="100%"
         >
-          <el-table-column prop="lane_label" label="来源" width="110" />
-          <el-table-column prop="doc_no" label="检验单" width="150">
-            <template #default="{ row }">{{ row.doc_no || '未建单' }}</template>
-          </el-table-column>
-          <el-table-column prop="ref_no" label="来源单" width="150" />
-          <el-table-column prop="so_no" label="销售单" width="130" />
-          <el-table-column label="超期" width="80" align="center">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :min-width="col.minWidth"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <el-tag v-if="row.overdue" type="danger" size="small">是</el-tag>
-              <span v-else>—</span>
+              <span v-if="col.key === 'doc_no'">{{ row.doc_no || '未建单' }}</span>
+              <template v-else-if="col.key === 'overdue'">
+                <el-tag v-if="row.overdue" type="danger" size="small">是</el-tag>
+                <span v-else>—</span>
+              </template>
+              <span v-else>{{ col.prop ? (row as any)[col.prop] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="agent_message" label="智能体说明" min-width="240" show-overflow-tooltip />
-          <el-table-column label="操作" width="120" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="120" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" size="small" @click="go(row)">
                 {{ row.primary_action?.label || '打开' }}
@@ -52,20 +70,77 @@
             </template>
           </el-table-column>
         </el-table>
+        <TableLayoutDialog
+          v-model="layoutDialogOpen"
+          :order="layoutOrder"
+          :widths="layoutWidths"
+          :visible="layoutVisible"
+          :frozen="layoutFrozen"
+          :order-labels="ORDER_LABELS"
+          :default-order="DEFAULT_ORDER"
+          :default-widths="DEFAULT_WIDTHS"
+          @apply="applyLayout"
+        />
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
-import { syncAgentBoardQ } from '@/composables/useAgentBoardQuery'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { fetchQualityAgentBoard, type QualityBoardItem } from '@/api/shopAgents'
 import { useTabsStore } from '@/stores/tabs'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+const { canOps } = usePagePerms('qc-dashboard')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  minWidth?: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+const COL_DEFS: ColDef[] = [
+  { key: 'lane_label', label: '来源', prop: 'lane_label', width: 110 },
+  { key: 'doc_no', label: '检验单', prop: 'doc_no', width: 150 },
+  { key: 'ref_no', label: '来源单', prop: 'ref_no', width: 150 },
+  { key: 'so_no', label: '销售单', prop: 'so_no', width: 130 },
+  { key: 'overdue', label: '超期', width: 80, align: 'center' },
+  { key: 'agent_message', label: '智能体说明', prop: 'agent_message', width: 240, minWidth: 240, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'agents.quality',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -75,7 +150,11 @@ const routeSoId = computed(() => {
   return n > 0 ? n : 0
 })
 const loading = ref(false)
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id'],
+    seedFromSoId: true,
+  })
 const board = ref<{ items: QualityBoardItem[]; counts: Record<string, number> } | null>(null)
 
 function go(row: QualityBoardItem) {
@@ -98,21 +177,35 @@ function go(row: QualityBoardItem) {
   router.push(path)
 }
 
-async function load() {
-  loading.value = true
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
-    await syncAgentBoardQ(route, q)
     board.value = await fetchQualityAgentBoard({ q: q.value || undefined, limit: 40 })
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
 watch(
   () => [route.query.q, route.query.so_id],
-  () => {
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
     void load()
   },
 )

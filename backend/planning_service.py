@@ -198,9 +198,21 @@ def collect_demands(
                 .order_by(ErpSalesOrderLine.so_id, ErpSalesOrderLine.sort_order, ErpSalesOrderLine.id)
                 .all()
             )
+            # 分批工程核对：partial 快照只收已核行
+            conf_by_so: dict[int, set[int] | None] = {}
+            try:
+                from sales_service import eng_confirmed_line_id_set
+
+                for so in sos:
+                    conf_by_so[int(so.id)] = eng_confirmed_line_id_set(so)
+            except Exception:
+                conf_by_so = {}
             for ln in lines:
                 so = so_by.get(int(ln.so_id))
                 if not so:
+                    continue
+                conf_ids = conf_by_so.get(int(so.id))
+                if conf_ids is not None and int(ln.id or 0) not in conf_ids:
                     continue
                 demands.append(
                     {
@@ -425,7 +437,8 @@ def kitting_stock_owners(
 ) -> list[str]:
     """齐套用货主列表：厂内自购 + 客户码别名 + 本单线边仓。
 
-    线边按工序×客户×订单分仓（LS-SMT|客户|订单号）；计入后订单进度不再把「已在线边」判成缺料。
+    线边按工序×客户×订单分仓（LS-SMT|客户|订单号）；计入后订单进度不再把「已在本单线边」判成缺料。
+    未分单裸仓（只有 LS-SMT / LS-DIP / LS-ASSY）不参与任何销售订单的欠料覆盖。
     """
     owners: list[str] = []
     if include_plant:
@@ -440,8 +453,7 @@ def kitting_stock_owners(
             [(customer_code or "").strip()] if (customer_code or "").strip() else []
         )
         for bin_u in LINE_SIDE_OWNERS:
-            # 未分单裸仓
-            owners.append(bin_u)
+            # 裸仓没有客户|订单，不能抵任意销售订单的欠料
             for cust in custs:
                 try:
                     if so:
@@ -918,7 +930,7 @@ def preview_mrp(
         "production_lines": production_rows,
         "purchase_lines": list(purchase_agg.values()),
         "outsource_lines": list(outsource_agg.values()),
-        "aps_note": "APS 一期：生产计划生成后，请到 SMT/DIP 排产挂单（产能日历二期加深）",
+        "aps_note": "APS 一期：排产计划生成后，请到 SMT/DIP 排产挂单（产能日历二期加深）",
     }
 
 
@@ -1378,10 +1390,40 @@ def assert_kitting_gate_for_mo(
         raise ValueError("齐套卡关：缺料不可下推加工单 — " + "；".join(short[:8]))
 
 
+def heal_empty_production_plans(db: Session) -> int:
+    """销售单级联删明细后留下的空表头：自动作废，避免列表出现空白计划。"""
+    empty_ids = [
+        r[0]
+        for r in (
+            db.query(ProductionPlan.id)
+            .outerjoin(ProductionPlanLine, ProductionPlanLine.plan_id == ProductionPlan.id)
+            .filter(ProductionPlan.status != "void")
+            .group_by(ProductionPlan.id)
+            .having(func.count(ProductionPlanLine.id) == 0)
+            .all()
+        )
+    ]
+    if not empty_ids:
+        return 0
+    n = 0
+    for row in db.query(ProductionPlan).filter(ProductionPlan.id.in_(empty_ids)).all():
+        row.status = "void"
+        row.updated_at = datetime.utcnow()
+        remark = (row.remark or "").strip()
+        if "无明细自动作废" not in remark:
+            row.remark = f"{remark} · 无明细自动作废".strip(" ·")
+        n += 1
+    if n:
+        db.flush()
+    return n
+
+
 def list_production_plans(db: Session, *, so_no: str = "", limit: int = 100) -> list[ProductionPlan]:
     so = (so_no or "").strip()
+    # 列表默认不展示已作废（含空表明细自愈后）
+    base = db.query(ProductionPlan).filter(ProductionPlan.status != "void")
     if not so:
-        return db.query(ProductionPlan).order_by(ProductionPlan.id.desc()).limit(limit).all()
+        return base.order_by(ProductionPlan.id.desc()).limit(limit).all()
     plan_ids = [
         r[0]
         for r in (
@@ -1400,13 +1442,13 @@ def list_production_plans(db: Session, *, so_no: str = "", limit: int = 100) -> 
     remark_ids = [
         r.id
         for r in db.query(ProductionPlan)
-        .filter(ProductionPlan.remark.ilike(f"%{so}%"))
+        .filter(ProductionPlan.remark.ilike(f"%{so}%"), ProductionPlan.status != "void")
         .all()
     ]
     ids = sorted(set(plan_ids) | set(remark_ids), reverse=True)[:limit]
     if not ids:
         return []
-    rows = db.query(ProductionPlan).filter(ProductionPlan.id.in_(ids)).all()
+    rows = base.filter(ProductionPlan.id.in_(ids)).all()
     by_id = {r.id: r for r in rows}
     return [by_id[i] for i in ids if i in by_id]
 
@@ -1414,7 +1456,7 @@ def list_production_plans(db: Session, *, so_no: str = "", limit: int = 100) -> 
 def get_production_plan(db: Session, pid: int) -> tuple[ProductionPlan, list[ProductionPlanLine]]:
     row = db.query(ProductionPlan).filter(ProductionPlan.id == pid).first()
     if not row:
-        raise ValueError("生产计划不存在")
+        raise ValueError("排产计划不存在")
     lines = (
         db.query(ProductionPlanLine)
         .filter(ProductionPlanLine.plan_id == pid)
@@ -1445,6 +1487,7 @@ def production_plan_to_dict(row: ProductionPlan, lines: list[ProductionPlanLine]
                 "source_type": ln.source_type,
                 "source_no": ln.source_no,
                 "source_so_id": ln.source_so_id,
+                "source_so_line_id": getattr(ln, "source_so_line_id", None),
                 "remark": ln.remark,
             }
             for ln in lines
@@ -1475,7 +1518,7 @@ def _match_so_line(
 
 
 def enrich_production_plans_with_sales(db: Session, plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """为生产计划明细挂上销售订单表头+匹配行，便于列表与销售订单同列展示。"""
+    """为排产计划明细挂上销售订单表头+匹配行，便于列表与销售订单同列展示。"""
     from sales_service import sales_line_to_dict, sales_order_to_dict
 
     so_ids: set[int] = set()
@@ -1589,14 +1632,14 @@ def enrich_production_plans_with_sales(db: Session, plans: list[dict[str, Any]])
 
 
 def create_production_from_pre(db: Session, pre_plan_id: int, *, user: str = "", remark: str = "") -> ProductionPlan:
-    """由已确认的预生产计划下推正式生产计划（工序6）"""
+    """由已确认的预生产计划下推正式排产计划（工序6）"""
     pre = db.query(PreProductionPlan).filter(PreProductionPlan.id == pre_plan_id).first()
     if not pre:
         raise ValueError("预生产计划不存在")
     if pre.status != "confirmed":
         raise ValueError(f"预生产计划须为已确认状态，当前: {pre.status}")
 
-    # 防重复：同一预生产未作废生产计划
+    # 防重复：同一预生产未作废排产计划
     like = f"%{pre.plan_no}%"
     dup = (
         db.query(ProductionPlan)
@@ -1607,7 +1650,7 @@ def create_production_from_pre(db: Session, pre_plan_id: int, *, user: str = "",
         .first()
     )
     if dup:
-        raise ValueError(f"该预生产计划已下推生产计划 {dup.plan_no}")
+        raise ValueError(f"该预生产计划已下推排产计划 {dup.plan_no}")
 
     lines = (
         db.query(PreProductionPlanLine)
@@ -1627,6 +1670,7 @@ def create_production_from_pre(db: Session, pre_plan_id: int, *, user: str = "",
     db.add(prod)
     db.flush()
 
+    added = 0
     for i, ln in enumerate(lines):
         qty = float(ln.qty or 0)
         if qty <= 0:
@@ -1647,6 +1691,11 @@ def create_production_from_pre(db: Session, pre_plan_id: int, *, user: str = "",
                 remark=f"pre={pre.plan_no}",
             )
         )
+        added += 1
+    if added <= 0:
+        db.delete(prod)
+        db.flush()
+        raise ValueError("预生产计划明细数量均为 0，无法下推排产计划")
 
     # 预生产 → released
     pre.status = "released"
@@ -1654,13 +1703,13 @@ def create_production_from_pre(db: Session, pre_plan_id: int, *, user: str = "",
     if remark:
         pre.remark = ((pre.remark or "") + f" → {prod.plan_no}").strip()
     else:
-        pre.remark = ((pre.remark or "") + f" →生产计划 {prod.plan_no}").strip()
+        pre.remark = ((pre.remark or "") + f" →排产计划 {prod.plan_no}").strip()
     db.flush()
     return prod
 
 
 def _planned_qty_by_so_material(db: Session, so_id: int) -> dict[str, float]:
-    """销售单下未作废生产计划，按成品料号汇总已计划数量（支持分批多张计划）。"""
+    """销售单下未作废排产计划，按成品料号汇总已计划数量（兼容旧逻辑/报表）。"""
     from engineering_service import normalize_code
 
     rows = (
@@ -1681,8 +1730,80 @@ def _planned_qty_by_so_material(db: Session, so_id: int) -> dict[str, float]:
     return out
 
 
+def _planned_qty_by_so_line(db: Session, so_id: int) -> dict[int, float]:
+    """按销售订单行汇总已计划数量（同单同料多行各自独立）。"""
+    rows = (
+        db.query(ProductionPlanLine)
+        .join(ProductionPlan, ProductionPlan.id == ProductionPlanLine.plan_id)
+        .filter(
+            ProductionPlanLine.source_so_id == int(so_id),
+            ProductionPlan.status.in_(("draft", "confirmed", "released")),
+            ProductionPlanLine.source_so_line_id.isnot(None),
+        )
+        .all()
+    )
+    out: dict[int, float] = {}
+    for ln in rows:
+        lid = int(ln.source_so_line_id or 0)
+        if lid <= 0:
+            continue
+        out[lid] = round(float(out.get(lid) or 0) + float(ln.qty or 0), 4)
+    return out
+
+
+def _planned_qty_legacy_unbound_by_material(db: Session, so_id: int) -> dict[str, float]:
+    """无 source_so_line_id 的历史计划行，仍按料号汇总（仅用于旧数据 remain）。"""
+    from engineering_service import normalize_code
+
+    rows = (
+        db.query(ProductionPlanLine)
+        .join(ProductionPlan, ProductionPlan.id == ProductionPlanLine.plan_id)
+        .filter(
+            ProductionPlanLine.source_so_id == int(so_id),
+            ProductionPlan.status.in_(("draft", "confirmed", "released")),
+            ProductionPlanLine.source_so_line_id.is_(None),
+        )
+        .all()
+    )
+    out: dict[str, float] = {}
+    for ln in rows:
+        key = normalize_code(ln.material_code or "")
+        if not key:
+            continue
+        out[key] = round(float(out.get(key) or 0) + float(ln.qty or 0), 4)
+    return out
+
+
+def _so_line_planned_remain(
+    *,
+    so_line_id: int,
+    material_code: str,
+    order_qty: float,
+    planned_by_line: dict[int, float],
+    legacy_by_mat: dict[str, float],
+    legacy_claimed: dict[str, float],
+) -> tuple[float, float]:
+    """本行已计划 / 剩余可计划。历史无行 id 的计划按料号扣到尚未认领的行（优先数量一致）。"""
+    from engineering_service import normalize_code
+
+    own = round(float(planned_by_line.get(int(so_line_id)) or 0), 4)
+    code = normalize_code(material_code or "")
+    legacy_total = round(float(legacy_by_mat.get(code) or 0), 4)
+    claimed = round(float(legacy_claimed.get(code) or 0), 4)
+    legacy_left = round(max(0.0, legacy_total - claimed), 4)
+    # 本行尚未有按行计划时，才用历史无行计划抵扣（避免同料第二行被第一行计划吃光）
+    take_legacy = 0.0
+    if own <= 1e-9 and legacy_left > 1e-9:
+        # 优先按本行订单数量认领；不够则认领剩余
+        take_legacy = round(min(float(order_qty or 0), legacy_left), 4)
+        legacy_claimed[code] = round(claimed + take_legacy, 4)
+    planned = round(own + take_legacy, 4)
+    remain = round(max(0.0, float(order_qty or 0) - planned), 4)
+    return planned, remain
+
+
 def _so_kit_soft_gate_warnings(db: Session, so: ErpSalesOrder) -> list[str]:
-    """入库/客供支线再建生产计划时的软闸提示（不阻断，仅预警）。"""
+    """入库/客供支线再建排产计划时的软闸提示（不阻断，仅预警）。"""
     warnings: list[str] = []
     mat_src = (getattr(so, "material_source", None) or "").strip().lower()
     so_is_cs = mat_src in ("客供", "customer", "customer_supply")
@@ -1714,7 +1835,7 @@ def _so_kit_soft_gate_warnings(db: Session, so: ErpSalesOrder) -> list[str]:
     except Exception:
         pass
 
-    # 对齐 456：主链走齐套 → PMC 生产计划，预生产不再作为进入生产计划的建议前置
+    # 对齐 456：主链走齐套 → PMC 排产计划，预生产不再作为进入排产计划的建议前置
     # 齐套锁料+齐料已改为硬卡关（assert_so_kit_locked_ready_for_plan），此处不再软提示
     return warnings
 
@@ -1724,9 +1845,11 @@ def assert_so_kit_locked_ready_for_plan(
     so: ErpSalesOrder,
     *,
     so_line_ids: list[int] | None = None,
+    require_ready: bool = True,
 ) -> None:
-    """进入生产计划硬卡关：指定机型行须已锁料且齐套。
+    """进入排产计划硬卡关：指定机型行须已锁料；默认还须齐套。
 
+    require_ready=False：指挥台欠料下达场景，仅要求已锁料。
     so_line_ids 空：检查该单全部有效成品行（兼容旧整单卡关）。
     """
     from mc_kitting_lock import mc_kit_column_status_by_line
@@ -1738,7 +1861,7 @@ def assert_so_kit_locked_ready_for_plan(
         q = q.filter(ErpSalesOrderLine.id.in_(focus))
     lines = q.order_by(ErpSalesOrderLine.sort_order, ErpSalesOrderLine.id).all()
     if not lines:
-        raise ValueError(f"订单 {so.so_no or so.id} 无有效成品行，无法进入生产计划")
+        raise ValueError(f"订单 {so.so_no or so.id} 无有效成品行，无法进入排产计划")
     not_locked: list[str] = []
     not_ready: list[str] = []
     for ln in lines:
@@ -1749,20 +1872,29 @@ def assert_so_kit_locked_ready_for_plan(
         if cell.get("material_lock_status") != "posted":
             not_locked.append(code)
             continue
-        if str(cell.get("mc_kit_status") or "") != "ready":
+        if require_ready and str(cell.get("mc_kit_status") or "") != "ready":
             not_ready.append(f"{code}({cell.get('mc_kit_status_label') or cell.get('mc_kit_status') or '未齐套'})")
     if not_locked:
         raise ValueError(
-            f"订单 {so.so_no or so.id} 机型未锁料：{', '.join(not_locked[:8])}；须齐套运算并锁料后才能进入生产计划"
+            f"订单 {so.so_no or so.id} 机型未锁料：{', '.join(not_locked[:8])}；须齐套运算并锁料后才能进入排产计划"
         )
     if not_ready:
         raise ValueError(
-            f"订单 {so.so_no or so.id} 机型未齐套：{', '.join(not_ready[:8])}；须齐料（齐套）后才能进入生产计划"
+            f"订单 {so.so_no or so.id} 机型未齐套：{', '.join(not_ready[:8])}；须齐料（齐套）后才能进入排产计划"
         )
 
 
-def preview_production_from_so(db: Session, *, so_id: int | None = None, so_no: str = "") -> dict[str, Any]:
-    """按销售单预览可再建生产计划的数量（订单数 − 已有未作废计划数）。"""
+def preview_production_from_so(
+    db: Session,
+    *,
+    so_id: int | None = None,
+    so_no: str = "",
+    require_ready: bool = True,
+) -> dict[str, Any]:
+    """按销售单预览可再建排产计划的数量（订单数 − 已有未作废计划数）。
+
+    require_ready=False：已锁料即可纳入（欠料下达）；默认仍须齐套。
+    """
     so: ErpSalesOrder | None = None
     if so_id:
         so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(so_id)).first()
@@ -1771,55 +1903,89 @@ def preview_production_from_so(db: Session, *, so_id: int | None = None, so_no: 
     if not so:
         raise ValueError("销售订单不存在")
     if (so.status or "") in ("void", "closed", "done"):
-        raise ValueError(f"订单状态 {so.status} 不可再建生产计划")
+        raise ValueError(f"订单状态 {so.status} 不可再建排产计划")
 
-    from engineering_service import normalize_code
     from mc_kitting_lock import mc_kit_column_status_by_line
+    from sales_service import eng_confirmed_line_id_set
 
-    planned_map = _planned_qty_by_so_material(db, so.id)
+    planned_by_line = _planned_qty_by_so_line(db, so.id)
+    legacy_by_mat = _planned_qty_legacy_unbound_by_material(db, so.id)
+    legacy_claimed: dict[str, float] = {}
     by_line = mc_kit_column_status_by_line(db, [int(so.id)])
+    eng_conf = eng_confirmed_line_id_set(so)
     so_lines = (
         db.query(ErpSalesOrderLine)
         .filter(ErpSalesOrderLine.so_id == so.id)
         .order_by(ErpSalesOrderLine.sort_order, ErpSalesOrderLine.id)
         .all()
     )
-    items: list[dict[str, Any]] = []
-    for ln in so_lines:
+    # 同料多行：先让订单 qty 与历史无行计划总量对齐的行认领 legacy，再按顺序
+    items_by_id: dict[int, dict[str, Any]] = {}
+    pending_lines = [
+        ln
+        for ln in so_lines
+        if not (eng_conf is not None and int(ln.id or 0) not in eng_conf)
+    ]
+
+    def _append_item(ln: ErpSalesOrderLine) -> None:
         code = (ln.material_code or "").strip()
         order_qty = round(float(ln.qty or 0), 4)
         if order_qty <= 0 or not code:
-            continue
-        planned = round(float(planned_map.get(normalize_code(code)) or 0), 4)
-        remain = round(max(0.0, order_qty - planned), 4)
+            return
+        planned, remain = _so_line_planned_remain(
+            so_line_id=int(ln.id),
+            material_code=code,
+            order_qty=order_qty,
+            planned_by_line=planned_by_line,
+            legacy_by_mat=legacy_by_mat,
+            legacy_claimed=legacy_claimed,
+        )
         cell = by_line.get(int(ln.id)) or {}
-        kit_ok = (
-            cell.get("material_lock_status") == "posted"
-            and str(cell.get("mc_kit_status") or "") == "ready"
+        locked = cell.get("material_lock_status") == "posted"
+        ready = str(cell.get("mc_kit_status") or "") == "ready"
+        kit_ok = locked and (ready if require_ready else True)
+        items_by_id[int(ln.id)] = {
+            "so_line_id": ln.id,
+            "material_code": code,
+            "material_name": (ln.material_name or "").strip(),
+            "unit": (ln.unit or "PCS").strip() or "PCS",
+            "due_date": (ln.due_date or so.delivery_date or "").strip(),
+            "bom_model_id": ln.bom_model_id,
+            "order_qty": order_qty,
+            "planned_qty": planned,
+            "remain_qty": remain,
+            "qty": remain if kit_ok else 0,
+            "kit_locked_ready": kit_ok,
+            "mc_kit_status": cell.get("mc_kit_status") or "pending",
+            "mc_kit_status_label": cell.get("mc_kit_status_label") or "未运算",
+            "material_lock_status": cell.get("material_lock_status") or "none",
+        }
+
+    from engineering_service import normalize_code
+
+    # 第一遍：订单 qty 与某段未认领 legacy 总量相等的行优先认领（510 对 510）
+    for ln in pending_lines:
+        code = normalize_code(ln.material_code or "")
+        oq = round(float(ln.qty or 0), 4)
+        left = round(
+            float(legacy_by_mat.get(code) or 0) - float(legacy_claimed.get(code) or 0),
+            4,
         )
-        items.append(
-            {
-                "so_line_id": ln.id,
-                "material_code": code,
-                "material_name": (ln.material_name or "").strip(),
-                "unit": (ln.unit or "PCS").strip() or "PCS",
-                "due_date": (ln.due_date or so.delivery_date or "").strip(),
-                "bom_model_id": ln.bom_model_id,
-                "order_qty": order_qty,
-                "planned_qty": planned,
-                "remain_qty": remain,
-                "qty": remain if kit_ok else 0,
-                "kit_locked_ready": kit_ok,
-                "mc_kit_status": cell.get("mc_kit_status") or "pending",
-                "mc_kit_status_label": cell.get("mc_kit_status_label") or "未运算",
-                "material_lock_status": cell.get("material_lock_status") or "none",
-            }
-        )
+        if oq > 1e-9 and abs(oq - left) <= 1e-6 and int(ln.id) not in items_by_id:
+            _append_item(ln)
+    for ln in pending_lines:
+        if int(ln.id) not in items_by_id:
+            _append_item(ln)
+    items = [items_by_id[int(ln.id)] for ln in so_lines if int(ln.id) in items_by_id]
     planable = [x for x in items if x.get("kit_locked_ready") and float(x["remain_qty"] or 0) > 1e-9]
     remain_total = round(sum(float(x["remain_qty"] or 0) for x in planable), 4)
     soft_warnings = _so_kit_soft_gate_warnings(db, so)
-    if any(not x.get("kit_locked_ready") for x in items):
-        soft_warnings = list(soft_warnings) + ["仅「已锁料且齐套」的机型可纳入生产计划；其它机型请先运算锁料。"]
+    if require_ready and any(not x.get("kit_locked_ready") for x in items):
+        soft_warnings = list(soft_warnings) + ["仅「已锁料且齐套」的机型可纳入排产计划；其它机型请先运算锁料。"]
+    elif (not require_ready) and any(
+        (x.get("material_lock_status") or "") != "posted" for x in items
+    ):
+        soft_warnings = list(soft_warnings) + ["指挥台下达：须先锁料；欠料也可下达并通知 MC。"]
     return {
         "so_id": so.id,
         "so_no": so.so_no or "",
@@ -1827,9 +1993,14 @@ def preview_production_from_so(db: Session, *, so_id: int | None = None, so_no: 
         "status": so.status or "",
         "remain_total": remain_total,
         "items": items,
-        "hint": "分批生产：仅已锁料且齐套的机型可建计划；数量默认=剩余可计划数。",
+        "hint": (
+            "分批生产：已锁料即可建计划（欠料下达将通知 MC）；数量默认=剩余可计划数。"
+            if not require_ready
+            else "分批生产：仅已锁料且齐套的机型可建计划；数量默认=剩余可计划数。"
+        ),
         "warnings": soft_warnings,
         "soft_gate": bool(soft_warnings),
+        "require_ready": require_ready,
     }
 
 
@@ -1841,17 +2012,22 @@ def create_production_from_so(
     lines: list[dict] | None = None,
     user: str = "",
     remark: str = "",
+    require_ready: bool = True,
 ) -> ProductionPlan:
-    """按销售单再建一张生产计划（分批）：数量不超过订单剩余可计划量。
+    """按销售单再建一张排产计划（分批）：数量不超过订单剩余可计划量。
 
-    硬卡关：纳入的机型行须已锁料且齐套。
+    硬卡关：纳入的机型行须已锁料；默认还须齐套。
+    require_ready=False：指挥台欠料下达允许已锁未齐套。
     """
-    preview = preview_production_from_so(db, so_id=so_id, so_no=so_no)
+    preview = preview_production_from_so(
+        db, so_id=so_id, so_no=so_no, require_ready=require_ready
+    )
     if not preview["items"]:
         raise ValueError("订单无有效成品行")
     if float(preview["remain_total"] or 0) <= 1e-9:
+        need = "需已锁料且齐套" if require_ready else "需已锁料"
         raise ValueError(
-            f"订单 {preview['so_no']} 没有可建计划数量（需已锁料且齐套，且尚有剩余可计划量）"
+            f"订单 {preview['so_no']} 没有可建计划数量（{need}，且尚有剩余可计划量）"
         )
 
     by_code = {(x["material_code"] or "").strip().upper(): x for x in preview["items"]}
@@ -1867,7 +2043,11 @@ def create_production_from_so(
             if not base:
                 raise ValueError(f"料号不在订单中：{code or lid}")
             if not base.get("kit_locked_ready"):
-                raise ValueError(f"{base['material_code']} 须先齐套运算并锁料，且为齐套后才能纳入生产计划")
+                if require_ready:
+                    raise ValueError(
+                        f"{base['material_code']} 须先齐套运算并锁料，且为齐套后才能纳入排产计划"
+                    )
+                raise ValueError(f"{base['material_code']} 须先锁料后才能下达（欠料也可下达）")
             qty = round(float(raw.get("qty") if raw.get("qty") is not None else base["remain_qty"]), 4)
             if qty <= 1e-9:
                 continue
@@ -1883,7 +2063,11 @@ def create_production_from_so(
         ]
 
     if not picked:
-        raise ValueError("请填写本次计划数量（须大于 0，且机型已锁料齐套）")
+        raise ValueError(
+            "请填写本次计划数量（须大于 0，且机型已锁料齐套）"
+            if require_ready
+            else "请填写本次计划数量（须大于 0，且机型已锁料）"
+        )
 
     so_row = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(preview["so_id"])).first()
     if not so_row:
@@ -1892,13 +2076,14 @@ def create_production_from_so(
         db,
         so_row,
         so_line_ids=[int(x.get("so_line_id") or 0) for x in picked if int(x.get("so_line_id") or 0) > 0],
+        require_ready=require_ready,
     )
 
     so_no_val = preview["so_no"]
     prod = ProductionPlan(
         plan_no=next_doc_number(db, "production_plan"),
         status="draft",
-        remark=(remark or "").strip() or f"销售单 {so_no_val} 分批新增生产计划",
+        remark=(remark or "").strip() or f"销售单 {so_no_val} 分批新增排产计划",
         created_by=user or "",
     )
     db.add(prod)
@@ -1917,6 +2102,7 @@ def create_production_from_so(
                 source_type="sales",
                 source_no=so_no_val,
                 source_so_id=int(preview["so_id"]),
+                source_so_line_id=int(ln.get("so_line_id") or 0) or None,
                 remark=f"分批新增 · 订单 {float(ln['order_qty']):g} · 已计划 {float(ln['planned_qty']):g}",
             )
         )
@@ -1934,7 +2120,7 @@ def ensure_draft_production_after_kit_lock(
     user: str = "",
     overall_ready: bool = False,
 ) -> dict[str, Any] | None:
-    """锁料成功后：对「本批已锁且齐套」的机型自动生成生产计划草稿（有剩余可计划量时）。
+    """锁料成功后：对「本批已锁且齐套」的机型自动生成排产计划草稿（有剩余可计划量时）。
 
     返回 {plan_id, plan_no, line_count, so_line_ids}；无可建则 None。
     """
@@ -1967,23 +2153,45 @@ def ensure_draft_production_after_kit_lock(
     if not ready_ids:
         return None
 
-    from engineering_service import normalize_code
-
-    planned_map = _planned_qty_by_so_material(db, int(so.id))
+    planned_by_line = _planned_qty_by_so_line(db, int(so.id))
+    legacy_by_mat = _planned_qty_legacy_unbound_by_material(db, int(so.id))
+    legacy_claimed: dict[str, float] = {}
     lines = (
         db.query(ErpSalesOrderLine)
         .filter(ErpSalesOrderLine.so_id == int(so.id), ErpSalesOrderLine.id.in_(sorted(ready_ids)))
         .order_by(ErpSalesOrderLine.sort_order, ErpSalesOrderLine.id)
         .all()
     )
+    from engineering_service import normalize_code
+
     picked: list[dict[str, Any]] = []
+    # 优先让 qty 对齐历史无行计划的行认领 legacy
+    ordered: list[ErpSalesOrderLine] = []
+    rest: list[ErpSalesOrderLine] = []
     for ln in lines:
+        code = normalize_code(ln.material_code or "")
+        oq = round(float(ln.qty or 0), 4)
+        left = round(
+            float(legacy_by_mat.get(code) or 0) - float(legacy_claimed.get(code) or 0),
+            4,
+        )
+        if oq > 1e-9 and abs(oq - left) <= 1e-6:
+            ordered.append(ln)
+        else:
+            rest.append(ln)
+    for ln in ordered + rest:
         code = (ln.material_code or "").strip()
         order_qty = round(float(ln.qty or 0), 4)
         if order_qty <= 0 or not code:
             continue
-        planned = round(float(planned_map.get(normalize_code(code)) or 0), 4)
-        remain = round(max(0.0, order_qty - planned), 4)
+        planned, remain = _so_line_planned_remain(
+            so_line_id=int(ln.id),
+            material_code=code,
+            order_qty=order_qty,
+            planned_by_line=planned_by_line,
+            legacy_by_mat=legacy_by_mat,
+            legacy_claimed=legacy_claimed,
+        )
         if remain <= 1e-9:
             continue
         picked.append(
@@ -2028,6 +2236,7 @@ def ensure_draft_production_after_kit_lock(
                 source_type="sales",
                 source_no=so.so_no or "",
                 source_so_id=int(so.id),
+                source_so_line_id=int(ln.get("so_line_id") or 0) or None,
                 remark=(
                     f"齐套锁料自动 · 订单 {float(ln['order_qty']):g} · 已计划 {float(ln['planned_qty']):g}"
                     + (f" · {lock_tag}" if lock_tag else "")
@@ -2047,7 +2256,7 @@ def ensure_draft_production_after_kit_lock(
 
 
 def set_production_plan_status(db: Session, pid: int, status: str) -> ProductionPlan:
-    row, _ = get_production_plan(db, pid)
+    row, lines = get_production_plan(db, pid)
     target = (status or "").strip()
     if target == "draft" and row.status == "confirmed":
         from models import ProductionOrder
@@ -2057,7 +2266,25 @@ def set_production_plan_status(db: Session, pid: int, status: str) -> Production
             .filter(ProductionOrder.source_plan_id == pid, ProductionOrder.status != "void")
             .first()
         ):
-            raise ValueError("已下推加工单，请先作废加工单后再反审生产计划")
+            raise ValueError("已下推加工单，请先作废加工单后再反审排产计划")
+    # 审核/下达前：关联销售单须已确认（草稿仅可齐套预演）
+    if target in ("confirmed", "released"):
+        block = frozenset({"draft", "pending_finance", "pending_eng", "void"})
+        labels = {
+            "draft": "草稿",
+            "pending_finance": "待财务审核",
+            "pending_eng": "待工程核对",
+            "void": "作废",
+        }
+        so_ids = {int(ln.source_so_id) for ln in lines if ln.source_so_id}
+        if so_ids:
+            for so in db.query(ErpSalesOrder).filter(ErpSalesOrder.id.in_(list(so_ids))).all():
+                st = (so.status or "").strip()
+                if st in block:
+                    raise ValueError(
+                        f"销售单 {so.so_no or so.id} 仍为「{labels.get(st, st)}」，"
+                        f"请先完成确认后再审核/下达排产计划"
+                    )
     _set_plan_status(row, target)
     db.flush()
     return row
@@ -2124,9 +2351,22 @@ def stock_warnings(db: Session, *, limit: int = 200) -> list[dict]:
         .limit(limit)
         .all()
     )
+    codes = [(p.material_code or "").strip() for p in products if (p.material_code or "").strip()]
+    avail_map: dict[str, float] = {c: 0.0 for c in codes}
+    if codes:
+        from master_data_service import is_line_side_owner
+
+        for r in db.query(WarehouseMaterial).filter(WarehouseMaterial.material_code.in_(codes)).all():
+            code = (r.material_code or "").strip()
+            if not code or is_line_side_owner(r.customer_id or ""):
+                continue
+            avail_map[code] = avail_map.get(code, 0.0) + max(
+                0.0, float(r.qty or 0) - float(r.locked_qty or 0)
+            )
     out = []
     for p in products:
-        avail = _available_qty(db, p.material_code)
+        code = (p.material_code or "").strip()
+        avail = round(float(avail_map.get(code, 0.0)), 4)
         safety = float(p.safety_qty or 0)
         gap = round(safety - avail, 4)
         if gap > 0:
@@ -2342,7 +2582,7 @@ def pmc_board(db: Session, *, limit: int = 50) -> list[dict]:
         if so.status in ("confirmed",) and pur_n + prod_n + outs_n == 0:
             alerts.append("待跑 MRP/下推计划")
         if so.status in ("planning", "executing") and not mo_rows and prod_n > 0:
-            alerts.append("生产计划未下推生产单")
+            alerts.append("排产计划未下推生产单")
         if float(shipped) + 1e-6 < float(qty) and so.status not in ("done", "closed"):
             if issue_n == 0 and so.status in ("executing", "partial_shipped", "planning"):
                 alerts.append("待销售出库")

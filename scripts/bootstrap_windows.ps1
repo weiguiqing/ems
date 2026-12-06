@@ -123,9 +123,9 @@ SELECT 'ok';
         Write-Host "警告: 未找到 psql，跳过自动建库。请手工创建 ems / ems_prod。"
     }
 
-    # migrate
-    if (Test-Path (Join-Path $Backend "migrate_postgres.py")) {
-        Write-Host "运行 migrate_postgres.py…"
+    # migrate（create_all + 增量；与 restart 脚本同一入口）
+    if (Test-Path (Join-Path $Backend "migrate.py")) {
+        Write-Host "运行 migrate.py…"
         Push-Location $Backend
         try {
             Get-Content ".env.postgres" -Encoding UTF8 | ForEach-Object {
@@ -133,7 +133,8 @@ SELECT 'ok';
                 $i = $_.IndexOf("="); $k = $_.Substring(0, $i).Trim(); $v = $_.Substring($i + 1).Trim()
                 [Environment]::SetEnvironmentVariable($k, $v, "Process")
             }
-            & $VenvPy migrate_postgres.py
+            $env:PYTHONPATH = $Backend
+            & $VenvPy -u migrate.py
         } catch {
             Write-Host "migrate 警告: $_ （可稍后手动执行）"
         }

@@ -1,6 +1,7 @@
 import os
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from sqlalchemy import create_engine, event
@@ -11,6 +12,22 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 #   1) DATABASE_URL（生产 Postgres 或任意 SQLAlchemy URL）
 #   2) EMS_DB（SQLite 文件名/路径，开发默认 ems.dev.db / 生产回滚用 ems.db）
 # ---------------------------------------------------------------------------
+# AOI ingest 等独立进程若未继承 shell 环境，自动读 .env.postgres，避免落到空 SQLite。
+if not (os.environ.get("DATABASE_URL") or "").strip():
+    _pg_env = Path(__file__).resolve().parent / ".env.postgres"
+    if _pg_env.is_file() and not (os.environ.get("EMS_USE_SQLITE") or "").strip():
+        try:
+            for _line in _pg_env.read_text(encoding="utf-8").splitlines():
+                _line = _line.strip()
+                if not _line or _line.startswith("#") or "=" not in _line:
+                    continue
+                _k, _v = _line.split("=", 1)
+                _k, _v = _k.strip(), _v.strip().strip('"').strip("'")
+                if _k and not (os.environ.get(_k) or "").strip():
+                    os.environ[_k] = _v
+        except OSError:
+            pass
+
 _EXPLICIT_URL = (os.environ.get("DATABASE_URL") or "").strip()
 _DB_PATH = Path(os.environ.get("EMS_DB", "ems.db")).expanduser()
 if not _DB_PATH.is_absolute():
@@ -80,6 +97,7 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 _rev_lock = threading.Lock()
 _data_rev = int(time.time())
+_rev_suppress = threading.local()
 
 
 def get_data_revision() -> int:
@@ -93,8 +111,25 @@ def bump_data_revision() -> int:
         return _data_rev
 
 
+@contextmanager
+def suppress_data_revision():
+    """AOI 等高频后台入库时跳过全局 rev，避免全站页面跟着刷。"""
+    prev = int(getattr(_rev_suppress, "depth", 0) or 0)
+    _rev_suppress.depth = prev + 1
+    try:
+        yield
+    finally:
+        _rev_suppress.depth = prev
+
+
+def _rev_suppressed() -> bool:
+    return int(getattr(_rev_suppress, "depth", 0) or 0) > 0
+
+
 @event.listens_for(Session, "after_commit")
 def _bump_rev_after_commit(_session) -> None:
+    if _rev_suppressed():
+        return
     bump_data_revision()
 
 

@@ -36,6 +36,54 @@ const router = createRouter({
           component: () => import('@/views/pda/PdaInboundScanView.vue'),
           meta: { title: 'PDA扫码入库' },
         },
+        {
+          path: 'plugin',
+          name: 'pda-plugin',
+          redirect: { name: 'pda-order-pick', query: { station: 'plugin' } },
+        },
+        {
+          path: 'prep',
+          name: 'pda-prep',
+          // 成型改为订单进度人工确认，不再进 PDA 扫码
+          redirect: { path: '/orders' },
+        },
+        {
+          path: 'post-solder',
+          name: 'pda-post-solder',
+          redirect: { name: 'pda-order-pick', query: { station: 'post_solder' } },
+        },
+        {
+          path: 'burn',
+          name: 'pda-burn',
+          redirect: { name: 'pda-order-pick', query: { station: 'burn' } },
+        },
+        {
+          path: 'coating',
+          name: 'pda-coating',
+          redirect: { name: 'pda-order-pick', query: { station: 'coating' } },
+        },
+        {
+          path: 'assy',
+          name: 'pda-assy',
+          redirect: { name: 'pda-order-pick', query: { station: 'assy' } },
+        },
+        {
+          path: 'assy-fct',
+          name: 'pda-assy-fct',
+          redirect: { name: 'pda-order-pick', query: { station: 'assy_fct' } },
+        },
+        {
+          path: 'orders',
+          name: 'pda-order-pick',
+          component: () => import('@/views/pda/PdaOrderPickView.vue'),
+          meta: { title: 'PDA选订单' },
+        },
+        {
+          path: 'scan',
+          name: 'pda-scan',
+          component: () => import('@/views/pda/PdaScanView.vue'),
+          meta: { title: 'PDA过站扫码' },
+        },
       ],
     },
     { path: '/floor/:pathMatch(.*)*', redirect: OUT_REDIRECT },
@@ -165,24 +213,35 @@ const router = createRouter({
           meta: { title: '替代料管制' },
         },
         {
-          // 订单核对已并入业务订单；旧链接转到销售订单并打开核对
+          // 工程模块闭环：订单核对独立入口（财务通过后在此核 BOM/工序）
           path: 'engineering/order-confirm',
           name: 'engineering-order-confirm',
-          redirect: (to) => {
-            const sid = String(to.query.so_id || to.query.highlight || '').trim()
-            const q: Record<string, string> = { eng_confirm: '1' }
-            if (sid) {
-              q.so_id = sid
-              q.highlight = sid
-            }
-            return { path: '/sales/orders/board', query: q }
-          },
+          component: () => import('@/views/engineering/OrderConfirmView.vue'),
+          meta: { title: '订单核对' },
         },
         {
           path: 'engineering/barcode-print',
           name: 'engineering-barcode-print',
           component: () => import('@/views/engineering/BarcodePrintRegisterView.vue'),
           meta: { title: '条码打印登记' },
+        },
+        {
+          path: 'engineering/process-flows',
+          name: 'engineering-process-flows',
+          component: () => import('@/views/engineering/ProcessFlowChartView.vue'),
+          meta: { title: '机型工艺流程图' },
+        },
+        {
+          path: 'engineering/std-work-hours',
+          name: 'engineering-std-work-hours',
+          component: () => import('@/views/engineering/StdWorkHoursView.vue'),
+          meta: { title: '标准工时' },
+        },
+        {
+          path: 'engineering/work-instructions',
+          name: 'engineering-work-instructions',
+          component: () => import('@/views/engineering/WorkInstructionsView.vue'),
+          meta: { title: '作业指导书' },
         },
         {
           path: 'master/bom-import',
@@ -196,18 +255,8 @@ const router = createRouter({
           path: 'engineering/:pathMatch(.*)*',
           redirect: '/engineering/docs',
         },
-        {
-          path: 'master/goods-catalog',
-          name: 'master-goods-catalog',
-          component: () => import('@/views/ComingSoonView.vue'),
-          meta: { title: '仓储分类', description: '对齐库管王仓储分类，后续完善' },
-        },
-        {
-          path: 'master/currency',
-          name: 'master-currency',
-          component: () => import('@/views/ComingSoonView.vue'),
-          meta: { title: '币别资料', description: '对齐库管王币别资料，后续完善' },
-        },
+        { path: 'master/goods-catalog', redirect: '/master/goods' },
+        { path: 'master/currency', redirect: '/master/customers' },
         { path: 'master/:pathMatch(.*)*', redirect: '/master/goods' },
 
         // —— SOP 扫码（仓库 / 车间）——
@@ -278,12 +327,7 @@ const router = createRouter({
           path: 'sales/orders',
           redirect: '/sales/orders/board',
         },
-        {
-          path: 'sales/report-order-lines',
-          name: 'sales-report-order-lines',
-          component: () => import('@/views/ComingSoonView.vue'),
-          meta: { title: '销售订单明细表', description: '对齐库管王销售订单明细表' },
-        },
+        { path: 'sales/report-order-lines', redirect: '/sales/orders/board' },
         { path: 'sales/:pathMatch(.*)*', redirect: '/sales/orders/board' },
 
         // —— 订单进度 ——
@@ -304,9 +348,15 @@ const router = createRouter({
         {
           path: 'planning/mc-kitting',
           redirect: (to) => ({
-            path: '/orders',
-            query: { ...to.query, open: String(to.query.open || 'kit') },
+            path: '/planning/mc-workbench',
+            query: to.query,
           }),
+        },
+        {
+          path: 'planning/mc-workbench',
+          name: 'planning-mc-workbench',
+          component: () => import('@/views/planning/McWorkbenchView.vue'),
+          meta: { title: 'MC工作台' },
         },
         {
           path: 'pmc/agent',
@@ -345,16 +395,48 @@ const router = createRouter({
           meta: { title: '品质智能体' },
         },
         {
+          // 预生产计划已下线：旧链接统一进待排池
           path: 'planning/pre-production',
-          name: 'planning-pre-production',
-          component: () => import('@/views/planning/PreProductionPlanView.vue'),
-          meta: { title: '预生产计划' },
+          redirect: (to) => ({ path: '/planning/pmc-pool', query: to.query }),
+        },
+        {
+          path: 'planning/pmc-pool',
+          name: 'planning-pmc-pool',
+          component: () => import('@/views/planning/PmcPoolView.vue'),
+          meta: { title: '待排池' },
+        },
+        {
+          path: 'planning/pmc-schedule',
+          name: 'planning-pmc-schedule',
+          component: () => import('@/views/planning/PmcScheduleView.vue'),
+          meta: { title: '生产指挥台' },
+        },
+        {
+          path: 'planning/pmc-clearance',
+          name: 'planning-pmc-clearance',
+          component: () => import('@/views/planning/PmcClearanceView.vue'),
+          meta: { title: '订单清尾' },
+        },
+        {
+          path: 'planning/ship-plan',
+          name: 'planning-ship-plan',
+          component: () => import('@/views/planning/ShipPlanView.vue'),
+          meta: { title: '发货计划' },
+        },
+        {
+          path: 'planning/pmc-today',
+          name: 'planning-pmc-today',
+          component: () => import('@/views/planning/PmcTodayProductionView.vue'),
+          meta: { title: '今日生产' },
         },
         {
           path: 'planning/production-plan',
           name: 'planning-production-plan',
-          component: () => import('@/views/planning/ProductionPlanView.vue'),
-          meta: { title: '生产计划' },
+          redirect: (to) => ({
+            path: '/planning/pmc-schedule',
+            query: { ...to.query, from: 'production-plan' },
+          }),
+          meta: { title: '生产指挥台' },
         },
         {
           path: 'planning/purchase-plan',
@@ -368,10 +450,15 @@ const router = createRouter({
           component: () => import('@/views/planning/OutsourcePlanView.vue'),
           meta: { title: '委外计划' },
         },
-        { path: 'planning/:pathMatch(.*)*', redirect: '/planning/production-plan' },
+        { path: 'planning/:pathMatch(.*)*', redirect: '/planning/pmc-schedule' },
 
         // —— 采购 / 客供 ——
-        { path: 'warehouse/customer-supply', redirect: '/warehouse/material-inbounds' },
+        {
+          path: 'warehouse/customer-supply',
+          name: 'warehouse-customer-supply',
+          component: () => import('@/views/warehouse/CustomerSupplyView.vue'),
+          meta: { title: '订单物料核实' },
+        },
         {
           path: 'purchase/orders',
           name: 'purchase-orders',
@@ -442,6 +529,12 @@ const router = createRouter({
           meta: { title: '物料入库' },
         },
         {
+          path: 'warehouse/material-progress',
+          name: 'warehouse-material-progress',
+          component: () => import('@/views/warehouse/MaterialProgressView.vue'),
+          meta: { title: '物料进度' },
+        },
+        {
           path: 'warehouse/material',
           name: 'warehouse-material',
           component: () => import('@/views/production/ProductionMaterialView.vue'),
@@ -458,10 +551,10 @@ const router = createRouter({
           name: 'warehouse-fg-self-purchase',
           component: () => import('@/views/warehouse/FgCategoryWarehouseView.vue'),
           meta: {
-            title: '自购成品仓',
+            title: '整机成品仓',
             orderCategory: 'self_purchase',
             warehouseCode: 'FG_SELF',
-            warehouseName: '自购成品仓',
+            warehouseName: '整机成品仓',
           },
         },
         // 旧「库存明细/商品库」已由 /master/goods（货品库存）替代
@@ -472,17 +565,18 @@ const router = createRouter({
           component: () => import('@/views/warehouse/StocktakeTransferView.vue'),
           meta: { title: '库存盘点' },
         },
-        {
-          path: 'warehouse/inbound-detail',
-          name: 'warehouse-inbound-detail',
-          component: () => import('@/views/ComingSoonView.vue'),
-          meta: { title: '库存入库明细', description: '对齐库管王库存入库明细报表' },
-        },
+        { path: 'warehouse/inbound-detail', redirect: '/warehouse/material-inbounds' },
         {
           path: 'warehouse/pack-boxes',
           name: 'warehouse-pack-boxes',
           component: () => import('@/views/warehouse/ShipmentRecordsView.vue'),
           meta: { title: '批次记录' },
+        },
+        {
+          path: 'warehouse/finished-goods',
+          name: 'warehouse-finished-goods',
+          component: () => import('@/views/warehouse/FinishedGoodsView.vue'),
+          meta: { title: '库存查询' },
         },
         { path: 'warehouse/:pathMatch(.*)*', redirect: '/master/goods' },
 
@@ -500,28 +594,43 @@ const router = createRouter({
           meta: { title: '生产加工单' },
         },
         {
+          path: 'production/tasks',
+          name: 'production-tasks',
+          component: () => import('@/views/production/ProductionTasksView.vue'),
+          meta: { title: '生产任务' },
+        },
+        {
+          path: 'shop-board/smt',
+          name: 'shop-board-smt',
+          component: () => import('@/views/production/SmtBoardView.vue'),
+          meta: { title: 'SMT车间看板' },
+        },
+        { path: 'production/smt-board', redirect: '/shop-board/smt' },
+        { path: 'shop-board', redirect: '/shop-board/smt' },
+        {
           path: 'production/material',
           redirect: (to) => ({ path: '/warehouse/material', query: to.query }),
         },
         {
           path: 'production/line-side-receive',
           redirect: (to) => {
-            const g = String(to.query.group || 'SMT').toUpperCase()
-            const bin = g.includes('DIP') ? 'LS-DIP' : g.includes('ASSY') ? 'LS-ASSY' : 'LS-SMT'
-            const q: Record<string, string> = { tab: 'receive', bin }
-            if (to.query.doc_id) q.doc_id = String(to.query.doc_id)
-            return { path: '/warehouse/line-side', query: q }
+            const q: Record<string, string> = {}
+            if (to.query.doc_id) q.id = String(to.query.doc_id)
+            const g = String(to.query.group || '').toUpperCase()
+            if (g) q.group = g.includes('DIP') ? 'DIP' : g.includes('ASSY') ? 'ASSY' : 'SMT'
+            return { path: '/warehouse/material', query: q }
           },
         },
         {
           path: 'production/floor',
-          redirect: (to) => ({ path: '/orders', query: to.query }),
+          redirect: (to) => ({ path: '/production/stations', query: to.query }),
         },
         {
           path: 'production/stations',
           name: 'production-stations',
           component: () => import('@/views/production/ProcessStationView.vue'),
-          meta: { title: '工序记录' },
+          // 非独立模块：标题由进站工序覆盖；无 station+单号上下文会踢回订单进度
+          meta: { title: '工序扫码' },
         },
         {
           path: 'production/repairs/smt',
@@ -538,6 +647,13 @@ const router = createRouter({
           meta: { title: 'DIP维修', repairSegment: 'dip' },
         },
         {
+          path: 'production/repairs/test',
+          name: 'production-repairs-test',
+          component: () => import('@/views/production/RepairSegmentView.vue'),
+          props: { segment: 'test' },
+          meta: { title: '单板功能维修', repairSegment: 'test' },
+        },
+        {
           path: 'production/repairs/assy',
           name: 'production-repairs-assy',
           component: () => import('@/views/production/RepairSegmentView.vue'),
@@ -545,16 +661,16 @@ const router = createRouter({
           meta: { title: '整机维修', repairSegment: 'assy' },
         },
         {
+          path: 'production/shop-supplements',
+          name: 'production-shop-supplements',
+          component: () => import('@/views/production/ShopSupplementView.vue'),
+          meta: { title: '车间申补' },
+        },
+        {
           path: 'production/binds',
           name: 'production-binds',
           component: () => import('@/views/production/BindRecordsView.vue'),
           meta: { title: '绑料明细' },
-        },
-        {
-          path: 'production/battlefield',
-          name: 'production-battlefield',
-          component: () => import('@/views/production/ProductionBattlefieldView.vue'),
-          meta: { title: '生产统筹' },
         },
         {
           path: 'production/qa',
@@ -570,15 +686,25 @@ const router = createRouter({
         },
         {
           path: 'production/mrp',
-          name: 'production-mrp',
-          component: () => import('@/views/ComingSoonView.vue'),
-          meta: { title: 'MRP分析', description: '对齐库管王 MRP 分析' },
+          redirect: (to) => {
+            const sid = String(to.query.so_id || '').trim()
+            const q: Record<string, string> = {}
+            if (sid) q.so_id = sid
+            const qq = String(to.query.q || '').trim()
+            if (qq) q.q = qq
+            return { path: sid ? '/orders' : '/planning/pmc-schedule', query: q }
+          },
         },
         {
           path: 'production/assemble',
-          name: 'production-assemble',
-          component: () => import('@/views/ComingSoonView.vue'),
-          meta: { title: '生产组装单', description: '对齐库管王生产组装单' },
+          redirect: (to) => {
+            const sid = String(to.query.so_id || '').trim()
+            const q: Record<string, string> = {}
+            if (sid) q.so_id = sid
+            const qq = String(to.query.q || '').trim()
+            if (qq) q.q = qq
+            return { path: sid ? '/orders' : '/planning/pmc-schedule', query: q }
+          },
         },
         { path: 'production/:pathMatch(.*)*', redirect: '/production/orders' },
         { path: 'production-daily', redirect: '/production/dispatch' },
@@ -611,6 +737,19 @@ const router = createRouter({
         { path: 'outsource/:pathMatch(.*)*', redirect: '/outsource/orders' },
 
         // —— 出货（侧栏不单列，由仓管智能体跳转；过账/确认仍人工） ——
+        { path: 'shipping/packing', redirect: '/shipping/packing-scan' },
+        {
+          path: 'shipping/packing-scan',
+          name: 'shipping-packing-scan',
+          component: () => import('@/views/shipping/PackingScanView.vue'),
+          meta: { title: 'PCBA包装', orderCategory: 'board' },
+        },
+        {
+          path: 'shipping/finished-packing',
+          name: 'shipping-finished-packing',
+          component: () => import('@/views/shipping/PackingScanView.vue'),
+          meta: { title: '整机包装', orderCategory: 'finished' },
+        },
         {
           path: 'shipping/issues',
           name: 'shipping-issues',
@@ -681,6 +820,12 @@ const router = createRouter({
           meta: { title: 'IPQC批检' },
         },
         {
+          path: 'quality/barcode-trace',
+          name: 'quality-barcode-trace',
+          component: () => import('@/views/quality/BarcodeTraceView.vue'),
+          meta: { title: '板码追溯' },
+        },
+        {
           path: 'quality/repairs',
           name: 'quality-repairs',
           component: () => import('@/views/quality/QualityRepairsView.vue'),
@@ -689,13 +834,13 @@ const router = createRouter({
         {
           path: 'quality/process-qc',
           name: 'quality-process-qc',
-          component: () => import('@/views/quality/QualityPlaceholderView.vue'),
-          meta: { title: '制程QC', placeholderHint: '请从月报同步进入类型 1/3 总结（解析接入中）' },
+          redirect: '/quality/sync',
         },
         {
+          // 旧入口：不再只跳类型5，进月报同步中心（含异常5与巡检9）
           path: 'quality/events',
           name: 'quality-events',
-          redirect: '/quality/sync/type/5',
+          redirect: '/quality/sync',
         },
         { path: 'quality', redirect: '/quality/dashboard' },
         { path: 'quality/:pathMatch(.*)*', redirect: '/quality/dashboard' },
@@ -729,7 +874,7 @@ router.beforeEach(async (to) => {
     if (to.name !== 'change-password') return { name: 'change-password' }
     return true
   }
-  if (to.name === 'change-password') return { path: defaultHomePath(auth.user) }
+  // 已登录用户可自愿进入修改密码；勿再强制踢回首页
   if (Array.isArray(auth.user?.module_pages)) {
     if (!canAccessPath(to.path, auth.user)) {
       return { path: defaultHomePath(auth.user) }

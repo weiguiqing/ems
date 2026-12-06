@@ -34,6 +34,10 @@ export function postStocktake(id: number) {
   return apiFetch<Stocktake>(`/warehouse-aux/stocktakes/${id}/post`, { method: 'POST' })
 }
 
+export function reverseStocktake(id: number) {
+  return apiFetch<Stocktake>(`/warehouse-aux/stocktakes/${id}/reverse`, { method: 'POST' })
+}
+
 export function fetchTransfers(kind = '') {
   const qs = kind ? `?kind=${encodeURIComponent(kind)}` : ''
   return apiFetch<{ items: Transfer[] }>(`/warehouse-aux/transfers${qs}`)
@@ -51,4 +55,8 @@ export function createTransfer(body: {
 
 export function postTransfer(id: number) {
   return apiFetch<Transfer>(`/warehouse-aux/transfers/${id}/post`, { method: 'POST' })
+}
+
+export function reverseTransfer(id: number) {
+  return apiFetch<Transfer>(`/warehouse-aux/transfers/${id}/reverse`, { method: 'POST' })
 }

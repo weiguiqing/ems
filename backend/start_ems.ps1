@@ -161,6 +161,17 @@ if ($env:WAREHOUSE_SHARE_PATH -and -not (Test-Path -LiteralPath $env:WAREHOUSE_S
 Rotate-Log
 Write-Host "启动参数: EMS_SKIP_STARTUP_AUDIT=$($env:EMS_SKIP_STARTUP_AUDIT) EMS_SYNC_WARMUP_SEC=$($env:EMS_SYNC_WARMUP_SEC)"
 
+# 单次 migrate 后跳过 lifespan DDL（与 restart_api_only 同策略）
+$MigrateScript = Join-Path $RepoRoot "scripts\run_db_migrate.ps1"
+if (Test-Path -LiteralPath $MigrateScript) {
+    & $MigrateScript
+} else {
+    $env:PYTHONPATH = $Root
+    & $VenvPython -u (Join-Path $Root "migrate.py")
+    if ($LASTEXITCODE -ne 0) { throw "migrate.py failed" }
+}
+$env:EMS_SKIP_STARTUP_MIGRATE = "1"
+
 # 直接 Start-Process（勿经 ASCII .bat：中文路径会被弄成 ???? 导致起不来）
 $errLog = "$Log.err"
 $p = Start-Process -FilePath $VenvUvicorn `

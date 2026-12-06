@@ -249,6 +249,18 @@ def review_voucher(db: Session, vid: int, *, user: str) -> GlVoucher:
     return row
 
 
+def unreview_voucher(db: Session, vid: int, *, user: str = "") -> GlVoucher:
+    """反审核：已审核回草稿（须先反审过账）。"""
+    row, _lines = get_voucher(db, vid)
+    if row.status != "reviewed":
+        raise ValueError(f"凭证状态 {row.status} 不可反审核，仅已审核可反审（已过账请先反审过账）")
+    row.status = "draft"
+    row.reviewed_by = ""
+    row.reviewed_at = None
+    db.flush()
+    return row
+
+
 def post_voucher(db: Session, vid: int, *, user: str) -> GlVoucher:
     row, lines = get_voucher(db, vid)
     if row.status != "reviewed":
@@ -268,6 +280,29 @@ def post_voucher(db: Session, vid: int, *, user: str) -> GlVoucher:
     row.status = "posted"
     row.posted_by = user
     row.posted_at = _now()
+    db.flush()
+    return row
+
+
+def reverse_voucher(db: Session, vid: int, *, user: str) -> GlVoucher:
+    """反审过账：按分录反向回滚科目余额，凭证回已审核。关账期间不可反审。"""
+    row, lines = get_voucher(db, vid)
+    if row.status != "posted":
+        raise ValueError(f"凭证状态 {row.status} 不可反审，仅已过账可反审")
+    p = db.query(GlPeriod).filter(GlPeriod.period == row.period).first()
+    if p and p.status == "closed":
+        raise ValueError("期间已关账，不能反审过账")
+    for ln in lines:
+        acc = db.query(GlAccount).filter(GlAccount.code == ln.account_code).first()
+        if not acc:
+            raise ValueError(f"科目 {ln.account_code} 不存在")
+        delta = float(ln.debit or 0) - float(ln.credit or 0)
+        if acc.balance_dir == "credit":
+            delta = -delta
+        acc.balance = round(float(acc.balance or 0) - delta, 4)
+    row.status = "reviewed"
+    row.posted_by = ""
+    row.posted_at = None
     db.flush()
     return row
 

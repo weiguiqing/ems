@@ -18,8 +18,13 @@
         size="small"
         placeholder="发货单/出库单/订单"
         style="width: 200px"
-        @keyup.enter="load"
+        @keyup.enter="onSearch"
+        @clear="onClearSearch"
       />
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
+      <el-button size="small" @click="onSearch">查询</el-button>
       <el-button size="small" @click="load">刷新</el-button>
     </template>
 
@@ -30,7 +35,7 @@
         <el-table-column prop="customer_name" label="客户" width="140" show-overflow-tooltip />
         <el-table-column prop="material_code" label="料号" min-width="120" show-overflow-tooltip />
         <el-table-column prop="qty" label="数量" width="80" align="right" />
-        <el-table-column label="操作" width="110">
+        <el-table-column v-if="canOps" label="操作" width="110">
           <template #default="{ row }">
             <el-button link type="primary" @click="onCreate(row)">生成发货单</el-button>
           </template>
@@ -47,26 +52,27 @@
       highlight-current-row
       @row-click="openDoc"
     >
-      <el-table-column prop="delivery_no" label="发货单号" width="150" />
-      <el-table-column prop="issue_no" label="出库单" width="140" />
-      <el-table-column prop="so_no" label="销售订单" width="140" />
-      <el-table-column prop="customer_name" label="客户" width="120" show-overflow-tooltip />
-      <el-table-column prop="ship_date" label="发货日" width="110" />
-      <el-table-column prop="carrier" label="承运" width="100" show-overflow-tooltip />
-      <el-table-column prop="tracking_no" label="运单号" width="120" show-overflow-tooltip />
-      <el-table-column prop="status" label="状态" width="90">
+      <el-table-column
+        v-for="col in visibleCols"
+        :key="col.key"
+        :prop="col.prop"
+        :label="col.label"
+        v-bind="colSizeProps(col.key, col.width)"
+        :fixed="colFixed(col.key)"
+        :align="col.align || 'left'"
+        :show-overflow-tooltip="col.tooltip"
+      >
         <template #default="{ row }">
-          <el-tag :type="statusTag(row.status)" size="small" effect="plain">
+          <el-tag v-if="col.key === 'status'" :type="statusTag(row.status)" size="small" effect="plain">
             {{ statusLabel(row.status) }}
           </el-tag>
+          <span v-else-if="col.key === 'lines_summary'">
+            {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') }}
+          </span>
+          <span v-else>{{ col.prop ? row[col.prop as keyof DeliveryNote] : '' }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="行摘要" min-width="140" show-overflow-tooltip>
-        <template #default="{ row }">
-          {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') }}
-        </template>
-      </el-table-column>
-      <el-table-column label="操作" width="72">
+      <el-table-column v-if="canOps" label="操作" width="72">
         <template #default="{ row }">
           <el-button link type="primary" @click.stop="openDoc(row)">打开</el-button>
         </template>
@@ -74,6 +80,17 @@
     </el-table>
 
     <template #extra>
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
     <el-drawer v-model="drawerOpen" :title="drawerTitle" size="720px" destroy-on-close>
       <template v-if="current">
         <el-form label-width="80px" size="small">
@@ -108,14 +125,14 @@
         </el-table>
         <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap">
           <el-button v-if="isDraft" type="primary" :loading="saving" @click="onSave">保存单据</el-button>
-          <el-button v-if="isDraft" type="success" :loading="acting === current.id" @click="onConfirm(current)">
+          <el-button v-if="(isDraft) && canAudit" type="success" :loading="acting === current.id" @click="onConfirm(current)">
             审核
           </el-button>
-          <el-button v-if="current.status === 'confirmed'" type="warning" :loading="acting === `rev-${current.id}`" @click="onReverse(current)">
+          <el-button v-if="(current.status === 'confirmed') && canUnaudit" type="warning" :loading="acting === `rev-${current.id}`" @click="onReverse(current)">
             反审
           </el-button>
           <el-button v-if="isDraft" type="danger" plain :loading="voiding" @click="onVoid">作废</el-button>
-          <el-button @click="exportDoc">导出</el-button>
+          <el-button v-if="canExport" @click="exportDoc">导出</el-button>
           <el-button @click="onPrint(current)">打印预览</el-button>
         </div>
       </template>
@@ -132,11 +149,15 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import ShipFlowShell from '@/components/shipping/ShipFlowShell.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+import { useTableLayout } from '@/composables/useTableLayout'
 import {
   approveDelivery,
   reverseDelivery,
@@ -150,6 +171,56 @@ import {
   type DeliveryNote,
 } from '@/api/shipping'
 import { downloadExcel } from '@/utils/exportExcel'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('ship-delivery')
+
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'delivery_no', label: '发货单号', prop: 'delivery_no', width: 150 },
+  { key: 'issue_no', label: '出库单', prop: 'issue_no', width: 140 },
+  { key: 'so_no', label: '销售订单', prop: 'so_no', width: 140 },
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 120, tooltip: true },
+  { key: 'ship_date', label: '发货日', prop: 'ship_date', width: 110 },
+  { key: 'carrier', label: '承运', prop: 'carrier', width: 100, tooltip: true },
+  { key: 'tracking_no', label: '运单号', prop: 'tracking_no', width: 120, tooltip: true },
+  { key: 'status', label: '状态', width: 90 },
+  { key: 'lines_summary', label: '行摘要', width: 140, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'shipping.delivery-note',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -161,7 +232,11 @@ const loading = ref(false)
 const acting = ref<number | string>('')
 const saving = ref(false)
 const voiding = ref(false)
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id', 'create'],
+    seedFromSoId: true,
+  })
 const rows = ref<DeliveryNote[]>([])
 const ready = ref<
   Array<{
@@ -309,8 +384,21 @@ async function maybeOfferCreateFromReady() {
   }
 }
 
-async function load() {
-  loading.value = true
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const [list, wait] = await Promise.all([fetchDeliveries(), fetchDeliveryReady()])
     rows.value = list.items || []
@@ -320,7 +408,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -344,16 +432,12 @@ async function onCreate(row: { issue_id: number }) {
     ElMessage.success(`已建发货单 ${d.delivery_no}（草稿），请填写并保存`)
     await load()
     await openDoc(d)
-    try {
-      await ElMessageBox.confirm('发货单已生成。下一步：确认发货→应收。', '下一步', {
-        type: 'success',
-        confirmButtonText: '确认发货',
-        cancelButtonText: '稍后填写',
-      })
-      await onConfirm(d)
-    } catch {
-      /* 稍后填写 */
-    }
+    await offerNextStep(router, {
+      message: '发货单已生成。下一步：确认发货→应收。',
+      primary: { label: '确认发货', run: () => onConfirm(d) },
+      laterText: '稍后填写',
+      type: 'success',
+    })
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')
   }
@@ -408,16 +492,13 @@ async function onConfirm(row: DeliveryNote) {
     current.value = doc
     fillForm(doc)
     await load()
-    try {
-      await ElMessageBox.confirm('发货已确认。下一步：财务对账关账。', '下一步', {
-        type: 'success',
-        confirmButtonText: '去对账',
-        cancelButtonText: '稍后',
-      })
-      onRecon(doc)
-    } catch {
-      /* 稍后 */
-    }
+    await offerNextStep(router, {
+      ...NextStepPresets.afterDeliveryConfirmed({
+        q: doc.so_no || doc.delivery_no || undefined,
+        so_id: doc.so_id || routeSoId.value || null,
+      }),
+      primary: { label: '去财务对账', run: () => onRecon(doc) },
+    })
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')
   } finally {
@@ -513,8 +594,9 @@ watch(
 
 watch(
   () => [route.query.q, route.query.so_id, route.query.create],
-  ([qv]) => {
-    if (qv != null) q.value = String(qv)
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
     offeredCreateFromReady = false
     void load()
   },

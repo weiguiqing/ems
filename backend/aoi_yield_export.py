@@ -158,6 +158,23 @@ def format_aoi_defect_pairs(remark: str = "") -> str:
     return "；".join(parts)
 
 
+def format_aoi_defect_items(remark: str = "") -> list[dict[str, str]]:
+    """机台 remark → [{refdes, part_type, phenomenon}, ...]。"""
+    tokens = parse_aoi_defect_tokens(remark)
+    if not tokens:
+        return []
+    items: list[dict[str, str]] = []
+    for kind, ref in tokens:
+        items.append(
+            {
+                "refdes": (ref or "").strip(),
+                "part_type": "",
+                "phenomenon": (kind or "").strip(),
+            }
+        )
+    return items
+
+
 def format_aoi_defect_refdes(remark: str = "") -> str:
     """机台 remark → 不良位号列表，如「U105,U103,Q129」。"""
     tokens = parse_aoi_defect_tokens(remark)

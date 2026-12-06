@@ -67,10 +67,38 @@
           <el-button v-if="isMobile" text class="kgw-menu-btn" @click="drawerOpen = true">菜单</el-button>
           <div class="kgw-company">惠州市景立创科技有限公司</div>
           <div class="kgw-top-right">
+            <el-badge :value="todoCount" :hidden="todoCount <= 0" :max="99" class="kgw-todo-badge">
+              <el-button text class="kgw-todo-btn" title="我的待办" @click="openTodoDrawer">
+                <span class="kgw-bell" aria-hidden="true" v-html="bellSvg" />
+                <span class="kgw-todo-label">待办</span>
+              </el-button>
+            </el-badge>
             <span class="kgw-user">{{ userLabel }}</span>
+            <el-button plain size="small" @click="onChangePassword">修改密码</el-button>
             <el-button type="danger" plain size="small" @click="onLogout">退出</el-button>
           </div>
         </div>
+        <el-drawer v-model="todoDrawerOpen" title="我的待办" size="380px" append-to-body>
+          <div v-loading="todoLoading" class="kgw-todo-list">
+            <div v-if="!todoLoading && !todoItems.length" class="kgw-todo-empty">暂无待办</div>
+            <div v-for="t in todoItems" :key="t.id" class="kgw-todo-item">
+              <button type="button" class="kgw-todo-main" @click="onOpenTodo(t)">
+                <div class="kgw-todo-title">{{ t.title }}</div>
+                <div v-if="t.summary" class="kgw-todo-summary">{{ t.summary }}</div>
+                <div class="kgw-todo-hint">点击前往处理（不会自动消除）</div>
+              </button>
+              <el-button
+                v-if="canManualAck(t)"
+                link
+                size="small"
+                class="kgw-todo-ack"
+                @click.stop="onAckTodo(t)"
+              >
+                标已读
+              </el-button>
+            </div>
+          </div>
+        </el-drawer>
         <div class="kgw-tabs">
           <button type="button" class="kgw-tab-nav" title="刷新" @click="reloadPage">↻</button>
           <div class="kgw-tab-list">
@@ -101,9 +129,11 @@
       </header>
 
       <el-main class="kgw-content">
+        <NextStepBar />
         <router-view v-slot="{ Component, route: r }">
-          <keep-alive :max="12">
-            <component :is="Component" :key="pageInstanceKey(r.path)" />
+          <!-- 已打开页签全部保活：max 随页签数增长，避免切回被挤掉重挂载 -->
+          <keep-alive :max="keepAliveMax">
+            <component :is="Component" :key="pageInstanceKey(r.fullPath)" />
           </keep-alive>
         </router-view>
       </el-main>
@@ -117,10 +147,12 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
-import { useTabsStore } from '@/stores/tabs'
-import { canAccessMenu, filterMenu, findMenuByPath, findTopByPath, menuTree, type MenuItem } from '@/menu'
-import { emitEmsDataChanged, startEmsLiveReload } from '@/composables/useEmsDataSync'
+import { tabIdentity, useTabsStore } from '@/stores/tabs'
+import { canAccessMenu, filterMenu, findTopByPath, menuTree, type MenuItem } from '@/menu'
+import { emitEmsDataChanged, startEmsLiveReload, useEmsDataSync } from '@/composables/useEmsDataSync'
+import { ackTodo, fetchMyTodos, fetchTodoCount, type SysTodoItem } from '@/api/todos'
 import logoUrl from '@/assets/logo.png'
+import NextStepBar from '@/components/NextStepBar.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -129,13 +161,106 @@ const tabs = useTabsStore()
 
 const drawerOpen = ref(false)
 const isMobile = ref(false)
-const subOpen = ref(true)
+/** 二级菜单默认折叠，记住用户上次选择；宽表页更宽 */
+const SUB_OPEN_KEY = 'ems.subOpen'
+const subOpen = ref(
+  (() => {
+    try {
+      const v = localStorage.getItem(SUB_OPEN_KEY)
+      if (v === '1') return true
+      if (v === '0') return false
+    } catch {
+      /* ignore */
+    }
+    return false
+  })(),
+)
+watch(subOpen, (v) => {
+  try {
+    localStorage.setItem(SUB_OPEN_KEY, v ? '1' : '0')
+  } catch {
+    /* ignore */
+  }
+})
 const activeTopKey = ref('flow-biz')
-/** 标签栏刷新： bump 后重挂载当前页，保证一定重新拉数 */
+/** 关页签后再打开：bump 换新实例；标签「刷新」不 bump，避免分页回到第 1 页 */
 const pageReloadSeq = reactive<Record<string, number>>({})
+/** 缓存容量 ≥ 当前打开页签，关闭页签后再多留余量防抖 */
+const keepAliveMax = computed(() => Math.max(64, (tabs.list?.length || 0) + 16))
 
-function pageInstanceKey(path: string) {
-  return `${path}::${pageReloadSeq[path] || 0}`
+const todoCount = ref(0)
+const todoDrawerOpen = ref(false)
+const todoLoading = ref(false)
+const todoItems = ref<SysTodoItem[]>([])
+const bellSvg =
+  `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 9a6 6 0 0112 0c0 7 3 7 3 7H3s3 0 3-7"/><path d="M10 19a2 2 0 004 0"/></svg>`
+
+async function refreshTodoCount() {
+  if (!auth.user) {
+    todoCount.value = 0
+    return
+  }
+  try {
+    const res = await fetchTodoCount()
+    todoCount.value = Number(res.count || 0)
+  } catch {
+    /* 未登录/重启中忽略 */
+  }
+}
+
+async function openTodoDrawer() {
+  todoDrawerOpen.value = true
+  todoLoading.value = true
+  try {
+    const res = await fetchMyTodos('unread', 50)
+    todoItems.value = res.items || []
+    todoCount.value = todoItems.value.length
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '待办加载失败')
+  } finally {
+    todoLoading.value = false
+  }
+}
+
+const noManualAck = new Set(['shop_supp_l1', 'shop_supp_l2', 'shop_supp_reject'])
+function canManualAck(t: SysTodoItem) {
+  return !noManualAck.has((t.biz_type || '').trim())
+}
+
+async function onOpenTodo(t: SysTodoItem) {
+  const path = (t.path || '').trim() || '/home'
+  todoDrawerOpen.value = false
+  const title = t.title || '待办'
+  tabs.openTab(path.split('?')[0], title)
+  await router.push(path)
+  void refreshTodoCount()
+}
+
+async function onAckTodo(t: SysTodoItem) {
+  try {
+    await ackTodo(t.id)
+    todoItems.value = todoItems.value.filter((x) => x.id !== t.id)
+    todoCount.value = Math.max(0, todoItems.value.length)
+    ElMessage.success('已标为已读')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '标已读失败')
+  }
+}
+
+// 只响应用户主动点标签刷新；不做全站自动刷
+useEmsDataSync(
+  (detail) => {
+    const force = !!detail.force || detail.source === 'tab-refresh'
+    if (!force) return
+    void refreshTodoCount()
+  },
+  undefined,
+  { debounceMs: 400, whenActive: false },
+)
+
+function pageInstanceKey(fullPath: string) {
+  const id = tabIdentity(fullPath)
+  return `${id}::${pageReloadSeq[id] || pageReloadSeq[id.split('?')[0]] || 0}`
 }
 
 function syncMobile() {
@@ -176,6 +301,7 @@ function iconSvg(name?: string | object) {
     agent: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="8" r="3"/><path d="M5 20c1.5-3.5 4-5 7-5s5.5 1.5 7 5"/><path d="M19 4l1.5 1.5L19 7M5 4L3.5 5.5 5 7"/></svg>`,
     stock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="7" height="7"/><rect x="13" y="4" width="7" height="7"/><rect x="4" y="13" width="7" height="7"/><rect x="13" y="13" width="7" height="7"/></svg>`,
     produce: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 8h14M5 12h14M5 16h10"/></svg>`,
+    board: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/><path d="M9 10v10M15 10v10"/></svg>`,
     track: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 12h10"/><path d="M14 8l4 4-4 4"/><circle cx="6" cy="12" r="2"/></svg>`,
     quality: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>`,
     hr: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.2"/><path d="M3.5 19c1.2-3 3.2-4.5 5.5-4.5S13.3 16 14.5 19"/><path d="M15 14.2c1.5.2 2.9 1.2 3.8 3.3"/></svg>`,
@@ -201,7 +327,6 @@ function onSelectTop(m: MenuItem) {
   activeTopKey.value = m.key
   subOpen.value = true
   if (isMobile.value) drawerOpen.value = true
-  // 仅一个子页时直接打开
   const kids = (m.children || []).filter((c) => !c.menuHidden && canAccessMenu(c, auth.user))
   if (kids.length === 1 && kids[0].path) {
     openPage(kids[0])
@@ -248,7 +373,14 @@ function activateTab(path: string) {
   router.push(path)
 }
 
+function bumpClosedPath(path: string) {
+  const id = tabIdentity(path)
+  // 关闭后 bump：再打开同路径时挂新实例，旧 vnode 由 keep-alive LRU 回收
+  pageReloadSeq[id] = (pageReloadSeq[id] || 0) + 1
+}
+
 function closeOne(path: string) {
+  bumpClosedPath(path)
   const next = tabs.closeTab(path)
   if (next) router.push(next)
 }
@@ -256,11 +388,17 @@ function closeOne(path: string) {
 function onTabCommand(cmd: string) {
   if (cmd === 'refresh') reloadPage()
   else if (cmd === 'close') {
-    const next = tabs.closeTab(tabs.activePath)
-    if (next) router.push(next)
+    closeOne(tabs.activePath)
   } else if (cmd === 'others') {
-    tabs.closeOthers(tabs.activePath)
+    const keep = tabs.activePath
+    for (const t of tabs.list) {
+      if (t.path !== '/home' && t.path !== keep) bumpClosedPath(t.path)
+    }
+    tabs.closeOthers(keep)
   } else if (cmd === 'all') {
+    for (const t of tabs.list) {
+      if (t.path !== '/home') bumpClosedPath(t.path)
+    }
     tabs.closeAll()
     router.push('/home')
   }
@@ -271,8 +409,7 @@ function onTabCtx(_path: string, _e: MouseEvent) {
 }
 
 function reloadPage() {
-  const path = route.path
-  pageReloadSeq[path] = (pageReloadSeq[path] || 0) + 1
+  // 只通知当前页重拉数据，不销毁 keep-alive 实例（否则 page/筛选会丢、分页回到第 1 页）
   emitEmsDataChanged({ source: 'tab-refresh', force: true })
   ElMessage.success('已刷新')
 }
@@ -297,9 +434,14 @@ function syncFromRoute() {
   if (p === '/home') {
     tabs.openTab('/home', '首页')
   } else {
-    tabs.openTab(p, title)
+    // 带业务 query 的 fullPath，使 PCBA半成品仓/整机成品仓等可并存页签
+    tabs.openTab(hit?.path || route.fullPath, title)
   }
   if (top) activeTopKey.value = top.key
+}
+
+function onChangePassword() {
+  void router.push({ name: 'change-password' })
 }
 
 function onLogout() {
@@ -315,7 +457,7 @@ onMounted(() => {
   syncMobile()
   window.addEventListener('resize', syncMobile)
   liveStop.value = startEmsLiveReload()
-  // 首屏空闲时预热常用模块 chunk
+  void refreshTodoCount()
   const warm = () => {
     for (const p of [
       '/home',
@@ -340,3 +482,78 @@ onUnmounted(() => {
   liveStop.value = null
 })
 </script>
+
+<style scoped>
+.kgw-todo-badge {
+  margin-right: 2px;
+}
+.kgw-todo-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  color: #334155;
+}
+.kgw-bell {
+  display: inline-flex;
+  line-height: 1;
+}
+.kgw-todo-label {
+  font-size: 13px;
+}
+.kgw-todo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 120px;
+}
+.kgw-todo-empty {
+  color: #94a3b8;
+  font-size: 13px;
+  padding: 24px 8px;
+  text-align: center;
+}
+.kgw-todo-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: left;
+  border: 1px solid #e2e8f0;
+  background: #fff;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.kgw-todo-item:hover {
+  border-color: #93c5fd;
+  background: #f8fbff;
+}
+.kgw-todo-main {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+.kgw-todo-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #0f172a;
+}
+.kgw-todo-summary {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #64748b;
+  line-height: 1.4;
+}
+.kgw-todo-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #94a3b8;
+}
+.kgw-todo-ack {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+</style>

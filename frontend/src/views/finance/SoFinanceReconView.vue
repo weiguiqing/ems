@@ -1,52 +1,59 @@
 <template>
-  <div class="erp-content">
-    <div class="erp-page-card">
-      <div class="erp-page-toolbar">
-        <div>
-          <h2 style="margin: 0; font-size: 18px">核算对账</h2>
-          <p style="margin: 4px 0 0; color: var(--erp-text-muted); font-size: 13px">
-            按销售订单勾稽出货、应收、退货与收款，核销后关账
-          </p>
-        </div>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
-          <el-input v-model="soNo" clearable placeholder="销售单号" style="width: 180px" @keyup.enter="load" />
-          <el-button :loading="loading" type="primary" @click="load">查询</el-button>
-          <el-button
-            :loading="settling"
-            :disabled="!hub || hub.hub_status === 'closed' || (hub.summary?.ar_open || 0) <= 0"
-            @click="onSettle"
-          >
-            一键收款核销
-          </el-button>
-          <el-button
-            type="success"
-            :loading="closing"
-            :disabled="!hub || hub.hub_status !== 'ready'"
-            @click="onClose"
-          >
-            对账关账
-          </el-button>
-        </div>
-      </div>
-      <div class="erp-page-body">
+  <div class="erp-content erp-content--flush">
+    <KgwListPage :loading="loading" :total="readyShown.length" :show-search="false" @refresh="load">
+      <template #actions>
+        <span class="recon-title" title="按销售订单勾稽出货、应收、退货与收款，核销后关账">核算对账</span>
+        <el-button size="small" :loading="loading" @click="load">刷新</el-button>
+        <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+          列设置
+        </el-button>
+        <el-button
+          size="small"
+          :loading="settling"
+          :disabled="!hub || hub.hub_status === 'closed' || (hub.summary?.ar_open || 0) <= 0"
+          @click="onSettle"
+        >
+          一键收款核销
+        </el-button>
+        <el-button
+          size="small"
+          type="success"
+          :loading="closing"
+          :disabled="!hub || hub.hub_status !== 'ready'"
+          @click="onClose"
+        >
+          对账关账
+        </el-button>
+      </template>
+      <template #filters>
+        <el-input v-model="soNo" clearable size="small" placeholder="销售单号" style="width: 180px" @keyup.enter="load" />
+        <el-button size="small" type="primary" plain :loading="loading" @click="load">查询</el-button>
         <FlowBacklink v-if="routeSoId || hub?.so_id" :so-id="routeSoId || hub?.so_id" :so-no="soNo || hub?.so_no" />
-        <div v-if="readyShown.length" style="margin-bottom: 12px">
-          <div style="margin-bottom: 6px; font-size: 13px">待对账 {{ readyShown.length }}</div>
-          <el-table :data="readyShown" border size="small" max-height="220">
-            <el-table-column prop="so_no" label="订单" width="150" />
-            <el-table-column prop="customer_name" label="客户" min-width="140" />
-            <el-table-column prop="delivery_no" label="发货单" width="150" />
-            <el-table-column prop="ar_amount" label="应收" width="90" />
-            <el-table-column prop="ar_open" label="未收" width="90" />
-            <el-table-column prop="hub_status_label" label="状态" width="100" />
-            <el-table-column label="操作" width="80">
+      </template>
+
+      <div class="recon-stack">
+        <div v-if="readyShown.length" class="recon-ready">
+          <div class="recon-ready-title">待对账 {{ readyShown.length }}</div>
+          <el-table :data="readyShown" border size="small" height="100%">
+            <el-table-column
+              v-for="col in visibleCols"
+              :key="col.key"
+              :prop="col.prop"
+              :label="col.label"
+              v-bind="colSizeProps(col.key, col.width)"
+              :fixed="colFixed(col.key)"
+              :align="col.align || 'left'"
+              :show-overflow-tooltip="col.tooltip"
+            />
+            <el-table-column v-if="canOps" label="操作" width="80">
               <template #default="{ row }">
                 <el-button link type="primary" @click="openSo(row.so_no)">打开</el-button>
               </template>
             </el-table-column>
           </el-table>
         </div>
-        <div v-if="hub" class="summary">
+        <div v-if="hub" class="recon-hub">
+        <div class="summary">
           <el-tag :type="hubTag(hub.hub_status)" size="large">{{ hub.hub_status_label }}</el-tag>
           <el-tag>{{ hub.so_no }} · {{ hub.customer_name || '—' }} · SO={{ hub.so_status }}</el-tag>
           <el-tag>订单额 {{ hub.summary.order_amount }}</el-tag>
@@ -99,24 +106,83 @@
           <el-table-column prop="flow_doc_no" label="回流单据" width="150" />
           <el-table-column prop="status" label="状态" width="100" />
         </el-table>
-
+        </div>
         <el-empty
           v-if="!loading && !hub && !readyShown.length"
           description="暂无待对账订单。发货确认后会出现在此；也可输入销售单号查询。"
           :image-size="72"
         />
       </div>
-    </div>
+      <TableLayoutDialog
+        v-model="layoutDialogOpen"
+        :order="layoutOrder"
+        :widths="layoutWidths"
+        :visible="layoutVisible"
+        :frozen="layoutFrozen"
+        :order-labels="ORDER_LABELS"
+        :default-order="DEFAULT_ORDER"
+        :default-widths="DEFAULT_WIDTHS"
+        @apply="applyLayout"
+      />
+    </KgwListPage>
   </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { closeSoRecon, fetchReconReady, fetchSoRecon, settleSoRecon, type SoFinanceHub } from '@/api/soFinanceRecon'
+const { canOps } = usePagePerms('ship-so-recon')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'so_no', label: '订单', prop: 'so_no', width: 150 },
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 140 },
+  { key: 'delivery_no', label: '发货单', prop: 'delivery_no', width: 150 },
+  { key: 'ar_amount', label: '应收', prop: 'ar_amount', width: 90 },
+  { key: 'ar_open', label: '未收', prop: 'ar_open', width: 90 },
+  { key: 'hub_status_label', label: '状态', prop: 'hub_status_label', width: 100 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'finance.so-recon',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -203,7 +269,8 @@ function goReturn(row: { id: number; return_no: string }) {
   void router.push(parts.length ? `/aftersales/returns?${parts.join('&')}` : '/aftersales/returns')
 }
 
-async function load() {
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
   await loadReady()
   const no = soNo.value.trim()
   const sid = routeSoId.value
@@ -217,7 +284,7 @@ async function load() {
     }
     return
   }
-  loading.value = true
+  if (!quiet) loading.value = true
   try {
     hub.value = await fetchSoRecon({ so_no: no || undefined, so_id: sid })
     if (hub.value?.so_no && !soNo.value.trim()) soNo.value = hub.value.so_no
@@ -239,11 +306,20 @@ async function load() {
     hub.value = null
     ElMessage.error(e instanceof Error ? e.message : '查询失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
 async function onSettle() {
+  try {
+    await ElMessageBox.confirm(
+      `对销售单 ${soNo.value.trim()} 一键收款核销？将生成收款并核销应收。`,
+      '收款核销',
+      { type: 'warning', confirmButtonText: '确认核销', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
   settling.value = true
   try {
     const r = await settleSoRecon(soNo.value.trim())
@@ -270,6 +346,15 @@ async function onSettle() {
 }
 
 async function onClose() {
+  try {
+    await ElMessageBox.confirm(
+      `对销售单 ${soNo.value.trim()} 对账关账？关账后订单状态变为已关闭。`,
+      '对账关账',
+      { type: 'warning', confirmButtonText: '确认关账', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
   closing.value = true
   try {
     const r = await closeSoRecon(soNo.value.trim())
@@ -315,11 +400,45 @@ usePageReload(load)
 </script>
 
 <style scoped>
+.recon-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: 8px;
+  white-space: nowrap;
+}
+.recon-stack {
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+.recon-ready {
+  flex: 1 1 auto;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+}
+.recon-stack:has(.recon-hub) .recon-ready {
+  flex: 0 1 280px;
+  max-height: 280px;
+}
+.recon-ready-title {
+  padding: 8px 10px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+}
+.recon-hub {
+  flex: 0 0 auto;
+  padding: 0 10px 12px;
+}
 .summary {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
-  margin-bottom: 8px;
+  margin: 8px 0;
 }
 </style>

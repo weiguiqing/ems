@@ -68,13 +68,28 @@ def _parse_actions(raw: Optional[str]) -> dict[str, list[str]]:
 
 
 def _dump_role_perms(page_keys: Optional[list[str]], page_actions: Optional[dict[str, list[str]]]) -> Optional[str]:
-    from module_perm_service import FULL_ACTIONS, serialize_perm_matrix
+    """只持久化显式勾选（含旧 key 1:1 规范化），禁止把 PAGE_ALIASES 展开结果写回。"""
+    from module_perm_service import (
+        FULL_ACTIONS,
+        canonicalize_page_key,
+        filter_auth_matrix,
+        serialize_perm_matrix,
+    )
 
     if page_actions is not None:
-        blob = serialize_perm_matrix(page_actions)
+        cleaned = filter_auth_matrix(
+            {str(k): list(v or []) for k, v in (page_actions or {}).items()}
+        )
+        blob = serialize_perm_matrix(cleaned)
         return blob if json.loads(blob).get("actions") else None
     if page_keys is not None:
-        keys = [str(x).strip() for x in page_keys if str(x).strip()]
+        keys: list[str] = []
+        seen: set[str] = set()
+        for x in page_keys:
+            ck = canonicalize_page_key(str(x).strip())
+            if ck and ck not in seen:
+                seen.add(ck)
+                keys.append(ck)
         if not keys:
             return None
         return serialize_perm_matrix({k: list(FULL_ACTIONS) for k in keys})
@@ -478,6 +493,58 @@ def update_role(
     row.updated_at = _now()
     db.flush()
     return row
+
+
+def calibrate_org_roles_to_defaults(
+    db: Session,
+    *,
+    codes: Optional[list[str]] = None,
+    skip_codes: Optional[set[str]] = None,
+) -> list[dict[str, Any]]:
+    """将过宽 OrgRole 矩阵校准为 ROLE_DEFAULT_PAGES（显式页，不扩别名）。
+
+    默认跳过 admin/pmc（常人工加宽）；其余系统角色按模板重写。
+    """
+    from module_perm_service import (
+        FULL_ACTIONS,
+        ROLE_DEFAULT_PAGES,
+        serialize_perm_matrix,
+        pages_from_matrix,
+        parse_perm_blob,
+    )
+
+    skip = set(skip_codes or {"admin", "pmc"})
+    want = {c.strip().lower() for c in (codes or []) if str(c).strip()} or None
+    changed: list[dict[str, Any]] = []
+    for row in db.query(OrgRole).filter(OrgRole.is_active.is_(True)).all():
+        code = (row.code or "").strip().lower()
+        if not code or code in skip:
+            continue
+        if want is not None and code not in want:
+            continue
+        defaults = list(ROLE_DEFAULT_PAGES.get(code) or [])
+        if not defaults:
+            continue
+        before = pages_from_matrix(parse_perm_blob(row.page_keys))
+        blob = serialize_perm_matrix({k: list(FULL_ACTIONS) for k in defaults})
+        after = pages_from_matrix(parse_perm_blob(blob))
+        if set(before) == set(after):
+            continue
+        row.page_keys = blob
+        row.updated_at = _now()
+        changed.append(
+            {
+                "code": code,
+                "name": row.name or code,
+                "before_count": len(before),
+                "after_count": len(after),
+                "removed": sorted(set(before) - set(after)),
+                "added": sorted(set(after) - set(before)),
+            }
+        )
+    if changed:
+        db.flush()
+    return changed
 
 
 def delete_role(db: Session, role_id: int) -> None:

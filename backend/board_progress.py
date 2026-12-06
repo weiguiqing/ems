@@ -50,28 +50,79 @@ def _purchase_distinct_materials(db: Session, purchase_no: str) -> set[str]:
     return mats
 
 
-def _pick_stuck_by_waterline(enabled: list[dict], target: float) -> dict | None:
-    """按水位线取当前卡点：后面站已有过站时，前面未满站视为已过，避免误卡在首站。
+# 卡点证据：hard=机台硬门禁不可被后站跳过；manual=人工确认不推水位；soft=可被后站实过推过
+_HARD_GATE_STATIONS = frozenset(
+    {"smt", "smt_t", "smt_b", "pre_oven", "post_oven", "ict", "ate"}
+)
+_MANUAL_GATE_STATIONS = frozenset({"prep"})
 
-    - 有过站：卡在「最远已开工且未满」的站；该站已满则卡下一道未满站
-    - 全未开工：卡在第一道未满站（如 AOI）
+
+def _station_gate(station: str, *, kind: str = "") -> str:
+    """站 → gate：hard | manual | soft。"""
+    st = (station or "").strip().lower()
+    k = (kind or "").strip().lower()
+    if k == "manual" or st in _MANUAL_GATE_STATIONS:
+        return "manual"
+    if k in {"aoi", "pre_oven", "post_oven", "scan_ict", "ate"} or st in _HARD_GATE_STATIONS:
+        return "hard"
+    return "soft"
+
+
+def _pick_stuck_by_waterline(enabled: list[dict], target: float) -> dict | None:
+    """按水位线取当前卡点。
+
+    - 人工站（成型）有量不推水位，避免「成型确认」跳过前面的 SMT AOI
+    - 机台硬门禁（AOI/ICT/ATE）未满时不可被后面任意站跳过
+    - 软过站：后面已有实过（非人工）时，前面未满软站仍可视为已过，避免误卡首站
     """
     if not enabled:
         return None
     tgt = float(target or 0)
-    last_started = -1
+
+    def _incomplete(s: dict) -> bool:
+        return float(s.get("qty") or 0) + 1e-6 < tgt
+
+    def _gate_of(s: dict) -> str:
+        g = (s.get("gate") or "").strip().lower()
+        if g in {"hard", "manual", "soft"}:
+            return g
+        return _station_gate(str(s.get("station") or ""), kind=str(s.get("kind") or ""))
+
+    # 水位「已开工」只认非人工实过（机台/扫码）
+    last_push = -1
     for i, s in enumerate(enabled):
+        if _gate_of(s) == "manual":
+            continue
         if float(s.get("qty") or 0) > 1e-6:
-            last_started = i
-    if last_started >= 0:
-        cur = enabled[last_started]
-        if float(cur.get("qty") or 0) + 1e-6 < tgt:
-            return cur
-        for s in enabled[last_started + 1 :]:
-            if float(s.get("qty") or 0) + 1e-6 < tgt:
-                return s
+            last_push = i
+
+    candidate: dict | None = None
+    cand_idx = -1
+    if last_push >= 0:
+        cur = enabled[last_push]
+        if _incomplete(cur):
+            candidate, cand_idx = cur, last_push
+        else:
+            for j in range(last_push + 1, len(enabled)):
+                if _incomplete(enabled[j]):
+                    candidate, cand_idx = enabled[j], j
+                    break
+    else:
+        for j, s in enumerate(enabled):
+            if _incomplete(s):
+                candidate, cand_idx = s, j
+                break
+
+    if candidate is None:
         return None
-    return next((s for s in enabled if float(s.get("qty") or 0) + 1e-6 < tgt), None)
+
+    # 硬门禁：候选之前（含）若有未满硬站，卡在最早那一道
+    end = cand_idx if cand_idx >= 0 else len(enabled) - 1
+    for j in range(0, end + 1):
+        s = enabled[j]
+        if _gate_of(s) == "hard" and _incomplete(s):
+            return s
+    return candidate
 
 
 def _ship_stuck(db: Session, mo: ProductionOrder) -> tuple[str, str]:
@@ -199,10 +250,11 @@ def _ship_stuck(db: Session, mo: ProductionOrder) -> tuple[str, str]:
 
 # route_key, 显示名, 计数种类, 左边菜单 station
 _CHAIN = (
-    ("prep", "预加工", "scan", "prep"),
-    ("smt", "SMT-AOI", "aoi", "smt"),
+    ("prep", "成型", "manual", "prep"),
+    ("smt", "SMT AOI", "aoi", "smt"),
     ("insert", "插件", "scan", "plugin"),
-    ("pre_oven_aoi", "炉前AOI", "pre_oven", "pre_oven"),
+    ("pre_oven_aoi", "插件AOI", "pre_oven", "pre_oven"),
+    ("post_oven", "炉后AOI", "post_oven", "post_oven"),
     ("post_solder", "后焊", "scan", "post_solder"),
     ("test", "ICT", "scan_ict", "ict"),
     ("burn", "烧录", "scan", "burn"),
@@ -213,7 +265,6 @@ _CHAIN = (
 )
 
 _SCAN_STATION = {
-    "prep": "prep",
     "insert": "plugin",
     "post_solder": "post_solder",
     "burn": "burn",
@@ -228,9 +279,28 @@ def _enabled(steps: dict, key: str) -> bool:
         return bool(steps.get("test"))
     if key == "conformal":
         return bool((steps.get("conformal") or {}).get("enabled"))
+    if key == "pre_oven_aoi":
+        return bool(steps.get("pre_oven_aoi") or steps.get("pre_oven"))
+    if key == "post_oven":
+        return bool(steps.get("post_oven") or steps.get("post_oven_aoi"))
     if key == "post_solder":
         return bool(steps.get("post_solder") or steps.get("post_oven_label"))
     return bool(steps.get(key))
+
+
+def _looks_like_bogus_device_model(model: str) -> bool:
+    """机台常把时间戳/拼板号误写入 model_code，不能当正式料号拆分。"""
+    t = (model or "").strip()
+    if not t:
+        return True
+    # YYYYMMDDHHMMSS / 纯长数字时间戳
+    if t.isdigit() and len(t) >= 12:
+        return True
+    # 形如 20261114111406_1 的条码前缀
+    head = t.split("_", 1)[0]
+    if head.isdigit() and len(head) >= 12 and head.startswith("20"):
+        return True
+    return False
 
 
 def _sum_po(
@@ -239,6 +309,7 @@ def _sum_po(
     model: str,
     *,
     po_fallback: bool = False,
+    sibling_models: set[str] | None = None,
 ) -> int:
     """按采购单 + 机型合计设备板数。
 
@@ -247,6 +318,8 @@ def _sum_po(
     ``母单-3`` 等不会再并进母单。
     - 进度行有机型：优先同机型
     - po_fallback=True：机型对不上时改挂整单合计（采集机型解析偏差时进度仍能显示）
+    - sibling_models：同采购单下进度行料号集合；仅 1 个料号时按订单号整单挂
+      （AOI 程序名机型常与 ERP 料号两套编码，如 03020254 vs 40001-00024）
     - 进度行无机型且无 fallback：只计同样无机型的采集
     """
     from engineering_service import normalize_code
@@ -255,12 +328,21 @@ def _sum_po(
     if not pn or not counter:
         return 0
     mk = normalize_code(model)
+    siblings = {normalize_code(x) for x in (sibling_models or set()) if normalize_code(x)}
 
     def _po_match(p: str) -> bool:
         return bool(p) and (p or "").strip() == pn
 
     def _sum_po_all() -> int:
-        return sum(int(n or 0) for (p, _m), n in counter.items() if _po_match(p))
+        # 有的采集会同时写「按机型」与「整单空机型」两套键；回退整单时不能相加，否则 3+3=6
+        model_sum = sum(
+            int(n or 0)
+            for (p, m), n in counter.items()
+            if _po_match(p) and (m or "").strip()
+        )
+        if model_sum:
+            return model_sum
+        return int(counter.get((pn, ""), 0) or 0)
 
     if mk:
         n = sum(
@@ -271,14 +353,12 @@ def _sum_po(
         if n > 0:
             return n
         if po_fallback:
-            # 该单已有按料号拆开的计数时，不再整单兜底（避免一单多机型两行同数）
-            has_model_splits = any(
-                _po_match(p) and (m or "").strip() for (p, m) in counter.keys()
-            )
-            if has_model_splits:
-                return 0
-            # 仅用整单合计键，避免 (pn,model)+(pn,"") 重复累加
-            return int(counter.get((pn, ""), 0) or 0)
+            # 同单只有一个进度料号：按订单号整单挂（用户规则）
+            if len(siblings) <= 1:
+                return _sum_po_all()
+            # 多料号：机型对不上时绝不整单回退，否则会出现三行同挂 349、远超行数量
+            # （AOI 程序名/时间戳机型被滤空后，旧逻辑仍 _sum_po_all 导致串行）
+            return 0
         return 0
     if po_fallback:
         return int(counter.get((pn, ""), 0) or 0) or _sum_po_all()
@@ -289,16 +369,216 @@ def _sum_po(
     )
 
 
-def _merge_manual_scans(out: dict[str, int], bucket: dict[str, int]) -> None:
-    """手工扫码并进测试机计数。smt 记到 aoi，其余同名工序相加，避免盖掉机台数量。"""
-    onto = {"smt": "aoi", "pre_oven": "pre_oven", "ict": "ict", "ate": "ate"}
-    for key, num in bucket.items():
+def _merge_manual_scans(
+    out: dict[str, int],
+    bucket: dict[str, int],
+    *,
+    extras: dict[str, int] | None = None,
+) -> None:
+    """手工扫码并进测试机计数。smt→aoi 等只加「机台没有的条码」，避免双计。"""
+    onto = {
+        "smt": "aoi",
+        "pre_oven": "pre_oven",
+        "ict": "ict",
+        "ate": "ate",
+        "assy_fct": "assy_fct",
+    }
+    use = extras if extras is not None else bucket
+    for key, num in (use or {}).items():
+        if key not in onto and extras is not None:
+            continue
         n = int(num or 0)
         dest = onto.get(key)
         if dest:
             out[dest] = int(out.get(dest) or 0) + n
-        else:
+        elif extras is None:
             out[key] = n
+    # 非设备工序仍用全量 bucket（插件/后焊等）
+    if extras is not None and bucket:
+        for key, num in bucket.items():
+            if key in onto:
+                continue
+            out[key] = int(num or 0)
+
+
+def _manual_device_extras_by_purchase_model(
+    db: Session, purchase_nos: list[str]
+) -> dict[tuple[str, str], dict[str, int]]:
+    """工序人工扫码里、对应机台表尚无该条码的数量。
+
+    例：机台 AOI 已有 56，其中 2 片又人工扫了 W07 → 订单进度应仍为 56，不是 58。
+    smt_t / smt_b：按面与机台该面去重后补进 AOI-T / AOI-B。
+    """
+    from barcode_print_service import barcode_in_bind_ranges, load_bind_ranges_by_purchase
+    from device_board_archive import classify_aoi_tb_side
+    from engineering_service import normalize_code
+    from models import AoiBoardResult, IctBoardResult, ProcessScanRecord
+    from process_scan_service import _count_station_key
+    from sqlalchemy import bindparam, func, text
+
+    out: dict[tuple[str, str], dict[str, int]] = {}
+    pns = [p for p in {(p or "").strip() for p in purchase_nos} if p]
+    if not pns:
+        return out
+    # ATE：有正式打印区间时，人工扫码也只认区间内条码，避免旧批次/错挂抬进度
+    ate_ranges_by_pn = load_bind_ranges_by_purchase(db, pns)
+
+    rows = (
+        db.query(
+            ProcessScanRecord.purchase_no,
+            ProcessScanRecord.model_code,
+            ProcessScanRecord.station,
+            ProcessScanRecord.barcode,
+        )
+        .filter(ProcessScanRecord.purchase_no.in_(pns))
+        .all()
+    )
+    # 只查本批人工扫过的条码是否已在机台表，避免全表扫
+    codes = sorted({(b or "").strip().upper() for _pn, _m, _st, b in rows if (b or "").strip()})
+    device_codes: dict[str, set[str]] = {
+        "smt": set(),
+        "smt_t": set(),
+        "smt_b": set(),
+        "ict": set(),
+        "pre_oven": set(),
+        "post_oven": set(),
+        "ate": set(),
+        "assy_fct": set(),
+    }
+    try:
+        from ate_sync import _finished_purchase_nos
+
+        finished_pns = _finished_purchase_nos(db, pns)
+    except Exception:
+        finished_pns = set()
+
+    def _add_archive(table: str, bucket: str, chunk: list[str]) -> None:
+        try:
+            stmt = text(
+                f"SELECT upper(trim(barcode)) FROM {table} WHERE upper(trim(barcode)) IN :cs"
+            ).bindparams(bindparam("cs", expanding=True))
+            for (bc,) in db.execute(stmt, {"cs": chunk}):
+                if bc:
+                    device_codes[bucket].add(bc)
+        except Exception:
+            pass
+
+    def _add_aoi_sides(table: str, chunk: list[str]) -> None:
+        try:
+            stmt = text(
+                f"SELECT upper(trim(barcode)), side FROM {table} "
+                f"WHERE upper(trim(barcode)) IN :cs"
+            ).bindparams(bindparam("cs", expanding=True))
+            for bc, side in db.execute(stmt, {"cs": chunk}):
+                if not bc:
+                    continue
+                device_codes["smt"].add(bc)
+                tb = classify_aoi_tb_side(side) or "T"
+                if tb == "B":
+                    device_codes["smt_b"].add(bc)
+                else:
+                    device_codes["smt_t"].add(bc)
+        except Exception:
+            pass
+
+    if codes:
+        for i in range(0, len(codes), 500):
+            chunk = codes[i : i + 500]
+            for bc, side in (
+                db.query(
+                    func.upper(func.trim(AoiBoardResult.barcode)),
+                    AoiBoardResult.side,
+                )
+                .filter(func.upper(func.trim(AoiBoardResult.barcode)).in_(chunk))
+                .all()
+            ):
+                if not bc:
+                    continue
+                device_codes["smt"].add(bc)
+                tb = classify_aoi_tb_side(side) or "T"
+                if tb == "B":
+                    device_codes["smt_b"].add(bc)
+                else:
+                    device_codes["smt_t"].add(bc)
+            _add_aoi_sides("aoi_board_results_archive", chunk)
+            for (bc,) in (
+                db.query(func.upper(func.trim(IctBoardResult.barcode)))
+                .filter(func.upper(func.trim(IctBoardResult.barcode)).in_(chunk))
+                .all()
+            ):
+                if bc:
+                    device_codes["ict"].add(bc)
+            _add_archive("ict_board_results_archive", "ict", chunk)
+            try:
+                from models import PreOvenAoiBoardResult
+
+                for (bc,) in (
+                    db.query(func.upper(func.trim(PreOvenAoiBoardResult.barcode)))
+                    .filter(func.upper(func.trim(PreOvenAoiBoardResult.barcode)).in_(chunk))
+                    .all()
+                ):
+                    if bc:
+                        device_codes["pre_oven"].add(bc)
+            except Exception:
+                pass
+            try:
+                from models import PostOvenAoiBoardResult
+
+                for (bc,) in (
+                    db.query(func.upper(func.trim(PostOvenAoiBoardResult.barcode)))
+                    .filter(func.upper(func.trim(PostOvenAoiBoardResult.barcode)).in_(chunk))
+                    .all()
+                ):
+                    if bc:
+                        device_codes["post_oven"].add(bc)
+            except Exception:
+                pass
+            try:
+                from models import AteBoardResult
+
+                # 成品订单机台结果 → 整测；单板 → ATE（防人工扫码与机台双计）
+                for bc, ate_pn in (
+                    db.query(
+                        func.upper(func.trim(AteBoardResult.barcode)),
+                        AteBoardResult.purchase_no,
+                    )
+                    .filter(func.upper(func.trim(AteBoardResult.barcode)).in_(chunk))
+                    .all()
+                ):
+                    if not bc:
+                        continue
+                    if (ate_pn or "").strip() in finished_pns:
+                        device_codes["assy_fct"].add(bc)
+                    else:
+                        device_codes["ate"].add(bc)
+            except Exception:
+                pass
+
+    seen: set[tuple[str, str, str, str]] = set()
+    for pn, model_code, station, barcode in rows:
+        pk = (pn or "").strip()
+        mk = normalize_code(model_code)
+        code = (barcode or "").strip().upper()
+        sk = _count_station_key(station or "")
+        if not pk or not mk or not code or sk not in device_codes:
+            continue
+        if code in device_codes[sk]:
+            continue
+        if sk == "ate":
+            ranges = ate_ranges_by_pn.get(pk) or []
+            if ranges and not barcode_in_bind_ranges(code, ranges, pcba_code=mk):
+                if not barcode_in_bind_ranges(code, ranges):
+                    continue
+        key = (pk, mk, sk, code)
+        if key in seen:
+            continue
+        seen.add(key)
+        bucket = out.setdefault(
+            (pk, mk),
+            {"smt": 0, "smt_t": 0, "smt_b": 0, "pre_oven": 0, "post_oven": 0, "ict": 0, "ate": 0},
+        )
+        bucket[sk] = int(bucket.get(sk, 0) or 0) + 1
+    return out
 
 
 def _counts(db: Session, purchase_no: str, model: str) -> dict[str, int]:
@@ -306,9 +586,24 @@ def _counts(db: Session, purchase_no: str, model: str) -> dict[str, int]:
     return counts_for_line(purchase_no, model, maps)
 
 
+# 列表设备汇总短缓存：同页采购单集合 45s 内复用，降低静默/翻页重复重算
+_DEVICE_COUNT_CACHE: dict[str, tuple[float, dict[str, dict]]] = {}
+_DEVICE_COUNT_TTL_SEC = 45.0
+_DEVICE_COUNT_CACHE_MAX = 48
+
+
+def invalidate_device_count_maps_cache() -> None:
+    _DEVICE_COUNT_CACHE.clear()
+
+
 def load_device_count_maps(db: Session, purchase_nos: list[str]) -> dict[str, dict]:
     """一次拉齐列表/卡点共用的 AOI/ICT/炉前/ATE/工序扫码计数。"""
+    import time
+
+    from aoi_collector_service import counts_by_purchase_model as post_oven_counts
+    from ate_sync import aging_counts_by_purchase_model as aging_counts
     from ate_sync import counts_by_purchase_model as ate_counts
+    from ate_sync import fct_counts_by_purchase_model as fct_counts
     from device_board_archive import counts_by_purchase_model as device_counts
     from pre_oven_aoi_sync import counts_by_purchase_model as pre_oven_counts
     from process_scan_service import counts_by_purchase_model as scan_counts
@@ -316,28 +611,148 @@ def load_device_count_maps(db: Session, purchase_nos: list[str]) -> dict[str, di
     pns = [p for p in {(p or "").strip() for p in purchase_nos} if p]
     empty: dict[str, dict] = {
         "aoi": {},
+        "aoi_t": {},
+        "aoi_b": {},
         "ict": {},
         "pre_oven": {},
+        "post_oven": {},
         "ate": {},
+        "assy_fct": {},
+        "assy_aging": {},
         "process": {},
+        "process_extra": {},
+        "prep_done": {},
     }
     if not pns:
         return empty
+    cache_key = "\0".join(sorted(pns))
+    now = time.monotonic()
+    hit = _DEVICE_COUNT_CACHE.get(cache_key)
+    if hit and now - hit[0] < _DEVICE_COUNT_TTL_SEC:
+        return hit[1]
     out = {
         "aoi": device_counts(db, pns, kind="aoi") or {},
+        "aoi_t": {},
+        "aoi_b": {},
         "ict": device_counts(db, pns, kind="ict") or {},
         "pre_oven": {},
+        "post_oven": {},
         "ate": {},
+        "assy_fct": {},
+        "assy_aging": {},
         "process": scan_counts(db, pns) or {},
+        "process_extra": {},
+        "prep_done": {},
     }
+    try:
+        out["prep_done"] = _prep_done_by_purchase_model(db, pns) or {}
+    except Exception:
+        out["prep_done"] = {}
+    try:
+        from device_board_archive import aoi_tb_counts_by_purchase_model
+
+        tb = aoi_tb_counts_by_purchase_model(db, pns) or {}
+        out["aoi_t"] = tb.get("T") or {}
+        out["aoi_b"] = tb.get("B") or {}
+    except Exception:
+        out["aoi_t"] = {}
+        out["aoi_b"] = {}
     try:
         out["pre_oven"] = pre_oven_counts(db, pns) or {}
     except Exception:
         out["pre_oven"] = {}
     try:
+        out["post_oven"] = post_oven_counts(db, pns) or {}
+    except Exception:
+        out["post_oven"] = {}
+    try:
         out["ate"] = ate_counts(db, pns) or {}
     except Exception:
         out["ate"] = {}
+    try:
+        out["assy_fct"] = fct_counts(db, pns) or {}
+    except Exception:
+        out["assy_fct"] = {}
+    try:
+        out["assy_aging"] = aging_counts(db, pns) or {}
+    except Exception:
+        out["assy_aging"] = {}
+    try:
+        out["process_extra"] = _manual_device_extras_by_purchase_model(db, pns) or {}
+    except Exception:
+        out["process_extra"] = {}
+    _DEVICE_COUNT_CACHE[cache_key] = (now, out)
+    if len(_DEVICE_COUNT_CACHE) > _DEVICE_COUNT_CACHE_MAX:
+        # 丢掉最旧若干条，避免长驻膨胀
+        oldest = sorted(_DEVICE_COUNT_CACHE.items(), key=lambda kv: kv[1][0])
+        for k, _ in oldest[: max(1, len(oldest) - _DEVICE_COUNT_CACHE_MAX)]:
+            _DEVICE_COUNT_CACHE.pop(k, None)
+    return out
+
+
+def _prep_done_by_purchase_model(
+    db: Session, purchase_nos: list[str]
+) -> dict[tuple[str, str], bool]:
+    """成型已确认完成的 (采购单, 料号) 集合。"""
+    from engineering_service import normalize_code
+    from models import SrmOrder, StationManualConfirm
+    from station_manual_confirm_service import STATUS_DONE, STATION_PREP
+
+    pns = [p for p in {(p or "").strip() for p in purchase_nos} if p]
+    if not pns:
+        return {}
+    orders = db.query(SrmOrder).filter(SrmOrder.purchase_no.in_(pns)).all()
+    if not orders:
+        return {}
+    by_lk = {o.line_key: o for o in orders if (o.line_key or "").strip()}
+    rows = (
+        db.query(StationManualConfirm)
+        .filter(
+            StationManualConfirm.station == STATION_PREP,
+            StationManualConfirm.status == STATUS_DONE,
+            StationManualConfirm.line_key.in_(list(by_lk.keys())),
+        )
+        .all()
+    )
+    out: dict[tuple[str, str], bool] = {}
+    for r in rows:
+        o = by_lk.get(r.line_key)
+        if not o:
+            continue
+        pn = (o.purchase_no or "").strip()
+        mk = normalize_code(o.product_goods_no)
+        if pn:
+            out[(pn, mk)] = True
+    # 无确认但有历史成型扫码 → 也算完成（过渡）
+    process_map = {}
+    try:
+        from process_scan_service import counts_by_purchase_model
+
+        process_map = counts_by_purchase_model(db, pns) or {}
+    except Exception:
+        process_map = {}
+    for (pn, mk), bucket in process_map.items():
+        if int((bucket or {}).get("prep") or 0) > 0 and (pn, mk) not in out:
+            # 若该行已有确认记录为 pending，不因历史扫码覆盖（有确认记录时以确认表为准）
+            out[(pn, mk)] = True
+    # 有明确 pending 确认的行要从 done 里拿掉
+    pending = (
+        db.query(StationManualConfirm)
+        .filter(
+            StationManualConfirm.station == STATION_PREP,
+            StationManualConfirm.status != STATUS_DONE,
+            StationManualConfirm.line_key.in_(list(by_lk.keys())),
+        )
+        .all()
+    )
+    for r in pending:
+        o = by_lk.get(r.line_key)
+        if not o:
+            continue
+        pn = (o.purchase_no or "").strip()
+        mk = normalize_code(o.product_goods_no)
+        if pn:
+            out.pop((pn, mk), None)
     return out
 
 
@@ -353,18 +768,28 @@ def counts_for_line(purchase_no: str, model: str, maps: dict[str, dict]) -> dict
     aoi_map = maps.get("aoi") or {}
     ict_map = maps.get("ict") or {}
     pre_map = maps.get("pre_oven") or {}
+    post_oven_map = maps.get("post_oven") or {}
     ate_map = maps.get("ate") or {}
+    fct_map = maps.get("assy_fct") or {}
     process_map = maps.get("process") or {}
+    process_extra = maps.get("process_extra") or {}
     out = {
         "aoi": int(_sum_po(aoi_map, pn, mk, po_fallback=True) or 0),
         "ict": int(_sum_po(ict_map, pn, mk, po_fallback=True) or 0),
         "pre_oven": int(_sum_po(pre_map, pn, mk, po_fallback=True) or 0),
+        "post_oven": int(_sum_po(post_oven_map, pn, mk, po_fallback=True) or 0),
         "ate": int(_sum_po(ate_map, pn, mk, po_fallback=True) or 0),
+        "assy_fct": int(_sum_po(fct_map, pn, mk, po_fallback=True) or 0),
     }
-    # 工序扫码也按机型精确匹配，避免一单多机型串数
+    # 工序扫码按机型；设备类只加机台没有的条码（防双计）
     bucket = process_map.get(line) or {}
-    if bucket:
-        _merge_manual_scans(out, bucket)
+    extras = process_extra.get(line) or {}
+    if bucket or extras:
+        _merge_manual_scans(out, bucket, extras=extras)
+    # 成型人工确认注入（maps.prep_done）
+    prep_done_map = maps.get("prep_done") or {}
+    if prep_done_map.get(line) or prep_done_map.get((pn, "")):
+        out["prep"] = max(int(out.get("prep") or 0), 1)
     return out
 
 
@@ -401,28 +826,94 @@ def _order_context(db: Session, mo: ProductionOrder) -> tuple[str, str, str, str
 def _mo_pick_satisfied(db: Session, mo: ProductionOrder) -> tuple[bool, str]:
     """领料卡点是否已满足。
 
-    - 已记领料套数 → 已领
-    - 主仓无可发且本单线边已够计划 → 线边已够（勿再卡「领料」进 BOM 缺料窗）
+    部分领料（issued_sets>0 但 BOM 仍有可领）仍算未满足，缺料采购回补后要回到领料。
+    已入满/结案/作废视为满足。无 BOM 时退回 issued_sets 判断。
     """
-    if float(getattr(mo, "issued_sets", 0) or 0) > 1e-6:
-        return True, "已领"
     st = (mo.status or "").strip()
     if st in ("fg_done", "closed", "void"):
         return True, "已领"
     try:
         from production_service import _bom_issue_lines
 
-        _bom_issue_lines(db, mo, mount_group="")
-        return False, "领料"
+        rows = _bom_issue_lines(db, mo, mount_group="")
+        if rows:
+            return False, "领料"
+        return True, "已领齐"
     except ValueError as e:
         msg = str(e or "")
         if "线边仓已够" in msg or "没有可领数量" in msg:
             return True, "线边已够"
         if "已领齐" in msg or "已发齐" in msg:
             return True, "已领齐"
+        if "未绑定 BOM" in msg or "BOM 无明细" in msg or "无 BOM" in msg:
+            if float(getattr(mo, "issued_sets", 0) or 0) > 1e-6:
+                return True, "已领"
+            return False, "领料"
         return False, "领料"
     except Exception:
         return False, "领料"
+
+
+def _pick_front_label(mo: ProductionOrder) -> str:
+    """领料未齐时的进度文案：已有发料/开工 → 部分发；否则 领料。"""
+    issued = float(getattr(mo, "issued_sets", 0) or 0)
+    st = (mo.status or "").strip()
+    if issued > 1e-6 or st in ("issuing", "in_process", "qa"):
+        return "部分发"
+    return "领料"
+
+
+def _resolve_stuck_vs_pick(
+    *,
+    mo: ProductionOrder,
+    mat_ok: bool,
+    stuck: dict | None,
+    purchase_no: str,
+    db: Session,
+) -> tuple[str, str, str]:
+    """进度卡点：工序已有水位优先显示工序；否则显示领料/部分发。
+
+    避免「状态=生产中、进度却仍卡领料」的不同步。
+    返回 (stuck_label, path, stuck_station)。
+    """
+    if stuck is not None and float(stuck.get("qty") or 0) > 1e-6:
+        return (
+            str(stuck.get("label") or ""),
+            _mo_station_path(mo, stuck.get("station") or "", purchase_no=purchase_no, db=db),
+            str(stuck.get("station") or ""),
+        )
+    if mat_ok and stuck is not None:
+        return (
+            str(stuck.get("label") or ""),
+            _mo_station_path(mo, stuck.get("station") or "", purchase_no=purchase_no, db=db),
+            str(stuck.get("station") or ""),
+        )
+    if not mat_ok and (mo.status or "").strip() not in ("fg_done", "closed"):
+        return _pick_front_label(mo), _mo_pick_path(mo, db), ""
+    return "", "", ""
+
+
+def status_label_from_stuck(
+    stuck_label: str,
+    *,
+    srm_status_name: str = "",
+    is_completed: bool = False,
+) -> str:
+    """订单进度「状态」列：与进度卡点同源，避免生产中/领料互斥。"""
+    if is_completed:
+        return (srm_status_name or "已结案").strip() or "已结案"
+    lab = (stuck_label or "").strip()
+    if not lab:
+        return (srm_status_name or "进行").strip() or "进行"
+    if lab == "领料":
+        return "领料中"
+    if lab in ("部分发", "发料中", "待领用", "线边已够", "已领齐", "已领"):
+        return lab if lab in ("部分发", "发料中", "待领用") else "领料中"
+    if lab == "可入库":
+        return "待入库"
+    if lab in ("待出库", "待发货", "待对账", "已入库", "已结案"):
+        return lab
+    return "生产中"
 
 
 def _mo_pick_path(mo: ProductionOrder, db: Session | None = None) -> str:
@@ -449,7 +940,8 @@ def _mo_pick_path(mo: ProductionOrder, db: Session | None = None) -> str:
                 parts.append(f"q={quote(qv)}")
             return "/production/material?" + "&".join(parts)
 
-    parts = [f"mo_id={int(mo.id)}", f"q={quote(mo.mo_no or '')}"]
+    # pick=1：只带 mo_id 打开领料窗；不要带 q（否则会改搜索框并触发列表连刷）
+    parts = [f"mo_id={int(mo.id)}", "pick=1"]
     if mo.source_so_id:
         parts.append(f"so_id={int(mo.source_so_id)}")
     return "/production/orders?" + "&".join(parts)
@@ -484,16 +976,59 @@ def _mo_fg_path(mo: ProductionOrder, db: Session | None = None) -> str:
     return "/production/fg-receipt" + (("?" + "&".join(parts)) if parts else "")
 
 
-def _mo_station_path(mo: ProductionOrder, station: str, *, purchase_no: str = "") -> str:
-    """工序卡点：station + 采购单号 + so_id。"""
+def _mo_station_path(
+    mo: ProductionOrder,
+    station: str,
+    *,
+    purchase_no: str = "",
+    db: Session | None = None,
+    line_key: str = "",
+) -> str:
+    """工序卡点：station + 采购单号 + so_id + 料号/数量/行键（扫码页锁本行）。"""
     from urllib.parse import quote
 
     parts = [f"station={station}"]
     pn = (purchase_no or "").strip()
     if pn:
         parts.append(f"q={quote(pn)}")
+        parts.append(f"purchase_no={quote(pn)}")
     if mo.source_so_id:
         parts.append(f"so_id={int(mo.source_so_id)}")
+    model = (getattr(mo, "material_code", None) or "").strip()
+    if model:
+        parts.append(f"model={quote(model)}")
+    mq = float(getattr(mo, "qty", None) or 0)
+    if mq > 1e-9:
+        qn = str(int(round(mq))) if abs(mq - round(mq)) < 1e-6 else str(mq)
+        parts.append(f"qty={quote(qn)}")
+        parts.append(f"batch_pur_qty={quote(qn)}")
+    lk = (line_key or "").strip()
+    if not lk and db is not None and pn:
+        try:
+            from engineering_service import normalize_code
+            from models import SrmOrder
+
+            mk = normalize_code(model)
+            rows = db.query(SrmOrder).filter(SrmOrder.purchase_no == pn).all()
+            hit = None
+            if mq > 1e-9:
+                for r in rows:
+                    if mk and normalize_code(r.product_goods_no or "") != mk:
+                        continue
+                    if abs(float(r.batch_pur_qty or 0) - mq) < 0.51:
+                        hit = r
+                        break
+            if hit is None and mk:
+                for r in rows:
+                    if normalize_code(r.product_goods_no or "") == mk:
+                        hit = r
+                        break
+            if hit is not None:
+                lk = (hit.line_key or "").strip()
+        except Exception:
+            lk = ""
+    if lk:
+        parts.append(f"line_key={quote(lk)}")
     return "/production/stations?" + "&".join(parts)
 
 
@@ -517,13 +1052,28 @@ def _progress_from_parts(
     for key, label, kind, station in _CHAIN:
         if not _enabled(steps, key):
             continue
-        if kind == "scan":
+        if kind == "manual":
+            # 成型：人工确认完成则按目标数满水位；否则 0（兼容 counts 里注入的 prep）
+            if int(counts.get("prep", 0) or 0) > 0:
+                qty = int(target) if target > 0 else int(counts.get("prep") or 0)
+            else:
+                qty = 0
+        elif kind == "scan":
             qty = int(counts.get(_SCAN_STATION[key], 0) or 0)
         elif kind == "scan_ict":
             qty = int(counts.get("ict", 0) or 0)
         else:
             qty = int(counts.get(kind, 0) or 0)
-        enabled.append({"key": key, "label": label, "qty": qty, "station": station})
+        enabled.append(
+            {
+                "key": key,
+                "label": label,
+                "qty": qty,
+                "station": station,
+                "kind": kind,
+                "gate": _station_gate(station, kind=kind),
+            }
+        )
     stuck = _pick_stuck_by_waterline(enabled, target)
     stuck_idx = next((i for i, s in enumerate(enabled) if s is stuck), -1)
     last = enabled[-1] if enabled else None
@@ -533,12 +1083,13 @@ def _progress_from_parts(
     qn = quote(purchase_no or "")
     issued = float(mo.issued_sets or 0)
     mat_ok, mat_lab = _mo_pick_satisfied(db, mo)
+    prod_started = any(float(s.get("qty") or 0) > 1e-6 for s in enabled)
     pick_current = False
     chain_steps = []
-    if not mat_ok and mo.status not in ("fg_done", "closed"):
+    if not mat_ok and mo.status not in ("fg_done", "closed") and not prod_started:
         chain_steps.append(
             {
-                "label": "领料",
+                "label": _pick_front_label(mo),
                 "station": "",
                 "qty": 0,
                 "state": "current",
@@ -568,6 +1119,9 @@ def _progress_from_parts(
             state = "done"
         elif stuck_idx < 0:
             state = "done"
+        elif float(step.get("qty") or 0) + 1e-6 >= target and target > 0:
+            # 卡点之后仍可能有人工已确认等满量站，展示为完成（不改变卡点）
+            state = "done"
         else:
             state = "wait"
         chain_steps.append(
@@ -576,7 +1130,7 @@ def _progress_from_parts(
                 "station": step["station"],
                 "qty": step["qty"],
                 "state": state,
-                "path": _mo_station_path(mo, step["station"], purchase_no=purchase_no),
+                "path": _mo_station_path(mo, step["station"], purchase_no=purchase_no, db=db),
             }
         )
     if mo.status in ("fg_done", "closed"):
@@ -597,13 +1151,11 @@ def _progress_from_parts(
     path = ""
     stuck_label = ""
     stuck_station = ""
-    if stuck and mat_ok:
-        path = _mo_station_path(mo, stuck["station"], purchase_no=purchase_no)
-        stuck_label = stuck["label"]
-        stuck_station = stuck["station"]
-    elif not mat_ok and mo.status not in ("fg_done", "closed"):
-        path = _mo_pick_path(mo, db)
-        stuck_label = "领料"
+    front_label, front_path, front_station = _resolve_stuck_vs_pick(
+        mo=mo, mat_ok=mat_ok, stuck=stuck, purchase_no=purchase_no, db=db
+    )
+    if front_label:
+        stuck_label, path, stuck_station = front_label, front_path, front_station
     elif inbound_state == "current":
         path = _mo_fg_path(mo, db)
         stuck_label = "可入库"
@@ -678,11 +1230,14 @@ def _progress_from_w_route(
             elif mc_n:
                 # 加工单无机型：不计已拆到具体料号的扫码，避免串数
                 continue
-            w = canonical_w(st or "")
-            if not w:
+            from plant_station import to_plant_station
+
+            plant = to_plant_station(st or "")
+            if not plant:
                 continue
-            w_counts[w.upper()] = int(w_counts.get(w.upper(), 0) or 0) + int(n or 0)
-        # 旧站码桶并入（仅本料号；有料号时绝不整单兜底）
+            n_i = int(n or 0)
+            w_counts[plant] = int(w_counts.get(plant, 0) or 0) + n_i
+        # 本厂桶并入（仅本料号；有料号时绝不整单兜底）
         try:
             if mk:
                 bucket = counts_by_purchase_model(db, [pn]).get((pn, mk)) or {}
@@ -690,39 +1245,73 @@ def _progress_from_w_route(
                 from process_scan_service import counts_by_purchase
 
                 bucket = counts_by_purchase(db, [pn]).get(pn) or {}
+            from plant_station import to_plant_station as _to_plant
+
             for st, n in (bucket or {}).items():
-                w = canonical_w(st)
-                if str(w).upper().startswith("W"):
-                    key = w.upper()
-                    w_counts[key] = max(int(w_counts.get(key, 0) or 0), int(n or 0))
+                plant = _to_plant(st)
+                if plant:
+                    w_counts[plant] = max(int(w_counts.get(plant, 0) or 0), int(n or 0))
         except Exception:
             pass
 
-    # 设备合格并入对应 W 站
+    # 成型人工确认：完成则按目标数满水位（不依赖扫码）
+    if int(device_counts.get("prep", 0) or 0) > 0:
+        w_counts["prep"] = max(int(w_counts.get("prep", 0) or 0), int(target) if target > 0 else 1)
+    else:
+        try:
+            from station_manual_confirm_service import is_prep_done_for_line, resolve_line_key
+
+            lk = resolve_line_key(db, purchase_no=purchase_no, model_code=model)
+            if is_prep_done_for_line(
+                db,
+                line_key=lk,
+                purchase_no=purchase_no,
+                model_code=model,
+                scan_prep_qty=int(w_counts.get("prep", 0) or 0),
+            ):
+                w_counts["prep"] = max(
+                    int(w_counts.get("prep", 0) or 0),
+                    int(target) if target > 0 else 1,
+                )
+        except Exception:
+            pass
+
+    # 设备合格并入对应本厂站
     device_map = {
-        "W07": int(device_counts.get("aoi", 0) or 0),
-        "W05": int(device_counts.get("pre_oven", 0) or 0),
-        "W13": int(device_counts.get("ict", 0) or 0),
-        "W16": int(device_counts.get("ate", 0) or 0),
+        "smt": int(device_counts.get("aoi", 0) or 0),
+        "pre_oven": int(device_counts.get("pre_oven", 0) or 0),
+        "post_oven": int(device_counts.get("post_oven", 0) or 0),
+        "ict": int(device_counts.get("ict", 0) or 0),
+        "ate": int(device_counts.get("ate", 0) or 0),
     }
     for no, n in device_map.items():
         if n:
             w_counts[no] = max(int(w_counts.get(no, 0) or 0), n)
 
+    from plant_station import plant_label, to_plant_station
+
     enabled = []
     for s in w_steps:
-        no = (s.get("route_no") or "").upper()
+        no = to_plant_station(str(s.get("route_no") or "")) or str(s.get("route_no") or "")
         qty = int(w_counts.get(no, 0) or 0)
-        # 别名旧站计数再取 max
-        for alias in legacy_aliases_for_w(no):
-            qty = max(qty, int(w_counts.get(canonical_w(alias).upper(), 0) or 0))
-            qty = max(qty, int(device_counts.get(alias, 0) or 0))
+        # 设备桶兜底
+        if no == "smt":
+            qty = max(qty, int(device_counts.get("aoi", 0) or 0), int(device_counts.get("smt", 0) or 0))
+        elif no == "pre_oven":
+            qty = max(qty, int(device_counts.get("pre_oven", 0) or 0))
+        elif no == "post_oven":
+            qty = max(qty, int(device_counts.get("post_oven", 0) or 0))
+        elif no == "ict":
+            qty = max(qty, int(device_counts.get("ict", 0) or 0))
+        elif no == "ate":
+            qty = max(qty, int(device_counts.get("ate", 0) or 0))
         enabled.append(
             {
                 "key": no,
-                "label": s.get("route_name") or no,
+                "label": s.get("route_name") or plant_label(no) or no,
                 "qty": qty,
                 "station": no,
+                "gate": _station_gate(no),
             }
         )
 
@@ -733,12 +1322,13 @@ def _progress_from_w_route(
     qn = quote(purchase_no or "")
     issued = float(mo.issued_sets or 0)
     mat_ok, mat_lab = _mo_pick_satisfied(db, mo)
+    prod_started = any(float(s.get("qty") or 0) > 1e-6 for s in enabled)
     pick_current = False
     chain_steps = []
-    if not mat_ok and mo.status not in ("fg_done", "closed"):
+    if not mat_ok and mo.status not in ("fg_done", "closed") and not prod_started:
         chain_steps.append(
             {
-                "label": "领料",
+                "label": _pick_front_label(mo),
                 "station": "",
                 "qty": 0,
                 "state": "current",
@@ -767,6 +1357,9 @@ def _progress_from_w_route(
             state = "done"
         elif stuck_idx < 0:
             state = "done"
+        elif float(step.get("qty") or 0) + 1e-6 >= target and target > 0:
+            # 卡点之后仍可能有人工已确认等满量站，展示为完成（不改变卡点）
+            state = "done"
         else:
             state = "wait"
         chain_steps.append(
@@ -775,7 +1368,7 @@ def _progress_from_w_route(
                 "station": step["station"],
                 "qty": step["qty"],
                 "state": state,
-                "path": _mo_station_path(mo, step["station"], purchase_no=purchase_no),
+                "path": _mo_station_path(mo, step["station"], purchase_no=purchase_no, db=db),
             }
         )
     if mo.status in ("fg_done", "closed"):
@@ -796,13 +1389,11 @@ def _progress_from_w_route(
     path = ""
     stuck_label = ""
     stuck_station = ""
-    if stuck and mat_ok:
-        path = _mo_station_path(mo, stuck["station"], purchase_no=purchase_no)
-        stuck_label = stuck["label"]
-        stuck_station = stuck["station"]
-    elif not mat_ok and mo.status not in ("fg_done", "closed"):
-        path = _mo_pick_path(mo, db)
-        stuck_label = "领料"
+    front_label, front_path, front_station = _resolve_stuck_vs_pick(
+        mo=mo, mat_ok=mat_ok, stuck=stuck, purchase_no=purchase_no, db=db
+    )
+    if front_label:
+        stuck_label, path, stuck_station = front_label, front_path, front_station
     elif inbound_state == "current":
         path = _mo_fg_path(mo, db)
         stuck_label = "可入库"
@@ -878,10 +1469,12 @@ def stuck_index_for_purchases(
     *,
     count_maps: dict[str, dict] | None = None,
     limit: int = 120,
+    snapshot_only: bool = False,
 ) -> dict[tuple[str, str], dict]:
     """(采购单号, 料号) → 卡在哪一道。
 
     Sprint-2：复用列表已拉的设备计数；跳过已结案 MO；未领料不扫机台；默认最多 120 张。
+    snapshot_only=True：只读加工单落库 stuck_*，不现算（列表首屏用）。
     """
     from urllib.parse import quote
 
@@ -912,7 +1505,10 @@ def stuck_index_for_purchases(
     if not mos:
         return {}
 
-    maps = count_maps if count_maps is not None else load_device_count_maps(db, pns)
+    # 首屏只读落库：不要顺带拉全量 AOI/工序 maps
+    maps = count_maps
+    if maps is None and not snapshot_only:
+        maps = load_device_count_maps(db, pns)
     # 预取 SRM 行：采购单 → 客户，避免逐 MO 查
     srm_by_pn: dict[str, SrmOrder] = {}
     for row in (
@@ -926,7 +1522,10 @@ def stuck_index_for_purchases(
         if pn and pn not in srm_by_pn:
             srm_by_pn[pn] = row
 
+    from stuck_snapshot_service import refresh_mo_stuck
+
     out: dict[tuple[str, str], dict] = {}
+    dirty = False
     for mo in mos:
         so = so_by_id.get(int(mo.source_so_id or 0)) if mo.source_so_id else None
         so_no = (mo.source_so_no or "").strip()
@@ -946,51 +1545,96 @@ def stuck_index_for_purchases(
 
         from mo_fusion_service import enrich_stuck_slot
 
-        station = ""
-        mat_ok, mat_lab = _mo_pick_satisfied(db, mo)
-        if not mat_ok:
-            label, path = "领料", _mo_pick_path(mo, db)
+        # 优先读落库卡点；首屏 snapshot_only 绝不现算，避免列表 1～2s 卡死
+        has_snap = bool((mo.stuck_label or "").strip()) and mo.stuck_updated_at is not None
+        snap_lab = (mo.stuck_label or "").strip()
+        mo_st = (mo.status or "").strip()
+        # 旧快照「领料」但加工单已开工/生产中 → 强制重算，消掉进度/状态不同步
+        desync = snap_lab in ("领料", "部分发") and mo_st in ("in_process", "qa", "issuing")
+        if desync and (not snapshot_only or maps is not None):
+            slot = refresh_mo_stuck(db, mo, count_maps=maps) or enrich_stuck_slot(
+                mo, snap_lab, mo.stuck_path or "", station=mo.stuck_station or ""
+            )
+            dirty = True
+        elif has_snap or snapshot_only:
+            show_lab = snap_lab
+            if desync and snap_lab == "领料":
+                # 首屏无 maps：至少别用「领料」对着「生产中」
+                show_lab = "部分发"
+            slot = enrich_stuck_slot(
+                mo,
+                show_lab,
+                mo.stuck_path or "",
+                station=mo.stuck_station or "",
+            )
         else:
-            info = progress_for_mo(db, mo, count_maps=maps)
-            if info.get("stuck_label"):
-                label, path = info["stuck_label"], info.get("path") or ""
-                station = info.get("stuck_station") or ""
-            else:
-                # 线边已够但工序未开工：进度指向首站，不再回领料
-                label = info.get("pick_satisfied_label") or mat_lab or "线边已够"
-                path = info.get("path") or _mo_fg_path(mo, db)
-                if label in ("线边已够", "已领齐", "已领") and info.get("steps"):
-                    nxt = next(
-                        (
-                            s
-                            for s in (info.get("steps") or [])
-                            if (s.get("state") == "current" and s.get("station"))
-                        ),
-                        None,
-                    )
-                    if nxt:
-                        label, path = nxt.get("label") or label, nxt.get("path") or path
-                        station = nxt.get("station") or ""
-                if not path:
-                    label, path = "可入库", _mo_fg_path(mo, db)
-
-        slot = enrich_stuck_slot(mo, label, path, station=station)
+            slot = refresh_mo_stuck(db, mo, count_maps=maps) or enrich_stuck_slot(
+                mo, "", "", station=""
+            )
+            dirty = True
         out[key] = slot
         if so_no:
             out[(so_no, model_norm)] = slot
+    if dirty:
+        try:
+            db.commit()
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
     return out
 
 
-def progress_for_so(db: Session, so: ErpSalesOrder) -> dict:
-    """无加工单时：按销售单已确认的工程 MRS 路线预览火车厢（对齐 456：工程定线后即可看工序）。
+def progress_for_so(db: Session, so: ErpSalesOrder, model_code: str = "") -> dict:
+    """无加工单时：按本料号已确认工序预览火车厢（对齐 456：工程定线后即可看工序）。
 
+    多料号必须带 model_code，禁止用整单 eng_process 并集当预览真理。
     过板数为设备/扫码已产生的数；未下达加工单前不做「当前领料」卡点，整条为待执行预览。
     """
+    from models import ErpSalesOrderLine
     from mrs_route_exec import enabled_steps, station_label
-    from so_eng_process_service import parse_so_mrs_route
+    from so_eng_process_service import parse_so_mrs_route, parse_so_mrs_route_for_material
 
     purchase_no = (getattr(so, "external_po_no", None) or so.so_no or "").strip()
-    route = parse_so_mrs_route(so) or {}
+    model = (model_code or "").strip()
+    route = None
+    if model:
+        route = parse_so_mrs_route_for_material(db, so, model) or {}
+    else:
+        line_count = (
+            db.query(ErpSalesOrderLine)
+            .filter(ErpSalesOrderLine.so_id == int(so.id))
+            .count()
+        )
+        if line_count <= 1:
+            route = parse_so_mrs_route(so) or {}
+            if not model:
+                ln0 = (
+                    db.query(ErpSalesOrderLine)
+                    .filter(ErpSalesOrderLine.so_id == int(so.id))
+                    .order_by(ErpSalesOrderLine.sort_order, ErpSalesOrderLine.id)
+                    .first()
+                )
+                model = (getattr(ln0, "material_code", None) or "").strip() if ln0 else ""
+        else:
+            # 多料号无料号上下文：用首个已定工序的料号预览，仍不回落整单并集
+            for ln in (
+                db.query(ErpSalesOrderLine)
+                .filter(ErpSalesOrderLine.so_id == int(so.id))
+                .order_by(ErpSalesOrderLine.sort_order, ErpSalesOrderLine.id)
+                .all()
+            ):
+                code = (ln.material_code or "").strip()
+                if not code:
+                    continue
+                hit = parse_so_mrs_route_for_material(db, so, code)
+                if hit and enabled_steps(hit):
+                    route = hit
+                    model = code
+                    break
+            route = route or {}
+
     w_steps = enabled_steps(route)
     if not w_steps:
         return {
@@ -1000,20 +1644,6 @@ def progress_for_so(db: Session, so: ErpSalesOrder) -> dict:
             "steps": [],
         }
 
-    # 取首行料号做设备计数（与列表过板列同源）
-    model = ""
-    try:
-        from models import ErpSalesOrderLine
-
-        ln0 = (
-            db.query(ErpSalesOrderLine)
-            .filter(ErpSalesOrderLine.so_id == int(so.id))
-            .order_by(ErpSalesOrderLine.sort_order, ErpSalesOrderLine.id)
-            .first()
-        )
-        model = (getattr(ln0, "material_code", None) or "").strip() if ln0 else ""
-    except Exception:
-        model = ""
     counts = _counts(db, purchase_no, model) if purchase_no else {}
     device_map = {
         "W07": int(counts.get("aoi", 0) or 0),
@@ -1024,13 +1654,39 @@ def progress_for_so(db: Session, so: ErpSalesOrder) -> dict:
 
     so_q = quote(purchase_no or so.so_no or "")
     so_part = f"so_id={int(so.id)}"
+    line_bind = f"&model={quote(model)}" if model else ""
+    # 无加工单预览：尽量带销售行数量/行键，避免扫码页订单数反推错误
+    try:
+        from engineering_service import normalize_code
+
+        mk = normalize_code(model)
+        srm_rows = (
+            db.query(SrmOrder).filter(SrmOrder.purchase_no == (purchase_no or "").strip()).all()
+        )
+        hit = None
+        if mk:
+            for r in srm_rows:
+                if normalize_code(r.product_goods_no or "") == mk:
+                    hit = r
+                    break
+        hit = hit or (srm_rows[0] if len(srm_rows) == 1 else None)
+        if hit is not None:
+            bq = float(hit.batch_pur_qty or 0)
+            if bq > 1e-9:
+                qn = str(int(round(bq))) if abs(bq - round(bq)) < 1e-6 else str(bq)
+                line_bind += f"&qty={quote(qn)}&batch_pur_qty={quote(qn)}"
+            lk = (hit.line_key or "").strip()
+            if lk:
+                line_bind += f"&line_key={quote(lk)}"
+    except Exception:
+        pass
     chain_steps: list[dict] = [
         {
             "label": "领料",
             "station": "",
             "qty": 0,
             "state": "wait",
-            "path": f"/planning/production-plan?{so_part}&q={so_q}",
+            "path": f"/planning/pmc-schedule?{so_part}&q={so_q}",
         }
     ]
     for s in w_steps:
@@ -1045,7 +1701,7 @@ def progress_for_so(db: Session, so: ErpSalesOrder) -> dict:
                 "station": no,
                 "qty": qty,
                 "state": "wait",
-                "path": f"/production/stations?station={quote(no)}&{so_part}&q={so_q}",
+                "path": f"/production/stations?station={quote(no)}&{so_part}&q={so_q}{line_bind}",
             }
         )
     chain_steps.append(
@@ -1059,7 +1715,7 @@ def progress_for_so(db: Session, so: ErpSalesOrder) -> dict:
     )
     return {
         "purchase_no": purchase_no,
-        "stuck_label": "待齐套/生产计划",
+        "stuck_label": "待齐套/排产计划",
         "path": f"/planning/mc-kitting?{so_part}&q={so_q}",
         "steps": chain_steps,
     }
@@ -1132,7 +1788,7 @@ def chain_for_query(db: Session, text: str, model_code: str = "") -> dict:
             .first()
         )
     if so and bool(getattr(so, "eng_process_confirmed", False)):
-        info = progress_for_so(db, so)
+        info = progress_for_so(db, so, model_code=model_code or "")
         return {
             "purchase_no": info.get("purchase_no") or key,
             "mo_no": "",
@@ -1142,11 +1798,14 @@ def chain_for_query(db: Session, text: str, model_code: str = "") -> dict:
 
 
 def assert_scan_inbound(db: Session, mo: ProductionOrder, add_qty: float) -> None:
+    """成品入库数量闸：已领套数 / 末站合格，已入基准用已过账入库合计（与 post_fg 一致）。"""
+    from production_service import _posted_fg_qty
+
     issued = float(mo.issued_sets or 0)
-    already = float(mo.fg_qty or 0)
+    already = float(_posted_fg_qty(db, int(mo.id)) or 0)
     nxt = round(already + float(add_qty or 0), 4)
     if issued + 1e-6 < nxt:
-        raise ValueError(f"已领套数 {issued:g}，不能入到 {nxt:g}")
+        raise ValueError(f"已领套数 {issued:g}，不能入到 {nxt:g}（已过账入库 {already:g}）")
     info = progress_for_mo(db, mo)
     ready = float(info["ready_qty"] or 0)
     if nxt <= ready + 1e-6:

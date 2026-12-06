@@ -8,10 +8,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from barcode_print_service import (
+    check_barcode_range_conflict,
     delete_print_record,
     list_print_records,
     lookup_barcode,
-    sync_barcode_print_from_share,
     upsert_manual_record,
 )
 from database import get_db
@@ -83,6 +83,23 @@ def api_lookup(barcode: str = Query(..., min_length=1), db: Session = Depends(ge
     return lookup_barcode(db, barcode)
 
 
+@router.get("/check-range")
+@router.get("/check-range/")
+def api_check_range(
+    seq_start: str = Query("", description="起始序列号/条码"),
+    seq_end: str = Query("", description="结束序列号/条码"),
+    exclude_id: int = Query(0, description="修改时排除自身登记 id"),
+    db: Session = Depends(get_db),
+):
+    """新建/修改时检查号段是否与已有登记重复。"""
+    return check_barcode_range_conflict(
+        db,
+        seq_start=seq_start,
+        seq_end=seq_end,
+        exclude_print_record_id=exclude_id,
+    )
+
+
 @router.post("/sync")
 @router.post("/sync/")
 def api_sync(
@@ -90,8 +107,12 @@ def api_sync(
     db: Session = Depends(get_db),
     _: AuthPrincipal = Depends(require_admin_or_planner),
 ):
-    only = [x.strip().upper() for x in machines.split(",") if x.strip()] or None
-    return sync_barcode_print_from_share(db, only_machines=only)
+    _ = (machines, db)  # 保留签名兼容旧客户端
+    # 现场要求：条码打印登记不再从共享盘同步，避免覆盖手工/已有登记
+    raise HTTPException(
+        status_code=403,
+        detail="已关闭条码打印共享盘同步，请使用手工补录",
+    )
 
 
 @router.post("/records")
@@ -101,7 +122,10 @@ def api_upsert_record(
     db: Session = Depends(get_db),
     _: AuthPrincipal = Depends(require_admin_or_planner),
 ) -> dict[str, Any]:
-    rec = upsert_manual_record(db, body.model_dump())
+    try:
+        rec = upsert_manual_record(db, body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "ok": True,
         "id": rec.id,

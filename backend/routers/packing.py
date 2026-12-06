@@ -1,8 +1,10 @@
 from datetime import date
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
+import secrets
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -11,14 +13,19 @@ from models import OrderScan, Shipment, ShipmentBox, SrmOrder
 from laser_service import filter_orders_by_laser_register
 from packing_service import (
     approve_shipments,
+    merge_and_approve_shipments,
+    reverse_ship_approve,
     attach_inbound_barcode_to_open_box,
     attach_scan_to_open_box,
     absorb_loose_pending_into_box,
     build_delivery_slip,
     build_delivery_slip_for_slip,
     build_pending_product_labels,
+    build_box_label_html,
     build_product_label_for_box,
     build_product_labels,
+    render_box_label_pdf_bytes,
+    render_box_label_png_bytes,
     create_historical_ship_backfill,
     create_multi_shipment,
     create_shipment,
@@ -38,6 +45,7 @@ from packing_service import (
     lookup_pack_box_query,
     lookup_shipment_record,
     mark_box_label_printed,
+    cancel_empty_open_box,
     open_pack_box,
     pack_box_barcode_hint,
     pack_box_station_state,
@@ -45,6 +53,7 @@ from packing_service import (
     resume_pack_box,
     revoke_shipment,
     seal_pack_box,
+    set_pack_box_qty_target,
 )
 from scan_station_policy import assert_scan_kind_allowed
 from schemas import (
@@ -54,11 +63,15 @@ from schemas import (
     PackingSearchOrderOut,
     PackBoxAbsorbIn,
     PackScanDeleteIn,
+    PackBoxCancelEmptyIn,
     PackBoxOpenIn,
     PackBoxResumeIn,
     PackBoxSealIn,
+    PackBoxSetTargetIn,
     ShipmentApproveIn,
+    ShipmentApproveMergeIn,
     ShipmentApproveOut,
+    ShipmentApproveReverseOut,
     ShipmentBackfillIn,
     ShipmentBackfillOut,
     ShipmentCreateIn,
@@ -71,6 +84,7 @@ from schemas import (
 from system_auth import (
     is_ship_approver_username,
     is_ship_operator_username,
+    require_admin,
     require_admin_or_planner,
     require_system_auth,
 )
@@ -85,6 +99,28 @@ public_router = APIRouter(
     prefix="/api/packing",
     tags=["packing-public"],
 )
+
+
+def _require_label_agent_key(
+    x_api_key: Optional[str] = Header(default=None, alias="X-Api-Key"),
+    agent_key: Optional[str] = Query(default=None),
+) -> None:
+    """装箱助手免登录。仅当 packing.label_agent_api_key 已配置且不是占位符时校验。
+
+    留空则保持现网轮询，避免没配钥匙就把打印停掉。
+    """
+    from config import load_config
+
+    expected = ((load_config().get("packing") or {}).get("label_agent_api_key") or "").strip()
+    if not expected or expected.upper().startswith("CHANGE_ME"):
+        return
+    provided = (x_api_key or agent_key or "").strip()
+    try:
+        ok = bool(provided) and secrets.compare_digest(provided, expected)
+    except Exception:
+        ok = False
+    if not ok:
+        raise HTTPException(status_code=401, detail="装箱助手密钥无效")
 
 
 def _require_ship_operate(principal) -> None:
@@ -119,6 +155,7 @@ def _order_payload(order: SrmOrder, stats: dict) -> PackingOrderOut:
     return PackingOrderOut(
         line_key=order.line_key,
         purchase_no=order.purchase_no,
+        workorder_no=(getattr(order, "workorder_no", None) or "") or None,
         purchase_seq=order.purchase_seq,
         purchase_phase_seq=order.purchase_phase_seq,
         customer_name=order.customer_name,
@@ -136,29 +173,137 @@ def _order_payload(order: SrmOrder, stats: dict) -> PackingOrderOut:
     )
 
 
+def _packing_orders_from_barcode(db: Session, keyword: str, *, limit: int = 20) -> list[SrmOrder]:
+    """板码 → 打印/镭雕/过站认单，再落到未完成的包装订单行。
+
+    同采购单一单多机型时必须按料号/品名收窄；打印登记若误写品名到 pcba_code，
+    仍可用条码首段料号（如 315401764.S002489.xxx）对齐，避免整单所有工单被带出。
+    """
+    from order_barcode_lookup import lookup_order_by_barcode
+
+    kw = (keyword or "").strip()
+    if len(kw) < 6:
+        return []
+    # 短订单号/料号走普通 like；板码（GL-/长串/含空格下划线）才反查
+    upper = kw.upper()
+    looks_board = (
+        upper.startswith(("GL-", "GL_", "PCBA", "SN"))
+        or (" " in kw)
+        or ("_" in kw)
+        or ("." in kw)
+        or (len(kw) >= 18 and any(ch.isdigit() for ch in kw))
+    )
+    if not looks_board and not upper.startswith("JL-"):
+        # 非板码也试一次：现场常直接扫板认单；lookup 对订单号同样安全
+        if len(kw) < 10:
+            return []
+    try:
+        hit = lookup_order_by_barcode(db, kw)
+    except Exception:
+        return []
+    if not hit.get("ok"):
+        return []
+    pn = (hit.get("purchase_no") or "").strip()
+    if not pn:
+        return []
+    model = (hit.get("model_code") or "").strip()
+    # 315401764.S002489.2611240341 → 首段料号
+    mat_from_bc = ""
+    if "." in kw:
+        head = kw.split(".", 1)[0].strip()
+        if head and (head.isdigit() or sum(ch.isdigit() for ch in head) >= 4):
+            mat_from_bc = head
+
+    q = db.query(SrmOrder).filter(
+        SrmOrder.is_completed.is_(False),
+        SrmOrder.purchase_no == pn,
+    )
+    rows = q.order_by(SrmOrder.id.desc()).limit(limit * 3).all()
+
+    def _match_rows(key: str) -> list[SrmOrder]:
+        ku = (key or "").strip().upper()
+        if not ku:
+            return []
+        out: list[SrmOrder] = []
+        for r in rows:
+            gn = (r.product_goods_no or "").strip().upper()
+            gname = (r.product_goods_name or "").strip().upper()
+            if gn == ku or gname == ku:
+                out.append(r)
+            elif gn and (gn.endswith(ku) or ku.endswith(gn)):
+                out.append(r)
+        return out
+
+    # 条码首段料号优先（比打印里误存的品名更准），再试打印机型/品名
+    for key in (mat_from_bc, model):
+        matched = _match_rows(key)
+        if matched:
+            return matched[:limit]
+    return rows[:limit]
+
+
 @router.get("/search", response_model=List[PackingSearchOrderOut])
 def search_orders(
     keyword: str = Query("", min_length=0),
     limit: int = Query(20, ge=1, le=50),
+    category: str = Query("", description="board=PCBA / finished=成品；空=不限"),
     db: Session = Depends(get_db),
 ):
+    from packing_service import pack_category_matches, resolve_pack_order_category
+
+    kw = keyword.strip()
     q = db.query(SrmOrder).filter(SrmOrder.is_completed.is_(False))
-    if keyword.strip():
-        like = f"%{keyword.strip()}%"
+    if kw:
+        like = f"%{kw}%"
         q = q.filter(
             (SrmOrder.purchase_no.like(like))
+            | (SrmOrder.workorder_no.like(like))
             | (SrmOrder.product_goods_no.like(like))
             | (SrmOrder.product_goods_name.like(like))
         )
-    orders = q.order_by(SrmOrder.purchase_date.desc(), SrmOrder.id.desc()).limit(limit * 3).all()
+    want = (category or "").strip().lower()
+    fetch_n = limit * (8 if want else 3)
+    orders = q.order_by(SrmOrder.purchase_date.desc(), SrmOrder.id.desc()).limit(fetch_n).all()
     # 同采购单若已有镭雕登记，只展示登记机型对应行（避免 9384/9547 串行）；
     # 用户明确搜了机型时保留命中行，避免 PDA/包装搜不到电脑列表已有的在制单
-    orders = filter_orders_by_laser_register(db, orders, preserve_keyword=keyword.strip())[:limit]
+    orders = filter_orders_by_laser_register(db, orders, preserve_keyword=kw)
+    # 板码认单：like 搜不到 GL- 板码；用打印/镭雕/过站反查，直接带出订单+工单号
+    if kw:
+        by_bc = _packing_orders_from_barcode(db, kw, limit=limit)
+        if by_bc:
+            ku = kw.upper()
+            exact_text = any(
+                (o.purchase_no or "").upper() == ku
+                or (o.workorder_no or "").upper() == ku
+                or (o.product_goods_no or "").upper() == ku
+                for o in orders
+            )
+            if not orders or not exact_text:
+                orders = list(by_bc)
+            else:
+                seen = {o.line_key for o in orders}
+                for o in by_bc:
+                    if o.line_key not in seen:
+                        orders.insert(0, o)
+                        seen.add(o.line_key)
+    if want:
+        orders = [
+            o
+            for o in orders
+            if pack_category_matches(
+                resolve_pack_order_category(
+                    db, purchase_no=o.purchase_no or "", line_key=o.line_key or ""
+                ),
+                want,
+            )
+        ]
+    orders = orders[:limit]
     stats_map = get_scan_stats(db, [o.line_key for o in orders])
     return [
         PackingSearchOrderOut(
             line_key=o.line_key,
             purchase_no=o.purchase_no,
+            workorder_no=(getattr(o, "workorder_no", None) or "") or None,
             customer_name=o.customer_name,
             product_goods_no=o.product_goods_no,
             product_goods_name=o.product_goods_name,
@@ -265,6 +410,7 @@ def packing_box_open(
             line_key=payload.line_key,
             qty_target=payload.qty_target,
             operator=operator,
+            force_new=bool(getattr(payload, "force_new", False)),
         )
         db.commit()
         return data
@@ -286,6 +432,47 @@ def packing_box_seal(
     operator = (principal.display_name or principal.username or "").strip()
     try:
         data = seal_pack_box(db, box_id=payload.box_id, operator=operator)
+        db.commit()
+        return data
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/box/set-target")
+def packing_box_set_target(
+    payload: PackBoxSetTargetIn,
+    db: Session = Depends(get_db),
+    principal=Depends(require_system_auth),
+):
+    """开箱中修改每箱数量（解决误开成 2 片后改不了）。"""
+    assert_scan_kind_allowed(principal, "packing")
+    operator = (principal.display_name or principal.username or "").strip()
+    try:
+        data = set_pack_box_qty_target(
+            db,
+            box_id=payload.box_id,
+            qty_target=payload.qty_target,
+            operator=operator,
+        )
+        db.commit()
+        return data
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/box/cancel-empty")
+def packing_box_cancel_empty(
+    payload: PackBoxCancelEmptyIn,
+    db: Session = Depends(get_db),
+    principal=Depends(require_system_auth),
+):
+    """作废空的开箱中箱子，回到可重设每箱数量。"""
+    assert_scan_kind_allowed(principal, "packing")
+    operator = (principal.display_name or principal.username or "").strip()
+    try:
+        data = cancel_empty_open_box(db, box_id=payload.box_id, operator=operator)
         db.commit()
         return data
     except ValueError as exc:
@@ -505,11 +692,25 @@ def shipment_records_export(
 @router.get("/box-lookup")
 def packing_box_lookup(
     q: str = Query(..., min_length=1, max_length=128),
+    category: str = Query("", description="board=PCBA / finished=成品；空=不限"),
     db: Session = Depends(get_db),
 ):
     """PDA 查箱号：扫板码或箱号，只读。"""
     try:
-        return lookup_pack_box_query(db, q)
+        return lookup_pack_box_query(db, q, category=category)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/box/{box_no}")
+def packing_box_trace(
+    box_no: str,
+    category: str = Query("", description="board=PCBA / finished=成品；空=不限"),
+    db: Session = Depends(get_db),
+):
+    """登录态箱号追溯（入库页箱号查询）。"""
+    try:
+        return get_box_trace(db, box_no, category=category)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -522,6 +723,24 @@ def packing_box_label(box_no: str, db: Session = Depends(get_db)):
         msg = str(exc)
         code = 409 if "已打印" in msg else 404
         raise HTTPException(status_code=code, detail=msg) from exc
+
+
+@router.get("/box-label/{box_no}/png")
+def packing_box_label_png(box_no: str, db: Session = Depends(get_db)):
+    """内箱标签 PNG，供装箱电脑静默打印助手直接 PrintTo。"""
+    try:
+        data = build_product_label_for_box(db, box_no)
+    except ValueError as exc:
+        msg = str(exc)
+        code = 409 if "已打印" in msg else 404
+        raise HTTPException(status_code=code, detail=msg) from exc
+    label = (data.get("labels") or [None])[0] or {}
+    png = render_box_label_png_bytes(label, box_no)
+    return Response(
+        content=png,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/box-label/{box_no}/printed")
@@ -578,8 +797,11 @@ def _inbound_scan_query(
     if status in ("pending", "shipped"):
         q = q.filter(OrderScan.status == status)
     kw = (keyword or "").strip()
-    if kw.upper().startswith("BX-"):
+    kw_up = kw.upper()
+    if kw_up.startswith("JL-") or kw_up.startswith("BX-"):
         box = db.query(ShipmentBox).filter(ShipmentBox.box_no == kw).first()
+        if not box:
+            box = db.query(ShipmentBox).filter(ShipmentBox.box_no == kw_up).first()
         if not box:
             box = (
                 db.query(ShipmentBox)
@@ -746,6 +968,7 @@ def ship_order(
             logistics=payload.logistics or "",
             remark=payload.remark or "",
             operator=payload.operator or "",
+            ship_plan_id=payload.ship_plan_id,
         )
         db.commit()
         db.refresh(shipment)
@@ -775,6 +998,7 @@ def ship_multi_orders(
             logistics=payload.logistics or "",
             remark=payload.remark or "",
             operator=operator,
+            ship_plan_id=payload.ship_plan_id,
         )
         db.commit()
         return ShipmentMultiOut(**result)
@@ -906,7 +1130,7 @@ def pending_ship_approvals(
     return {
         "items": list_pending_ship_approvals(db, limit=limit),
         "can_approve": is_ship_approver_username(principal.username),
-        "approver_usernames": ["dxgc", "dxgc002", "WGQ"],
+        "approver_usernames": ["admin", "WGQ", "dx001", "dx002"],
     }
 
 
@@ -931,11 +1155,11 @@ def approve_ship_order(
     db: Session = Depends(get_db),
     principal=Depends(require_system_auth),
 ):
-    """确认已发货：仅 dxgc / dxgc002 / WGQ。确认后才计入成品发货「已发货」。"""
+    """确认已发货：仅审批人。确认后才计入成品发货「已发货」。"""
     if not is_ship_approver_username(principal.username):
         raise HTTPException(
             status_code=403,
-            detail="仅 dxgc / dxgc002 / WGQ 可确认已发货",
+            detail="无发货确认权限",
         )
     try:
         result = approve_shipments(
@@ -951,13 +1175,64 @@ def approve_ship_order(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/ship/approve-merge", response_model=ShipmentApproveOut)
+def approve_merge_ship_orders(
+    payload: ShipmentApproveMergeIn,
+    db: Session = Depends(get_db),
+    principal=Depends(require_system_auth),
+):
+    """销售出库：勾选多笔待审出库，同客户合并一张送货单并审核。"""
+    if not is_ship_approver_username(principal.username):
+        raise HTTPException(
+            status_code=403,
+            detail="无发货确认权限",
+        )
+    try:
+        result = merge_and_approve_shipments(
+            db,
+            shipment_ids=list(payload.shipment_ids or []),
+            approver=(principal.username or "").strip(),
+        )
+        db.commit()
+        return ShipmentApproveOut(**result)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/ship/approve/reverse", response_model=ShipmentApproveReverseOut)
+def reverse_ship_approve_order(
+    payload: ShipmentApproveIn,
+    db: Session = Depends(get_db),
+    principal=Depends(require_system_auth),
+):
+    """反审确认已发货：approved → pending，扫码/箱态回 awaiting_approve。"""
+    if not is_ship_approver_username(principal.username):
+        raise HTTPException(
+            status_code=403,
+            detail="无发货确认反审权限",
+        )
+    try:
+        result = reverse_ship_approve(
+            db,
+            shipment_id=payload.shipment_id,
+            slip_id=payload.slip_id,
+            operator=(principal.username or "").strip(),
+        )
+        db.commit()
+        return ShipmentApproveReverseOut(**result)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/ship/backfill", response_model=ShipmentBackfillOut)
 def backfill_historical_ship(
     payload: ShipmentBackfillIn,
     db: Session = Depends(get_db),
-    principal=Depends(require_system_auth),
+    principal=Depends(require_admin),
 ):
-    """历史发货补录：对齐上线前客户已收货。不改动生产扫码 register_scan。"""
+    """历史发货补录：对齐上线前客户已收货。仅管理员。不改动生产扫码 register_scan。"""
     _require_ship_operate(principal)
     operator = (payload.operator or "").strip() or (
         principal.display_name or principal.username or ""
@@ -1103,10 +1378,14 @@ def legacy_wang123_stats(db: Session = Depends(get_db), principal=Depends(requir
 
 
 @public_router.get("/box/{box_no}")
-def public_box_trace(box_no: str, db: Session = Depends(get_db)):
+def public_box_trace(
+    box_no: str,
+    category: str = Query("", description="board=PCBA / finished=成品；空=不限"),
+    db: Session = Depends(get_db),
+):
     """扫箱码：本箱板码 + 订单/型号/出货日。内网只读，无需登录。"""
     try:
-        return get_box_trace(db, box_no)
+        return get_box_trace(db, box_no, category=category)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1114,10 +1393,160 @@ def public_box_trace(box_no: str, db: Session = Depends(get_db)):
 @public_router.get("/box-by-barcode")
 def public_box_by_barcode(
     barcode: str = Query(..., min_length=1, max_length=128),
+    category: str = Query("", description="board=PCBA / finished=成品；空=不限"),
     db: Session = Depends(get_db),
 ):
     """用板码反查所在发货箱。"""
     try:
-        return get_box_trace_by_barcode(db, barcode)
+        return get_box_trace_by_barcode(db, barcode, category=category)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@public_router.get("/label-agent/queue", dependencies=[Depends(_require_label_agent_key)])
+def label_agent_queue(
+    limit: int = Query(20, ge=1, le=100),
+    station_id: str = Query("", description="本机工位号，只拉本机任务"),
+):
+    """装箱电脑助手轮询待打标签（按 station_id 分流，互不串台）。"""
+    from label_print_queue import list_pending
+
+    sid = (station_id or "").strip()
+    return {"ok": True, "station_id": sid, "jobs": list_pending(limit, station_id=sid or None)}
+
+
+@public_router.post("/label-agent/clear-queue", dependencies=[Depends(_require_label_agent_key)])
+def label_agent_clear_queue(payload: dict | None = None):
+    """清空待打队列。带 station_id 时只清本工位，避免误清其它电脑。"""
+    from label_print_queue import clear_pending
+
+    body = payload or {}
+    detail = str(body.get("detail") or "agent_restart_clear")
+    sid = str(body.get("station_id") or "").strip()
+    return {"ok": True, **clear_pending(detail=detail, station_id=sid or None)}
+
+
+@public_router.post("/label-agent/ack", dependencies=[Depends(_require_label_agent_key)])
+def label_agent_ack(payload: dict):
+    from label_print_queue import ack_job
+
+    job_id = str((payload or {}).get("id") or "").strip()
+    ok = bool((payload or {}).get("ok", True))
+    detail = str((payload or {}).get("detail") or "")
+    try:
+        return {"ok": True, "job": ack_job(job_id, ok=ok, detail=detail)}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _apply_label_supplier_override(label: dict, supplier: str = "") -> dict:
+    """装箱电脑本机设置的抬头公司名（与改打印机名同级的本机配置）。"""
+    name = (supplier or "").strip()
+    if name:
+        label = dict(label or {})
+        label["supplier"] = name[:80]
+    return label
+
+
+@public_router.get("/label-agent/png/{box_no}", dependencies=[Depends(_require_label_agent_key)])
+def label_agent_png(
+    box_no: str,
+    supplier: str = Query("", description="本机覆盖标签抬头公司名"),
+    db: Session = Depends(get_db),
+):
+    """助手下载标签 PNG（内网，无需登录）。"""
+    try:
+        data = build_product_label_for_box(db, box_no)
+    except ValueError as exc:
+        msg = str(exc)
+        code = 409 if "已打印" in msg else 404
+        raise HTTPException(status_code=code, detail=msg) from exc
+    label = _apply_label_supplier_override((data.get("labels") or [None])[0] or {}, supplier)
+    png = render_box_label_png_bytes(label, box_no)
+    return Response(
+        content=png,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@public_router.get("/label-agent/html/{box_no}", dependencies=[Depends(_require_label_agent_key)])
+def label_agent_html(
+    box_no: str,
+    supplier: str = Query("", description="本机覆盖标签抬头公司名"),
+    db: Session = Depends(get_db),
+):
+    """助手下载与网页模板一致的内箱标签 HTML（Chrome 静默打印用）。"""
+    try:
+        data = build_product_label_for_box(db, box_no)
+    except ValueError as exc:
+        msg = str(exc)
+        code = 409 if "已打印" in msg else 404
+        raise HTTPException(status_code=code, detail=msg) from exc
+    label = _apply_label_supplier_override((data.get("labels") or [None])[0] or {}, supplier)
+    html = build_box_label_html(label, box_no)
+    return Response(
+        content=html.encode("utf-8"),
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@public_router.get("/label-agent/pdf/{box_no}", dependencies=[Depends(_require_label_agent_key)])
+def label_agent_pdf(
+    box_no: str,
+    supplier: str = Query("", description="本机覆盖标签抬头公司名"),
+    db: Session = Depends(get_db),
+):
+    """精确 80×80mm PDF，助手按此出纸（与调好的网页模板对齐）。"""
+    try:
+        data = build_product_label_for_box(db, box_no)
+    except ValueError as exc:
+        msg = str(exc)
+        code = 409 if "已打印" in msg else 404
+        raise HTTPException(status_code=code, detail=msg) from exc
+    label = _apply_label_supplier_override((data.get("labels") or [None])[0] or {}, supplier)
+    pdf = render_box_label_pdf_bytes(label, box_no)
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'inline; filename="{box_no}.pdf"',
+        },
+    )
+
+
+@router.post("/box-label/{box_no}/queue-print")
+def packing_box_label_queue_print(box_no: str, payload: dict | None = None):
+    """前端封箱后入队；须带本机 station_id，各电脑只打自己的标签。"""
+    from label_print_queue import enqueue_box_label_print
+
+    body = payload or {}
+    sid = str(body.get("station_id") or "").strip()
+    try:
+        job = enqueue_box_label_print(box_no, reason="frontend", station_id=sid)
+        return {"ok": True, "job": job}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/box-label/{box_no}/queue-cancel")
+def packing_box_label_queue_cancel(box_no: str, payload: dict | None = None):
+    """本机已静默打出时取消队列，避免助手再打。"""
+    from label_print_queue import cancel_pending_box
+
+    detail = str((payload or {}).get("detail") or "local_printed")
+    return {"ok": True, **cancel_pending_box(box_no, detail=detail)}
+
+
+@router.get("/box-label/{box_no}/queue-status")
+def packing_box_label_queue_status(
+    box_no: str,
+    station_id: str = Query("", description="本机工位号"),
+):
+    """前端等待助手出纸时轮询：仍 pending 则未出。"""
+    from label_print_queue import pending_for_box
+
+    job = pending_for_box(box_no, station_id=station_id)
+    return {"ok": True, "pending": bool(job), "job": job}

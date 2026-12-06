@@ -103,15 +103,14 @@
         <div class="pda-label">入箱记录</div>
         <div v-for="b in boxRecords" :key="b.id" class="pda-box-row">
           <span>{{ b.box_no }} · {{ b.qty }}片</span>
-          <span v-if="isBoxLabelPrinted(b)" class="pda-hint" style="margin: 0">已打印</span>
           <button
-            v-else-if="b.status && b.status !== 'open'"
+            v-if="b.status && b.status !== 'open'"
             type="button"
             class="pda-btn secondary"
             style="margin: 0; padding: 6px 10px; width: auto"
             @click="openBoxLabelPrint(b.box_no)"
           >
-            打印
+            {{ isBoxLabelPrinted(b) ? '再打印' : '打印' }}
           </button>
         </div>
       </div>
@@ -193,8 +192,8 @@ import {
   isBoxLabelPrinted,
   onBoxLabelPrinted,
   openBoxLabelPrint,
+  printBoxLabelDirect,
   openPackBox,
-  promptNextBoxQty,
   sealPackBox,
   submitScan,
   type PackBoxInfo,
@@ -266,11 +265,15 @@ const hintText = computed(() => {
   const model = order.value?.product_goods_no || ''
   const modelHint = model ? `（机型 ${model}）` : ''
   if (station.value === 'smt') return `SMT 手工补录${modelHint}，须与当前订单机型一致`
+  if (station.value === 'prep') return `成型不支持扫码，请在电脑端订单进度确认完成${modelHint}`
   if (station.value === 'plugin') return `插件卡控${modelHint}：按工序对照是否验 AOI`
   if (station.value === 'post_solder') return `后焊卡控：须先过插件${modelHint}`
-  if (station.value === 'coating') return `三防卡控：须先后焊；若勾 ICT 则验 ICT${modelHint}`
+  if (station.value === 'burn') return `烧录过站${modelHint}`
+  if (station.value === 'coating') return `涂覆卡控：须先后焊；若勾 ICT 则验 ICT${modelHint}`
+  if (station.value === 'assy') return `组装过站${modelHint}`
+  if (station.value === 'assy_fct') return `整测过站${modelHint}`
   if (station.value === 'packing') return `包装入箱：先设每箱数量再扫板，板码只扫一遍`
-  return ''
+  return `扫板码过站${modelHint}`
 })
 
 const slideFillPx = computed(() => Math.max(THUMB_SIZE, slideX.value + THUMB_SIZE))
@@ -411,7 +414,7 @@ function changeOrder() {
     router.replace({ name: 'pda-home' })
     return
   }
-  router.replace({ name: 'pda-resolve', query: { station: station.value } })
+  router.replace({ name: 'pda-order-pick', query: { station: station.value } })
 }
 
 function goBoxQuery() {
@@ -473,9 +476,9 @@ async function onSubmit() {
 }
 
 async function doSmt(code: string) {
-  // SMT 手工补录也走统一过站 API，写 MRS W07
+  // SMT 手工补录也走统一过站 API，写本厂 smt
   const res = await submitProcessScan({
-    station: 'W07',
+    station: 'smt',
     barcode: code,
     purchase_no: order.value!.purchase_no,
     model_code: order.value!.product_goods_no || undefined,
@@ -515,7 +518,7 @@ async function doProcess(code: string, st: ProcessStation) {
     speakScanMessage(lastMsg.value, 'warn')
   } else if (res.pre_oven_confirm_required && res.barcode && st === 'post_solder') {
     lastKind.value = 'warn'
-    lastMsg.value = res.message || '炉前AOI不良'
+    lastMsg.value = res.message || '插件AOI不良'
     speakScanMessage(lastMsg.value, 'warn')
     preOvenConfirmPayload.value = {
       barcode: res.barcode,
@@ -616,12 +619,6 @@ async function onAbsorbLoose() {
 }
 
 function printLastSealed() {
-  const rec = boxRecords.value.find((b) => b.box_no === lastSealedNo.value)
-  if (isBoxLabelPrinted(rec)) {
-    lastKind.value = 'warn'
-    lastMsg.value = '该箱二维码已打印，不能再打'
-    return
-  }
   if (lastSealedNo.value) openBoxLabelPrint(lastSealedNo.value)
 }
 
@@ -629,14 +626,16 @@ async function afterPdaSealed(sealedNo: string, prevTarget: number) {
   lastSealedNo.value = sealedNo
   currentBox.value = null
   lastKind.value = 'ok'
-  lastMsg.value = `已封箱 ${sealedNo}，记录已保留，可打印二维码`
+  lastMsg.value = `已封箱 ${sealedNo}，正在打印标签…`
   speakScanMessage('本箱已满', 'ok')
+  await printBoxLabelDirect(sealedNo)
+  lastMsg.value = `已封箱 ${sealedNo}，标签已送打`
   await loadPackBox()
-  const next = await promptNextBoxQty(sealedNo, prevTarget)
-  if (next && order.value?.line_key) {
+  const next = Math.max(1, Number(prevTarget) || Number(qtyTarget.value) || 60)
+  if (order.value?.line_key) {
     qtyTarget.value = next
     currentBox.value = await openPackBox(order.value.line_key, next)
-    lastMsg.value = `已开下一箱 ${currentBox.value.box_no}`
+    lastMsg.value = `已开下一箱 ${currentBox.value.box_no}（每箱 ${next}）`
     return
   }
   try {
@@ -742,6 +741,102 @@ async function doPacking(code: string) {
 </script>
 
 <style scoped>
+.pda-body {
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 14px 14px 32px;
+  min-height: 100dvh;
+  box-sizing: border-box;
+}
+.pda-banner {
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-size: 14px;
+  line-height: 1.55;
+  margin-bottom: 10px;
+}
+.pda-banner .row {
+  margin: 0;
+}
+.pda-hint {
+  margin: 0 0 10px;
+  color: #64748b;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.pda-label {
+  display: block;
+  font-size: 12px;
+  color: #64748b;
+  margin-bottom: 6px;
+}
+.pda-input {
+  width: 100%;
+  height: 48px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  padding: 0 12px;
+  font-size: 18px;
+  box-sizing: border-box;
+  margin-bottom: 10px;
+}
+.pda-input.scan {
+  letter-spacing: 0.02em;
+}
+.pda-btn {
+  width: 100%;
+  border: 0;
+  border-radius: 12px;
+  padding: 14px 12px;
+  font-size: 16px;
+  font-weight: 650;
+  cursor: pointer;
+  margin-top: 8px;
+  background: #1d4ed8;
+  color: #fff;
+}
+.pda-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.pda-btn.secondary {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+.pda-btn.success {
+  background: #15803d;
+}
+.pda-btn.warn {
+  background: #c2410c;
+  color: #fff;
+}
+.pda-btn.ghost {
+  background: transparent;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+.pda-result {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.pda-result.ok {
+  background: #ecfdf5;
+  color: #065f46;
+}
+.pda-result.warn {
+  background: #fff7ed;
+  color: #9a3412;
+}
+.pda-result.err {
+  background: #fef2f2;
+  color: #991b1b;
+}
 .pda-box-panel {
   margin-bottom: 12px;
 }
@@ -767,5 +862,81 @@ async function doPacking(code: string) {
   align-items: center;
   gap: 8px;
   margin-top: 6px;
+}
+.pda-guard-screen {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 20px 16px 24px;
+  box-sizing: border-box;
+}
+.pda-guard-hidden-input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+.pda-guard-screen-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+}
+.pda-guard-screen-title {
+  font-size: 28px;
+  font-weight: 700;
+}
+.pda-guard-screen-sub,
+.pda-guard-screen-meta,
+.pda-guard-screen-idle {
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.pda-guard-screen-foot {
+  padding-top: 16px;
+}
+.pda-slide-track {
+  position: relative;
+  height: 56px;
+  border-radius: 999px;
+  background: #1e293b;
+  overflow: hidden;
+  touch-action: none;
+}
+.pda-slide-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: #334155;
+}
+.pda-slide-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  color: #cbd5e1;
+  pointer-events: none;
+}
+.pda-slide-thumb {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  width: 48px;
+  height: 48px;
+  border-radius: 999px;
+  background: #38bdf8;
+  color: #0f172a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
 }
 </style>

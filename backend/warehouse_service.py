@@ -275,6 +275,40 @@ def reject_issue(db: Session, issue_id: int, principal: AuthPrincipal, remark: O
     return issue
 
 
+def reverse_issue(db: Session, issue_id: int, principal: AuthPrincipal) -> StockIssue:
+    """反审部门领料确认：库存回库并重新锁定，单据回待确认。"""
+    issue = db.query(StockIssue).filter(StockIssue.id == issue_id).first()
+    if not issue:
+        raise HTTPException(status_code=404, detail="发料单不存在")
+    if issue.status != ISSUE_STATUS_CONFIRMED:
+        raise HTTPException(status_code=400, detail="仅已确认领料可反审")
+    if principal.is_dept and principal.department != issue.department:
+        raise HTTPException(status_code=403, detail="只能反审本部门发料单")
+    material = get_material(db, issue.material_id)
+    qty = float(issue.qty or 0)
+    material.qty = round(float(material.qty or 0) + qty, 4)
+    material.locked_qty = round(float(material.locked_qty or 0) + qty, 4)
+    material.updated_at = datetime.utcnow()
+    op = principal.display_name or principal.username
+    _append_ledger(
+        db,
+        material,
+        "issue_out_reverse",
+        qty,
+        ref_no=issue.issue_no,
+        department=issue.department,
+        operator=op,
+        remark=f"领料确认反审 {issue.issue_no}",
+        giver=op,
+        receiver=issue.operator,
+    )
+    issue.status = ISSUE_STATUS_PENDING
+    issue.confirmed_by = None
+    issue.confirmed_at = None
+    db.flush()
+    return issue
+
+
 def create_return(
     db: Session,
     material_id: int,
@@ -347,5 +381,52 @@ def reject_return(db: Session, return_id: int, operator: str, remark: Optional[s
     row.confirmed_at = datetime.utcnow()
     if remark:
         row.remark = (row.remark or "") + f" | 驳回: {remark}"
+    db.flush()
+    return row
+
+
+def reverse_return(db: Session, return_id: int, operator: str) -> StockReturn:
+    """反审仓库退料确认：扣回退入库存，单据回待仓库确认。"""
+    row = db.query(StockReturn).filter(StockReturn.id == return_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="退料单不存在")
+    if row.status != RETURN_STATUS_CONFIRMED:
+        raise HTTPException(status_code=400, detail="仅已确认退料可反审")
+    material = get_material(db, row.material_id)
+    qty = float(row.qty or 0)
+    avail = round(float(material.qty or 0) - float(material.locked_qty or 0), 4)
+    if qty > avail + 1e-9:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{material.material_code} 可用不足（{avail:g}），退料可能已领走，不能反审",
+        )
+    material.qty = round(float(material.qty or 0) - qty, 4)
+    material.updated_at = datetime.utcnow()
+    _append_ledger(
+        db,
+        material,
+        "return_in_reverse",
+        -qty,
+        ref_no=row.return_no,
+        department=row.department,
+        operator=operator,
+        remark=f"退料确认反审 {row.return_no}",
+        giver=operator,
+        receiver=row.applicant,
+    )
+    for sir in (
+        db.query(StockInRecord)
+        .filter(
+            StockInRecord.receipt_no == row.return_no,
+            StockInRecord.source == "return",
+            StockInRecord.status == "approved",
+        )
+        .all()
+    ):
+        sir.status = "rejected"
+        sir.remark = ((sir.remark or "") + f" · 退料反审 {operator}").strip(" ·")
+    row.status = RETURN_STATUS_PENDING
+    row.confirmed_by = None
+    row.confirmed_at = None
     db.flush()
     return row

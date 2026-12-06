@@ -265,6 +265,8 @@ def create_ship_from_ww(db: Session, ww_id: int, *, user: str) -> OutsourceShipD
 
 
 def confirm_ship(db: Session, ship_id: int, *, user: str) -> OutsourceShipDoc:
+    from warehouse_service import _append_ledger
+
     doc = db.query(OutsourceShipDoc).filter(OutsourceShipDoc.id == ship_id).first()
     if not doc:
         raise ValueError("发料单不存在")
@@ -282,6 +284,15 @@ def confirm_ship(db: Session, ship_id: int, *, user: str) -> OutsourceShipDoc:
             raise ValueError(f"{ln.material_code} 可用库存不足（可用 {avail}）")
         mat.qty = round(float(mat.qty or 0) - qty, 4)
         mat.updated_at = _now()
+        _append_ledger(
+            db,
+            mat,
+            "outsource_ship",
+            -qty,
+            ref_no=doc.ship_no,
+            operator=user,
+            remark=f"委外发料 {doc.ship_no}",
+        )
         if ln.ww_line_id:
             wln = db.query(OutsourceOrderLine).filter(OutsourceOrderLine.id == ln.ww_line_id).first()
             if wln:
@@ -292,6 +303,59 @@ def confirm_ship(db: Session, ship_id: int, *, user: str) -> OutsourceShipDoc:
     if ww.status == "confirmed":
         ww.status = "shipped"
         _touch(ww)
+    db.flush()
+    return doc
+
+
+def reverse_ship(db: Session, ship_id: int, *, user: str) -> OutsourceShipDoc:
+    """反审委外发料：回库、回退 shipped_qty，单据回草稿。已有入库的委外单仍允许反审发料（数量闸在入库侧）。"""
+    from warehouse_service import _append_ledger
+
+    doc = db.query(OutsourceShipDoc).filter(OutsourceShipDoc.id == ship_id).first()
+    if not doc:
+        raise ValueError("发料单不存在")
+    if doc.status != "confirmed":
+        raise ValueError(f"发料单状态 {doc.status} 不可反审，仅已确认可反审")
+    ww, _ = get_ww(db, doc.ww_id)
+    lines = db.query(OutsourceShipLine).filter(OutsourceShipLine.ship_id == ship_id).all()
+    for ln in lines:
+        qty = float(ln.qty or 0)
+        if qty <= 0:
+            continue
+        mat = _get_or_create_material(
+            db, stock_owner=ww.stock_owner or "internal", material_code=ln.material_code, material_name=ln.material_name
+        )
+        mat.qty = round(float(mat.qty or 0) + qty, 4)
+        mat.updated_at = _now()
+        _append_ledger(
+            db,
+            mat,
+            "outsource_ship_reverse",
+            qty,
+            ref_no=doc.ship_no,
+            operator=user,
+            remark=f"委外发料反审 {doc.ship_no}",
+        )
+        if ln.ww_line_id:
+            wln = db.query(OutsourceOrderLine).filter(OutsourceOrderLine.id == ln.ww_line_id).first()
+            if wln:
+                wln.shipped_qty = max(0.0, round(float(wln.shipped_qty or 0) - qty, 4))
+    doc.status = "draft"
+    doc.confirmed_at = None
+    _touch(doc)
+    if ww.status == "shipped":
+        other = (
+            db.query(OutsourceShipDoc)
+            .filter(
+                OutsourceShipDoc.ww_id == ww.id,
+                OutsourceShipDoc.id != doc.id,
+                OutsourceShipDoc.status == "confirmed",
+            )
+            .first()
+        )
+        if not other:
+            ww.status = "confirmed"
+            _touch(ww)
     db.flush()
     return doc
 
@@ -468,6 +532,36 @@ def judge_inspect(db: Session, iid: int, judgments: list[dict], *, user: str) ->
     return insp
 
 
+def reverse_inspect(db: Session, iid: int, *, user: str = "") -> OutsourceInspect:
+    """反审委外 IQC 判定：回退 WW 行 pass/fail，送检回草稿。已有入库/退货下游则禁止。"""
+    insp, lines = get_inspect(db, iid)
+    if insp.status != "judged":
+        raise ValueError(f"送检单状态 {insp.status} 不可反审判定，仅已判定可反审")
+    downstream = db.query(OutsourceReceipt).filter(OutsourceReceipt.inspect_id == insp.id).first()
+    if downstream:
+        raise ValueError(f"已生成入库单 {downstream.receipt_no}，请先处理该入库单后再反审判定")
+    ret_dn = db.query(OutsourceReturn).filter(OutsourceReturn.inspect_id == insp.id).first()
+    if ret_dn:
+        raise ValueError(f"已生成退货单 {ret_dn.return_no}，请先反审退货后再反审判定")
+    for ln in lines:
+        p = float(ln.pass_qty or 0)
+        f = float(ln.fail_qty or 0)
+        if ln.ww_line_id and (p > 0 or f > 0):
+            wln = db.query(OutsourceOrderLine).filter(OutsourceOrderLine.id == ln.ww_line_id).first()
+            if wln:
+                wln.pass_qty = max(0.0, round(float(wln.pass_qty or 0) - p, 4))
+                wln.fail_qty = max(0.0, round(float(wln.fail_qty or 0) - f, 4))
+        ln.pass_qty = 0.0
+        ln.fail_qty = 0.0
+    insp.status = "draft"
+    insp.result = ""
+    insp.judged_by = ""
+    insp.judged_at = None
+    _touch(insp)
+    db.flush()
+    return insp
+
+
 # —— 委托入库 ——
 
 
@@ -579,17 +673,34 @@ def post_receipt(db: Session, rid: int, *, user: str) -> OutsourceReceipt:
         if ww.status in ("confirmed", "shipped"):
             ww.status = "partial"
     _touch(ww)
-    db.add(
-        ApPayableStub(
-            source_type="outsource_receipt",
-            source_id=rec.id,
-            source_no=rec.receipt_no,
-            supplier_name=ww.supplier_name or "",
-            amount=round(amount, 4),
-            status="pending",
-            remark="委外委托入库过账自动生成（阶段9正式启用）",
+    stub = (
+        db.query(ApPayableStub)
+        .filter(
+            ApPayableStub.source_type == "outsource_receipt",
+            ApPayableStub.source_id == rec.id,
         )
+        .order_by(ApPayableStub.id.desc())
+        .first()
     )
+    if stub:
+        stub.source_no = rec.receipt_no
+        stub.supplier_name = ww.supplier_name or ""
+        stub.amount = round(amount, 4)
+        stub.settled_amount = 0.0
+        stub.status = "pending"
+        stub.remark = "委外委托入库过账自动生成（复用原应付）"
+    else:
+        db.add(
+            ApPayableStub(
+                source_type="outsource_receipt",
+                source_id=rec.id,
+                source_no=rec.receipt_no,
+                supplier_name=ww.supplier_name or "",
+                amount=round(amount, 4),
+                status="pending",
+                remark="委外委托入库过账自动生成（阶段9正式启用）",
+            )
+        )
     db.flush()
     try:
         from gl_service import voucher_from_outsource_receipt
@@ -599,6 +710,99 @@ def post_receipt(db: Session, rid: int, *, user: str) -> OutsourceReceipt:
         )
     except Exception:
         pass
+    # 委外过账与 MC 欠料刷新同一事务：失败则整单回滚。
+    try:
+        from mc_workbench_service import refresh_mc_shortage_after_inbound
+
+        codes = [str(ln.material_code or "").strip() for ln in lines if (ln.material_code or "").strip()]
+        refresh_mc_shortage_after_inbound(db, material_codes=codes, operator=user or "委外入库")
+    except Exception as exc:
+        raise ValueError(f"欠料刷新失败，本次过账已回滚：{exc}") from exc
+    return rec
+
+
+def reverse_receipt(db: Session, rid: int, *, user: str) -> OutsourceReceipt:
+    """反审委外入库：扣库存、作废流水、回退已收、应付 void，单据回草稿。"""
+    from models import StockInRecord
+    from warehouse_service import _append_ledger
+
+    rec, lines = get_receipt(db, rid)
+    if rec.status != "posted":
+        raise ValueError(f"入库单状态 {rec.status} 不可反审，仅已过账可反审")
+    stubs = (
+        db.query(ApPayableStub)
+        .filter(ApPayableStub.source_type == "outsource_receipt", ApPayableStub.source_id == rec.id)
+        .all()
+    )
+    for stub in stubs:
+        st = (stub.status or "").strip()
+        if st and st not in ("pending", "open", "draft"):
+            raise ValueError(f"应付已处理（{st}），不能反审委外入库")
+    ww, _ = get_ww(db, rec.ww_id)
+    si_rows = (
+        db.query(StockInRecord)
+        .filter(
+            StockInRecord.source == "outsource",
+            StockInRecord.receipt_no == rec.receipt_no,
+            StockInRecord.status != "void",
+        )
+        .all()
+    )
+    now = _now()
+    for row in si_rows:
+        qty = float(row.qty or 0)
+        if qty <= 0:
+            row.status = "void"
+            continue
+        mat = db.query(WarehouseMaterial).filter(WarehouseMaterial.id == int(row.material_id)).first()
+        if not mat:
+            raise ValueError(f"{row.material_code} 库存行不存在，无法反审")
+        avail = round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
+        if qty > avail + 1e-9:
+            raise ValueError(f"{row.material_code} 可用不足（{avail:g}），可能已领走，不能反审")
+        mat.qty = round(float(mat.qty or 0) - qty, 4)
+        mat.updated_at = now
+        _append_ledger(
+            db,
+            mat,
+            "stock_in_reverse",
+            -qty,
+            ref_no=rec.receipt_no,
+            operator=user,
+            remark=f"委外入库反审 {rec.receipt_no}",
+        )
+        row.status = "void"
+    for ln in lines:
+        qty = float(ln.qty or 0)
+        if qty <= 0 or not ln.ww_line_id:
+            continue
+        wln = db.query(OutsourceOrderLine).filter(OutsourceOrderLine.id == ln.ww_line_id).first()
+        if wln:
+            wln.received_qty = max(0.0, round(float(wln.received_qty or 0) - qty, 4))
+    for stub in stubs:
+        stub.status = "void"
+        stub.remark = ((stub.remark or "") + f" · 委外入库反审 {user}").strip(" ·")
+    rec.status = "draft"
+    rec.posted_by = ""
+    rec.posted_at = None
+    _touch(rec)
+    _, ww_lines = get_ww(db, ww.id)
+    if any(float(ln.received_qty or 0) > 1e-6 for ln in ww_lines):
+        if ww.status == "closed":
+            ww.status = "partial"
+    elif any(float(ln.shipped_qty or 0) > 1e-6 for ln in ww_lines):
+        ww.status = "shipped"
+    else:
+        ww.status = "confirmed"
+    _touch(ww)
+    db.flush()
+    try:
+        from mc_workbench_service import refresh_mc_shortage_after_inbound
+
+        codes = [str(ln.material_code or "").strip() for ln in lines if (ln.material_code or "").strip()]
+        refresh_mc_shortage_after_inbound(db, material_codes=codes, operator=user or "委外入库反审")
+    except Exception as exc:
+        raise ValueError(f"欠料刷新失败，本次反审已回滚：{exc}") from exc
     return rec
 
 
@@ -688,6 +892,29 @@ def confirm_return(db: Session, rid: int, *, user: str = "") -> OutsourceReturn:
     if all(float(ln.received_qty or 0) + float(ln.returned_qty or 0) >= float(ln.qty or 0) - 1e-6 for ln in ww_lines):
         if ww.status in ("confirmed", "shipped", "partial"):
             ww.status = "closed"
+            _touch(ww)
+    db.flush()
+    return ret
+
+
+def reverse_return(db: Session, rid: int, *, user: str = "") -> OutsourceReturn:
+    """反审委外退货：回退 returned_qty，单据回草稿；若 WW 因退货关闭则重开。"""
+    ret, lines = get_return(db, rid)
+    if ret.status != "confirmed":
+        raise ValueError(f"退货单状态 {ret.status} 不可反审，仅已确认可反审")
+    for ln in lines:
+        if ln.ww_line_id:
+            wln = db.query(OutsourceOrderLine).filter(OutsourceOrderLine.id == ln.ww_line_id).first()
+            if wln:
+                wln.returned_qty = max(0.0, round(float(wln.returned_qty or 0) - float(ln.qty or 0), 4))
+    ret.status = "draft"
+    _touch(ret)
+    ww, ww_lines = get_ww(db, ret.ww_id)
+    if ww.status == "closed":
+        all_recv = all(float(ln.received_qty or 0) >= float(ln.qty or 0) - 1e-6 for ln in ww_lines)
+        if not all_recv:
+            any_recv = any(float(ln.received_qty or 0) > 1e-9 for ln in ww_lines)
+            ww.status = "partial" if any_recv else "confirmed"
             _touch(ww)
     db.flush()
     return ret

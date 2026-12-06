@@ -1,15 +1,12 @@
 <template>
-  <div class="erp-content">
+  <div class="erp-content mc-page">
     <div class="erp-page-card">
-      <div class="erp-page-toolbar">
-        <div>
-          <h2 style="margin: 0; font-size: 18px">替代料 / 用量管制</h2>
-          <p style="margin: 4px 0 0; color: var(--erp-text-muted); font-size: 13px">
-            按销售订单隔离：可「换料」或「只改用量」→ 审核生效后只改该订单专属 BOM
-          </p>
-        </div>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap">
+      <div class="erp-page-toolbar mc-toolbar">
+        <span class="mc-title">替代料 / 用量管制</span>
+        <span class="mc-sub">按销售订单隔离：可「换料」或「只改用量」→ 审核生效后只改该订单专属 BOM</span>
+        <div class="mc-toolbar-actions">
           <el-button v-if="canEdit" type="primary" @click="openCreate">新建管制单</el-button>
+          <el-button title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">列设置</el-button>
         </div>
       </div>
 
@@ -36,40 +33,45 @@
           </el-form-item>
         </el-form>
 
-        <el-table v-loading="loading" :data="lineRows" stripe border size="small" max-height="calc(100vh - 280px)">
-          <el-table-column prop="so_no" label="销售订单号" width="130" show-overflow-tooltip />
-          <el-table-column prop="model_code" label="主件编码" min-width="130" show-overflow-tooltip />
-          <el-table-column prop="model_name" label="主件描述" min-width="140" show-overflow-tooltip />
-          <el-table-column prop="remove_code" label="主物料编码" min-width="130" show-overflow-tooltip />
-          <el-table-column prop="remove_name" label="主物料规格" min-width="120" show-overflow-tooltip />
-          <el-table-column label="类型" width="96">
+        <el-table v-loading="loading" :data="lineRows" stripe border size="small" height="100%">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <el-tag :type="row.is_qty_change ? 'warning' : 'primary'" size="small" effect="plain">
+              <el-tag
+                v-if="col.key === 'type'"
+                :type="row.is_qty_change ? 'warning' : 'primary'"
+                size="small"
+                effect="plain"
+              >
                 {{ row.is_qty_change ? '变更用量' : '替代料' }}
               </el-tag>
+              <template v-else-if="col.key === 'alt_or_qty'">
+                <span v-if="row.is_qty_change">
+                  原 {{ row.old_qty ?? '—' }} → 新 {{ row.new_qty ?? '—' }}
+                </span>
+                <span v-else>{{ row.add_code || '—' }}{{ row.add_name ? ` · ${row.add_name}` : '' }}</span>
+              </template>
+              <el-tag v-else-if="col.key === 'status'" :type="statusTag(row.status)" size="small">
+                {{ statusLabel(row.status) }}
+              </el-tag>
+              <span v-else>{{ col.prop ? row[col.prop as keyof MaterialControlLineRow] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="替代 / 用量" min-width="180" show-overflow-tooltip>
-            <template #default="{ row }">
-              <span v-if="row.is_qty_change">
-                原 {{ row.old_qty ?? '—' }} → 新 {{ row.new_qty ?? '—' }}
-              </span>
-              <span v-else>{{ row.add_code || '—' }}{{ row.add_name ? ` · ${row.add_name}` : '' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="状态" width="88">
-            <template #default="{ row }">
-              <el-tag :type="statusTag(row.status)" size="small">{{ statusLabel(row.status) }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="control_no" label="管制单号" width="130" show-overflow-tooltip />
-          <el-table-column label="操作" width="320" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="320" fixed="right">
             <template #default="{ row }">
               <el-button size="small" type="primary" plain @click="openDetailById(row.control_id)">
                 {{ canEdit && row.status === 'draft' ? '详情/修改' : '详情' }}
               </el-button>
               <el-button
-                v-if="canEdit && row.status === 'draft'"
+                v-if="canAudit && row.status === 'draft'"
                 size="small"
                 type="primary"
                 :loading="actingId === row.control_id"
@@ -98,7 +100,7 @@
                 恢复草稿
               </el-button>
               <el-button
-                v-if="canEdit && row.status === 'cancelled'"
+                v-if="canDelete && row.status === 'cancelled'"
                 size="small"
                 type="danger"
                 :loading="actingId === row.control_id"
@@ -109,6 +111,18 @@
             </template>
           </el-table-column>
         </el-table>
+
+        <TableLayoutDialog
+          v-model="layoutDialogOpen"
+          :order="layoutOrder"
+          :widths="layoutWidths"
+          :visible="layoutVisible"
+          :frozen="layoutFrozen"
+          :order-labels="ORDER_LABELS"
+          :default-order="DEFAULT_ORDER"
+          :default-widths="DEFAULT_WIDTHS"
+          @apply="applyLayout"
+        />
       </div>
     </div>
 
@@ -355,7 +369,7 @@
           <div class="mc-detail-actions">
             <el-button @click="detailOpen = false">关闭</el-button>
             <el-button type="primary" plain :loading="saving" @click="onSaveDraft">保存草稿</el-button>
-            <el-button
+            <el-button v-if="canAudit"
               type="primary"
               :loading="actingId === detail.id"
               @click="onConfirmFromDetail"
@@ -657,8 +671,11 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useTableLayout } from '@/composables/useTableLayout'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import {
   cancelMaterialControl,
   deleteMaterialControl,
@@ -679,11 +696,56 @@ import { fetchSalesOrder, fetchSalesOrders, type SalesOrder } from '@/api/sales'
 import { useAuthStore } from '@/stores/auth'
 import type { MaterialControl, MaterialControlLineRow } from '@/types/materialControl'
 
-const auth = useAuthStore()
-const canEdit = computed(() => {
-  const role = auth.user?.role
-  return role === 'admin' || role === 'planner' || role === 'engineering'
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('eng-material-control')
+
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'so_no', label: '销售订单号', prop: 'so_no', width: 130, tooltip: true },
+  { key: 'model_code', label: '主件编码', prop: 'model_code', width: 130, tooltip: true },
+  { key: 'model_name', label: '主件描述', prop: 'model_name', width: 140, tooltip: true },
+  { key: 'remove_code', label: '主物料编码', prop: 'remove_code', width: 130, tooltip: true },
+  { key: 'remove_name', label: '主物料规格', prop: 'remove_name', width: 120, tooltip: true },
+  { key: 'type', label: '类型', width: 96 },
+  { key: 'alt_or_qty', label: '替代 / 用量', width: 180, tooltip: true },
+  { key: 'status', label: '状态', width: 88 },
+  { key: 'control_no', label: '管制单号', prop: 'control_no', width: 130, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'engineering.material-control',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
 })
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
+
+const auth = useAuthStore()
 
 const loading = ref(false)
 const saving = ref(false)
@@ -1571,8 +1633,35 @@ onMounted(loadList)
 </script>
 
 <style scoped>
+.mc-page {
+  height: 100%;
+  max-height: var(--ems-content-h);
+  overflow: hidden;
+}
+.mc-toolbar {
+  flex-wrap: wrap;
+}
+.mc-title {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  margin-right: 4px;
+}
+.mc-sub {
+  flex: 1;
+  min-width: 180px;
+  color: var(--erp-text-muted);
+  font-size: 12px;
+}
+.mc-toolbar-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-left: auto;
+}
 .mc-filter {
-  margin-bottom: 12px;
+  margin-bottom: 0;
 }
 .mc-dyn-row {
   display: flex;

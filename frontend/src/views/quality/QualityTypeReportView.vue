@@ -240,12 +240,13 @@ function resize() {
   pieChart?.resize()
 }
 
-async function load() {
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
   if (!typeId.value || typeId.value < 1 || typeId.value > 9) {
     loadError.value = '无效报表类型'
     return
   }
-  loading.value = true
+  if (!quiet) loading.value = true
   loadError.value = ''
   try {
     report.value = await fetchQaMonthlyTypeSummary(typeId.value, {
@@ -260,7 +261,7 @@ async function load() {
     loadError.value = e instanceof Error ? e.message : '加载失败'
     ElMessage.error(loadError.value)
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 

@@ -64,3 +64,7 @@ export function createDispatchFromPlan(body: {
 export function confirmDispatch(id: number) {
   return apiFetch<ProductionDispatch>(`/production/dispatches/${id}/confirm`, { method: 'POST' })
 }
+
+export function reverseDispatch(id: number) {
+  return apiFetch<ProductionDispatch>(`/production/dispatches/${id}/reverse`, { method: 'POST' })
+}

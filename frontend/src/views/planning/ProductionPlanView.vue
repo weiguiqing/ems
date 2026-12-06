@@ -1,14 +1,25 @@
 <template>
   <KgwListPage :loading="loading" :total="flatRows.length" :show-search="false" @refresh="load">
     <template #filters>
-      <el-input v-model="soNo" clearable size="small" placeholder="销售单号" style="width: 140px" @keyup.enter="load" />
+      <el-input
+        v-model="soNo"
+        clearable
+        size="small"
+        placeholder="销售单号"
+        style="width: 140px"
+        @keyup.enter="onSearch"
+        @clear="onClearSearch"
+      />
       <el-button v-if="can('prd-plan', 'add')" size="small" type="success" @click="openAddPlan">新增计划</el-button>
       <el-input v-model="preNo" clearable size="small" placeholder="预生产计划号" style="width: 150px" />
       <el-button size="small" type="primary" :loading="creating" :disabled="!preNo.trim()" @click="createFromPre">
         从预生产下推
       </el-button>
-      <el-button size="small" type="primary" plain @click="load">查询</el-button>
+      <el-button size="small" type="primary" plain @click="onSearch">查询</el-button>
       <el-button v-if="can('prd-plan', 'export')" size="small" :disabled="!flatRows.length" @click="exportAll">导出本页</el-button>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
       <span class="hint">审核 → 下达加工单（同步发料计划）→ 发料审核 → SMT/DIP/组装扫码入线边仓才扣账</span>
     </template>
 
@@ -29,7 +40,7 @@
         :row-class-name="planRowClass"
       >
         <el-table-column type="index" label="#" width="44" :index="(i: number) => i + 1" fixed="left" align="center" />
-        <el-table-column label="操作" width="168" fixed="left" class-name="pp-ops-col">
+        <el-table-column v-if="canOps" label="操作" width="168" fixed="left" class-name="pp-ops-col">
           <template #default="{ row }">
             <div class="pp-ops">
               <el-button
@@ -104,11 +115,11 @@
         </el-table-column>
 
         <el-table-column
-          v-for="col in SO_COLS"
+          v-for="col in visibleCols"
           :key="col.key"
           :label="col.label"
-          :width="col.width"
-          :min-width="col.minWidth"
+          v-bind="colSizeProps(col.key, col.width || col.minWidth || 100)"
+          :fixed="colFixed(col.key)"
           :align="col.align || 'left'"
           show-overflow-tooltip
         >
@@ -121,20 +132,34 @@
         </el-table-column>
       </el-table>
     </div>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="SO_LAYOUT_LABELS"
+      :default-order="SO_DEFAULT_ORDER"
+      :default-widths="SO_DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
     <el-dialog
       v-model="pushOpen"
       :title="`下达加工单 · ${pushPreview?.plan_no || ''}`"
-      width="1100px"
+      width="92%"
+      top="4vh"
+      class="push-mo-dialog"
       destroy-on-close
       @closed="onPushClosed"
     >
       <p class="push-tip">
-        可分批下达：例如计划 51，本次填 30，下次再下剩余 21。已下推数量不可再超。请分别指定 SMT 线与 DIP 线。
-        下方可作废已下推的加工单，作废后数量退回可下达余量。
+        同一计划行只允许一张未作废加工单，一次按下计划数量下达；不可分批、不可再推第二次。
+        请分别指定 SMT 线与 DIP 线。已下推的请先作废后才能重下。
       </p>
       <div v-if="pushPreview" class="push-meta">
         <el-tag size="small">{{ pushPreview.status_label }}</el-tag>
-        <span>剩余可下合计：<b>{{ pushPreview.remain_total }}</b></span>
+        <span>可下推行数：<b>{{ pushableLineCount }}</b></span>
         <span>默认 SMT 线</span>
         <el-select
           v-model="pushDefaultSmt"
@@ -157,13 +182,13 @@
         >
           <el-option v-for="o in pushDipOptions" :key="o.line_no" :label="o.label" :value="o.line_no" />
         </el-select>
-        <el-button size="small" @click="fillRemainAll">本次填满剩余</el-button>
+        <el-button size="small" @click="fillRemainAll">可下行填计划数</el-button>
         <el-button size="small" @click="clearPushQty">本次清零</el-button>
       </div>
 
       <div v-if="(pushPreview?.mos || []).length" class="push-mos">
-        <div class="push-mos-title">已下推加工单（可作废取消）</div>
-        <el-table :data="pushPreview?.mos || []" border size="small" max-height="200">
+        <div class="push-mos-title">已下推加工单（作废后该行才可重下）</div>
+        <el-table :data="pushPreview?.mos || []" border size="small" max-height="260">
           <el-table-column prop="mo_no" label="加工单" width="140" />
           <el-table-column prop="source_so_no" label="销售单" width="120" show-overflow-tooltip />
           <el-table-column prop="material_code" label="料号" width="120" show-overflow-tooltip />
@@ -175,7 +200,7 @@
             <template #default="{ row }">{{ row.work_line_dip || '—' }}</template>
           </el-table-column>
           <el-table-column prop="status_label" label="状态" width="90" />
-          <el-table-column label="操作" width="100" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="100" fixed="right">
             <template #default="{ row }">
               <el-button
                 v-if="row.can_void"
@@ -194,25 +219,31 @@
       </div>
 
       <div class="push-mos-title" style="margin-top: 12px">本次下达</div>
-      <el-table v-loading="pushLoading" :data="pushLines" border size="small" max-height="300">
+      <el-table v-loading="pushLoading" :data="pushLines" border size="small" max-height="560">
         <el-table-column prop="source_so_no" label="销售单" width="120" show-overflow-tooltip />
         <el-table-column prop="material_code" label="料号" width="120" show-overflow-tooltip />
         <el-table-column prop="material_name" label="品名" min-width="120" show-overflow-tooltip />
         <el-table-column prop="plan_qty" label="计划数" width="80" align="right" />
-        <el-table-column prop="pushed_qty" label="已下推" width="80" align="right" />
-        <el-table-column prop="remain_qty" label="剩余" width="80" align="right" />
+        <el-table-column label="状态" width="168">
+          <template #default="{ row }">
+            <el-tag v-if="rowCanPush(row)" size="small" type="success" effect="plain">可下推</el-tag>
+            <el-tag v-else size="small" type="info" effect="plain">
+              已下推：{{ row.active_mo_no || '—' }}
+            </el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="本次下达" width="120" align="right">
           <template #default="{ row }">
             <el-input-number
               v-model="row.push_qty"
               :min="0"
-              :max="row.remain_qty"
+              :max="row.plan_qty"
               :step="1"
               :precision="4"
               size="small"
               controls-position="right"
               style="width: 110px"
-              :disabled="row.remain_qty <= 0"
+              :disabled="!rowCanPush(row)"
             />
           </template>
         </el-table-column>
@@ -224,7 +255,7 @@
               allow-create
               filterable
               style="width: 200px"
-              :disabled="row.remain_qty <= 0"
+              :disabled="!rowCanPush(row)"
             >
               <el-option v-for="o in pushSmtOptions" :key="o.line_no" :label="o.label" :value="o.line_no" />
             </el-select>
@@ -238,7 +269,7 @@
               allow-create
               filterable
               style="width: 200px"
-              :disabled="row.remain_qty <= 0"
+              :disabled="!rowCanPush(row)"
             >
               <el-option v-for="o in pushDipOptions" :key="o.line_no" :label="o.label" :value="o.line_no" />
             </el-select>
@@ -246,7 +277,7 @@
         </el-table-column>
         <el-table-column label="班组" width="100">
           <template #default="{ row }">
-            <el-input v-model="row.work_team" size="small" placeholder="可选" :disabled="row.remain_qty <= 0" />
+            <el-input v-model="row.work_team" size="small" placeholder="可选" :disabled="!rowCanPush(row)" />
           </template>
         </el-table-column>
       </el-table>
@@ -261,7 +292,7 @@
 
     <el-dialog
       v-model="auditOpen"
-      :title="`审核生产计划 · ${auditPlan?.plan_no || ''}`"
+      :title="`审核排产计划 · ${auditPlan?.plan_no || ''}`"
       width="920px"
       destroy-on-close
       :close-on-click-modal="false"
@@ -314,7 +345,7 @@
 
     <el-dialog
       v-model="addOpen"
-      title="新增生产计划（分批）"
+      title="新增排产计划（分批）"
       width="820px"
       destroy-on-close
       :close-on-click-modal="false"
@@ -387,16 +418,19 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePageReload } from '@/composables/usePageReload'
 import { useListRefresh } from '@/composables/useListRefresh'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import FlowBacklink from '@/components/FlowBacklink.vue'
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { downloadExcel } from '@/utils/exportExcel'
 import type { SalesOrder, SalesOrderLine } from '@/api/sales'
-import { fetchSalesOrder } from '@/api/sales'
 import {
   createMoFromPlan,
   previewMoFromPlan,
@@ -420,6 +454,8 @@ import {
 } from '@/api/productionPlan'
 import { useTabsStore } from '@/stores/tabs'
 import { usePerms } from '@/composables/usePerms'
+const { canOps } = usePagePerms('prd-plan')
+
 
 const { can } = usePerms()
 
@@ -439,7 +475,7 @@ type ColDef = {
   align?: 'left' | 'center' | 'right'
 }
 
-/** 销售订单字段：列宽收紧，完整内容靠 tooltip */
+/** 销售订单字段：列宽收紧，完整内容靠 tooltip；列序/显隐/宽度跟账号保存 */
 const SO_COLS: ColDef[] = [
   { key: 'so_no', label: '订单号', width: 110 },
   { key: 'customer_name', label: '客户', width: 88 },
@@ -464,6 +500,32 @@ const SO_COLS: ColDef[] = [
   { key: 'remark', label: '备注', width: 88 },
   { key: 'status', label: '订单状态', width: 72 },
 ]
+const colMeta = Object.fromEntries(SO_COLS.map((c) => [c.key, c])) as Record<string, ColDef>
+const SO_DEFAULT_ORDER = SO_COLS.map((c) => c.key)
+const SO_DEFAULT_WIDTHS = Object.fromEntries(
+  SO_COLS.map((c) => [c.key, c.width || c.minWidth || 100]),
+) as Record<string, number>
+const SO_LAYOUT_LABELS = SO_COLS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'planning.production-plan',
+  defaultOrder: [...SO_DEFAULT_ORDER],
+  defaultWidths: { ...SO_DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const STATUS_LABEL: Record<string, string> = {
   draft: '草稿',
@@ -487,7 +549,11 @@ const loading = ref(false)
 const { listKey, bumpList, refreshAfterAction } = useListRefresh()
 const creating = ref(false)
 const acting = ref('')
-const soNo = ref(String(route.query.q || ''))
+const { q: soNo, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id', 'id'],
+    seedFromSoId: true,
+  })
 const focusPlanId = ref(Number(route.query.id || 0) || 0)
 const preNo = ref('')
 const items = ref<ProductionPlan[]>([])
@@ -541,6 +607,14 @@ const pushDipOptions = computed<WorkLineOption[]>(() => {
 const pushThisTotal = computed(() =>
   round4(pushLines.value.reduce((s, r) => s + Number(r.push_qty || 0), 0)),
 )
+const pushableLineCount = computed(
+  () => pushLines.value.filter((r) => rowCanPush(r)).length,
+)
+
+function rowCanPush(row: PlanPushLine) {
+  if (row.can_push != null) return !!row.can_push
+  return !row.active_mo_no && Number(row.remain_qty || 0) > 0
+}
 
 function round4(n: number) {
   return Math.round(n * 10000) / 10000
@@ -556,21 +630,9 @@ const flatRows = computed<FlatRow[]>(() => {
   const plans = focusPlanId.value > 0 ? items.value.filter((p) => p.id === focusPlanId.value) : items.value
   const planList = plans.length ? plans : items.value
   for (const plan of planList) {
-    const lines = plan.lines?.length
-      ? plan.lines
-      : [
-          {
-            id: 0,
-            material_code: '',
-            material_name: '',
-            qty: 0,
-            unit: 'PCS',
-            due_date: '',
-            source_type: '',
-            source_no: '',
-            remark: '',
-          },
-        ]
+    // 无明细空表头（销售单级联删后的幽灵草稿）不占行；后端也会自愈作废
+    if (plan.status === 'void' || !(plan.lines || []).length) continue
+    const lines = plan.lines
     for (const planLine of lines) {
       const row: FlatRow = {
         _key: `${plan.id}-${planLine.id || out.length}`,
@@ -738,11 +800,25 @@ function goMo(row: FlatRow) {
     ? `/production/orders?q=${encodeURIComponent(so)}${row.so?.id ? `&so_id=${row.so.id}` : ''}`
     : '/production/orders'
   tabs.openTab('/production/orders', '加工单')
-  router.push(path)
+  // replace 避免历史栈堆一串旧 q，返回时又把单号顶回输入框
+  router.replace(path)
 }
 
-async function load() {
-  loading.value = true
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  soNo.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const res = await fetchProductionPlans({ so_no: soNo.value.trim() || undefined })
     items.value = res.items || []
@@ -750,7 +826,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -768,26 +844,12 @@ function focusFromQuery() {
   }
 }
 
-async function bootstrapSoFromRoute() {
-  if (route.query.q != null && String(route.query.q)) {
-    soNo.value = String(route.query.q)
-  }
-  focusPlanId.value = Number(route.query.id || 0) || 0
-  if (!soNo.value.trim() && routeSoId.value) {
-    try {
-      const so = await fetchSalesOrder(routeSoId.value)
-      const no = (so.external_po_no || so.so_no || '').trim()
-      if (no) soNo.value = no
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
 watch(
   () => [route.query.id, route.query.q, route.query.so_id],
   async () => {
-    await bootstrapSoFromRoute()
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
+    focusPlanId.value = Number(route.query.id || 0) || 0
     await load()
     focusFromQuery()
   },
@@ -800,7 +862,7 @@ async function createFromPre() {
     ElMessage.success(`已下推 ${plan.plan_no}`)
     await refreshAfterAction(load)
     try {
-      await ElMessageBox.confirm('生产计划已下推。下一步：审核后下达加工单。', '下一步', {
+      await ElMessageBox.confirm('排产计划已下推。下一步：审核后下达加工单。', '下一步', {
         type: 'success',
         confirmButtonText: '去审核',
         cancelButtonText: '稍后',
@@ -953,7 +1015,7 @@ async function confirmAudit() {
     await refreshAfterAction(load)
     try {
       await ElMessageBox.confirm(
-        '生产计划已审核。下一步：下达加工单（同步生成发料计划）。发料审核后，SMT/DIP/组装扫码入线边仓才扣仓库账，订单进度会更新已领。',
+        '排产计划已审核。下一步：下达加工单（同步生成发料计划）。发料审核后，SMT/DIP/组装扫码入线边仓才扣仓库账，订单进度会更新已领。',
         '下一步',
         {
           type: 'success',
@@ -976,7 +1038,7 @@ async function confirmAudit() {
 async function reversePlan(row: ProductionPlan) {
   try {
     await ElMessageBox.confirm(
-      `反审生产计划 ${row.plan_no}？将回到草稿。若已下推加工单须先作废加工单。`,
+      `反审排产计划 ${row.plan_no}？将回到草稿。若已下推加工单须先作废加工单。`,
       '反审',
       { type: 'warning' },
     )
@@ -1005,22 +1067,26 @@ async function reloadPushPreview(planId: number) {
     preview.default_work_line_smt ||
     preview.default_work_line ||
     preview.smt_line_options?.[0]?.line_no ||
-    'HZJLC/SMT-L01'
+    'HZ/SMT-L01'
   const defaultDip =
     pushDefaultDip.value ||
     preview.default_work_line_dip ||
     preview.dip_line_options?.[0]?.line_no ||
-    'HZJLC/DIP-L01'
+    'HZ/DIP-L01'
   pushDefaultSmt.value = defaultSmt
   pushDefaultDip.value = defaultDip
-  pushLines.value = (preview.lines || []).map((l) => ({
-    ...l,
-    push_qty: l.remain_qty > 0 ? l.remain_qty : 0,
-    work_line_smt: l.remain_qty > 0 ? defaultSmt : l.work_line_smt || l.work_line || defaultSmt,
-    work_line_dip: l.remain_qty > 0 ? defaultDip : l.work_line_dip || defaultDip,
-    work_line: l.remain_qty > 0 ? defaultSmt : l.work_line || defaultSmt,
-    work_team: l.work_team || '',
-  }))
+  pushLines.value = (preview.lines || []).map((l) => {
+    const can = l.can_push !== false && !l.active_mo_no && Number(l.remain_qty || 0) > 0
+    return {
+      ...l,
+      can_push: can,
+      push_qty: can ? Number(l.plan_qty || l.remain_qty || 0) : 0,
+      work_line_smt: can ? defaultSmt : l.work_line_smt || l.work_line || defaultSmt,
+      work_line_dip: can ? defaultDip : l.work_line_dip || defaultDip,
+      work_line: can ? defaultSmt : l.work_line || defaultSmt,
+      work_team: l.work_team || '',
+    }
+  })
 }
 
 async function openPush(row: ProductionPlan) {
@@ -1035,7 +1101,7 @@ async function openPush(row: ProductionPlan) {
     if ((pushPreview.value?.remain_total || 0) <= 0 && !(pushPreview.value?.mos || []).length) {
       ElMessage.warning('该计划没有可下达余量，也没有已下推加工单')
     } else if ((pushPreview.value?.remain_total || 0) <= 0) {
-      ElMessage.info('计划行已全部下推。如需重下，请先作废下方加工单')
+      ElMessage.info('计划行已各有一张加工单。如需重下，请先作废对应加工单')
     }
   } catch (e) {
     pushOpen.value = false
@@ -1055,7 +1121,7 @@ function onPushClosed() {
 async function voidPushedMo(row: PlanPushMo) {
   try {
     await ElMessageBox.confirm(
-      `作废加工单 ${row.mo_no}（数量 ${row.qty}）？作废后该数量退回可下达余量。`,
+      `作废加工单 ${row.mo_no}（数量 ${row.qty}）？作废后该计划行可重新下推一张加工单。`,
       '作废加工单',
       { type: 'warning', confirmButtonText: '作废', cancelButtonText: '取消' },
     )
@@ -1085,7 +1151,7 @@ function applyDefaultLines() {
   const smt = (pushDefaultSmt.value || '').trim()
   const dip = (pushDefaultDip.value || '').trim()
   for (const r of pushLines.value) {
-    if (r.remain_qty <= 0) continue
+    if (!rowCanPush(r)) continue
     if (smt) {
       r.work_line_smt = smt
       r.work_line = smt
@@ -1101,7 +1167,9 @@ watch([pushDefaultSmt, pushDefaultDip], () => {
 })
 
 function fillRemainAll() {
-  for (const r of pushLines.value) r.push_qty = r.remain_qty
+  for (const r of pushLines.value) {
+    r.push_qty = rowCanPush(r) ? Number(r.plan_qty || r.remain_qty || 0) : 0
+  }
 }
 
 function clearPushQty() {
@@ -1130,15 +1198,20 @@ async function confirmPush() {
     return
   }
   for (const r of pushLines.value) {
-    if (Number(r.push_qty || 0) > Number(r.remain_qty || 0) + 1e-9) {
-      ElMessage.error(`${r.material_code} 本次数量超过剩余可下推`)
+    if (Number(r.push_qty || 0) <= 0) continue
+    if (!rowCanPush(r)) {
+      ElMessage.error(`${r.material_code} 已下推 ${r.active_mo_no || ''}，不允许再次下推`)
       return
     }
-    if (Number(r.push_qty || 0) > 0 && !(r.work_line_smt || '').trim()) {
+    if (Number(r.push_qty || 0) > Number(r.plan_qty || 0) + 1e-9) {
+      ElMessage.error(`${r.material_code} 本次数量不可超过计划数`)
+      return
+    }
+    if (!(r.work_line_smt || '').trim()) {
       ElMessage.warning(`${r.material_code} 请选择 SMT 线`)
       return
     }
-    if (Number(r.push_qty || 0) > 0 && !(r.work_line_dip || '').trim()) {
+    if (!(r.work_line_dip || '').trim()) {
       ElMessage.warning(`${r.material_code} 请选择 DIP 线`)
       return
     }
@@ -1171,11 +1244,13 @@ async function confirmPush() {
           cancelButtonText: '稍后',
         },
       )
-      const mo0 = mos[0] as { id?: number; mo_no?: string; source_so_id?: number } | undefined
+      const mo0 = mos[0] as { id?: number; mo_no?: string; source_so_id?: number; source_so_no?: string } | undefined
       const soId = mo0?.source_so_id || routeSoId.value
+      const soQ = (mo0?.source_so_no || soNo.value || '').trim()
+      // 多张工单一起下达：按销售单看全部发料计划，勿锁死第一张 mo_id / 工单号搜索
       const parts = [
-        mo0?.id ? `mo_id=${mo0.id}` : '',
-        mo0?.mo_no ? `q=${encodeURIComponent(mo0.mo_no)}` : soNo.value.trim() ? `q=${encodeURIComponent(soNo.value.trim())}` : '',
+        mos.length === 1 && mo0?.id ? `mo_id=${mo0.id}` : '',
+        soQ ? `q=${encodeURIComponent(soQ)}` : mos.length === 1 && mo0?.mo_no ? `q=${encodeURIComponent(mo0.mo_no)}` : '',
         soId ? `so_id=${soId}` : '',
       ].filter(Boolean)
       const path = parts.length ? `/warehouse/material?${parts.join('&')}` : '/warehouse/material'
@@ -1213,7 +1288,7 @@ function exportAll() {
     '计划备注',
   ]
   downloadExcel(
-    `生产计划_${new Date().toISOString().slice(0, 10)}`,
+    `排产计划_${new Date().toISOString().slice(0, 10)}`,
     headers,
     flatRows.value.map((r) => [
       r.plan.plan_no,
@@ -1298,6 +1373,19 @@ usePageReload(load)
   font-weight: 600;
   color: #334155;
   margin-bottom: 6px;
+}
+</style>
+
+<style>
+/* dialog 挂到 body，需非 scoped */
+.push-mo-dialog.el-dialog {
+  width: 92% !important;
+  max-width: 1680px;
+  margin-top: 4vh !important;
+}
+.push-mo-dialog .el-dialog__body {
+  max-height: calc(92vh - 140px);
+  overflow: auto;
 }
 </style>
 

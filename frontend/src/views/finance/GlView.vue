@@ -9,10 +9,13 @@
           </p>
         </div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap">
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
           <el-button @click="load">刷新</el-button>
           <el-button type="primary" @click="onBoot">开账/种子</el-button>
           <el-button @click="onCost">成本结转</el-button>
-          <el-button @click="onAsset">登记固资</el-button>
+          <el-button v-if="canAdd" @click="onAsset">登记固资</el-button>
           <el-button @click="onFx">调汇</el-button>
           <el-button type="warning" @click="onPnl">损益结转</el-button>
           <el-button type="danger" @click="onClose">月末关账</el-button>
@@ -30,29 +33,50 @@
           <el-table-column prop="balance" label="余额" width="120" />
         </el-table>
         <el-table v-loading="loading" :data="vouchers" border stripe size="small" max-height="360">
-          <el-table-column prop="voucher_no" label="凭证号" width="140" />
-          <el-table-column prop="period" label="期间" width="80" />
-          <el-table-column prop="source_type" label="来源" width="120" />
-          <el-table-column prop="summary" label="摘要" min-width="160" />
-          <el-table-column prop="total_debit" label="借方" width="100" />
-          <el-table-column prop="status" label="状态" width="90" />
-          <el-table-column label="操作" width="180" fixed="right">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          />
+          <el-table-column v-if="canOps" label="操作" width="280" fixed="right">
             <template #default="{ row }">
-              <el-button v-if="row.status === 'draft'" link type="primary" @click="onReview(row)">审核</el-button>
+              <el-button v-if="(row.status === 'draft') && canAudit" link type="primary" @click="onReview(row)">审核</el-button>
               <el-button v-if="row.status === 'reviewed'" link type="success" @click="onPost(row)">过账</el-button>
+              <el-button v-if="(row.status === 'reviewed') && canUnaudit" link type="warning" @click="onUnreview(row)">反审核</el-button>
+              <el-button v-if="(row.status === 'posted') && canUnaudit" link type="danger" @click="onReverse(row)">反审过账</el-button>
             </template>
           </el-table-column>
         </el-table>
       </div>
     </div>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useTableLayout } from '@/composables/useTableLayout'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import {
-  closePeriod,
+    closePeriod,
   closePnl,
   createCostAccrual,
   createFixedAsset,
@@ -64,11 +88,58 @@ import {
   fxAdjust,
   glBootstrap,
   postGlVoucher,
+  reverseGlVoucher,
   reviewGlVoucher,
+  unreviewGlVoucher,
   type GlAccount,
   type GlPeriod,
   type GlVoucher,
 } from '@/api/gl'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('fin-order-confirm')
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'voucher_no', label: '凭证号', prop: 'voucher_no', width: 140 },
+  { key: 'period', label: '期间', prop: 'period', width: 80 },
+  { key: 'source_type', label: '来源', prop: 'source_type', width: 120 },
+  { key: 'summary', label: '摘要', prop: 'summary', width: 160 },
+  { key: 'total_debit', label: '借方', prop: 'total_debit', width: 100 },
+  { key: 'status', label: '状态', prop: 'status', width: 90 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'finance.gl',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+  flexKeys: ['voucher_no', 'summary'],
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const loading = ref(false)
 const accounts = ref<GlAccount[]>([])
@@ -109,6 +180,16 @@ async function onReview(row: GlVoucher) {
   }
 }
 
+async function onUnreview(row: GlVoucher) {
+  try {
+    await unreviewGlVoucher(row.id)
+    ElMessage.success('已反审核，回草稿')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '失败')
+  }
+}
+
 async function onPost(row: GlVoucher) {
   try {
     await postGlVoucher(row.id)
@@ -116,6 +197,25 @@ async function onPost(row: GlVoucher) {
     await load()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')
+  }
+}
+
+async function onReverse(row: GlVoucher) {
+  try {
+    await ElMessageBox.confirm(`反审凭证 ${row.voucher_no || row.id}？将回滚科目余额，凭证回已审核。`, '反审过账', {
+      type: 'warning',
+      confirmButtonText: '确认反审',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  try {
+    await reverseGlVoucher(row.id)
+    ElMessage.success('已反审过账')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
   }
 }
 

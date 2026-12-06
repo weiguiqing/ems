@@ -42,6 +42,7 @@ DOC_TYPE_DEFAULTS: list[tuple[str, str, str]] = [
     ("outsource_receipt", "WWRK", "委托入库单"),
     ("outsource_return", "WWTH", "委外退货单"),
     ("sales_issue", "XSCK", "销售出库单"),
+    ("ship_plan", "FHJ", "发货计划"),
     ("delivery_note", "FH", "发货单"),
     ("sales_return", "XSTH", "销售出库退货单"),
     ("complaint", "TS", "投诉单"),

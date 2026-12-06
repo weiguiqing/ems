@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from database import get_db
 from doc_number import list_doc_number_rules, next_doc_number
 from master_data_service import (
+    can_view_customer_full,
     customer_to_dict,
     ensure_master_defaults,
     soft_deactivate,
@@ -30,10 +31,12 @@ from models import (
     ProdMaterialDoc,
     ProdMaterialLine,
     ProductionOrder,
+    SoMaterialLock,
+    SoMaterialLockLine,
     WarehouseMaterial,
 )
 from kuguanwang_stock_sync import KGW_OWNER_ID
-from system_auth import AuthPrincipal, require_system_auth
+from system_auth import AuthPrincipal, deny_unless_action, is_global_admin_username, require_system_auth
 
 router = APIRouter(
     prefix="/api/master",
@@ -63,9 +66,25 @@ STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
 UPLOADS_CUSTOMERS = STATIC_DIR / "uploads" / "customers"
 
 
-def _require_write(principal: AuthPrincipal) -> None:
-    if principal.role not in WRITE_ROLES:
-        raise HTTPException(status_code=403, detail="无主数据维护权限")
+def _require_write(principal: AuthPrincipal, page: str, *actions: str) -> None:
+    """主数据写：页在矩阵内按动作；未勾该页则传统写角色仍可维护。"""
+    if principal.is_admin or is_global_admin_username(principal.username or ""):
+        return
+    acts = actions or ("edit",)
+    matrix = principal.actions or {}
+    if page in matrix:
+        deny_unless_action(principal, page, *acts)
+        return
+    if principal.role in WRITE_ROLES:
+        return
+    deny_unless_action(principal, page, *acts)
+
+
+def _require_customer_full(principal: AuthPrincipal) -> None:
+    """客户档案全量/详情/维护：仅 12988。"""
+    if can_view_customer_full(principal.username):
+        return
+    raise HTTPException(status_code=403, detail="无客户档案详情权限（仅指定账号可查看全部信息）")
 
 
 def _safe_ext(filename: str) -> str:
@@ -179,36 +198,44 @@ def list_customers(
             )
         )
     rows = query.order_by(ErpCustomer.code).limit(limit).all()
-    return {"total": len(rows), "items": [customer_to_dict(r) for r in rows]}
+    full = can_view_customer_full(principal.username)
+    return {"total": len(rows), "items": [customer_to_dict(r, full=full) for r in rows]}
 
 
 @router.get("/customers/by-code")
 def get_customer_by_code(
     code: str = Query(..., min_length=1, max_length=64),
     db: Session = Depends(get_db),
-    _: AuthPrincipal = Depends(require_system_auth),
+    principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    """录单：客户代码精确匹配带出客户名称。"""
-    key = (code or "").strip()
-    if not key:
-        raise HTTPException(status_code=400, detail="请输入客户代码")
-    row = (
-        db.query(ErpCustomer)
-        .filter(func.lower(ErpCustomer.code) == key.lower())
-        .order_by(ErpCustomer.is_active.desc(), ErpCustomer.id.asc())
-        .first()
-    )
+    """录单：客户代码带出名称；支持去前缀字母模糊（061→A061）；附带同客户最近税率。"""
+    from master_data_service import last_tax_rate_for_customer, resolve_customer_by_code
+
+    row, err = resolve_customer_by_code(db, code)
+    if err and not row:
+        # 多匹配用 400；未找到用 404
+        status = 400 if "多个" in err else 404
+        raise HTTPException(status_code=status, detail=err)
     if not row:
-        raise HTTPException(status_code=404, detail=f"未找到客户代码：{key}")
-    return customer_to_dict(row)
+        raise HTTPException(status_code=404, detail=f"未找到客户代码：{(code or '').strip()}")
+    full = can_view_customer_full(principal.username)
+    data = customer_to_dict(row, full=full)
+    # 录单仍需要名称 + 税率；敏感字段已按 full 脱敏
+    data["default_tax_rate"] = last_tax_rate_for_customer(db, row.code or "")
+    return data
 
 
 @router.get("/customers/{cid}")
-def get_customer(cid: int, db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_system_auth)):
+def get_customer(
+    cid: int,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    _require_customer_full(principal)
     row = db.query(ErpCustomer).filter(ErpCustomer.id == cid).first()
     if not row:
         raise HTTPException(status_code=404, detail="客户不存在")
-    return customer_to_dict(row)
+    return customer_to_dict(row, full=True)
 
 
 @router.post("/customers")
@@ -217,7 +244,8 @@ def create_customer(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-customer', 'add')
+    _require_customer_full(principal)
     code = body.code.strip()
     if db.query(ErpCustomer).filter(ErpCustomer.code == code).first():
         raise HTTPException(status_code=400, detail="客户编码已存在")
@@ -235,7 +263,7 @@ def create_customer(
     db.add(row)
     db.commit()
     db.refresh(row)
-    return customer_to_dict(row)
+    return customer_to_dict(row, full=True)
 
 
 @router.put("/customers/{cid}")
@@ -245,7 +273,8 @@ def update_customer(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-customer', 'edit')
+    _require_customer_full(principal)
     row = db.query(ErpCustomer).filter(ErpCustomer.id == cid).first()
     if not row:
         raise HTTPException(status_code=404, detail="客户不存在")
@@ -265,7 +294,7 @@ def update_customer(
     touch(row)
     db.commit()
     db.refresh(row)
-    return customer_to_dict(row)
+    return customer_to_dict(row, full=True)
 
 
 @router.post("/customers/{cid}/certs/{kind}")
@@ -276,7 +305,8 @@ async def upload_customer_cert(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-customer', 'edit')
+    _require_customer_full(principal)
     field = CERT_KINDS.get(kind)
     if not field:
         raise HTTPException(status_code=400, detail="证照类型无效，应为 business/org/tax")
@@ -302,7 +332,7 @@ async def upload_customer_cert(
     db.refresh(row)
     if old and old != rel:
         _unlink_rel(old)
-    return customer_to_dict(row)
+    return customer_to_dict(row, full=True)
 
 
 @router.delete("/customers/{cid}/certs/{kind}")
@@ -312,7 +342,8 @@ def delete_customer_cert(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-customer', 'edit')
+    _require_customer_full(principal)
     field = CERT_KINDS.get(kind)
     if not field:
         raise HTTPException(status_code=400, detail="证照类型无效，应为 business/org/tax")
@@ -326,7 +357,7 @@ def delete_customer_cert(
     db.refresh(row)
     if old:
         _unlink_rel(old)
-    return customer_to_dict(row)
+    return customer_to_dict(row, full=True)
 
 
 @router.delete("/customers/{cid}")
@@ -335,7 +366,8 @@ def delete_customer(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-customer', 'delete')
+    _require_customer_full(principal)
     row = db.query(ErpCustomer).filter(ErpCustomer.id == cid).first()
     if not row:
         raise HTTPException(status_code=404, detail="客户不存在")
@@ -399,7 +431,7 @@ def create_supplier(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-customer', 'add')
     code = body.code.strip()
     if db.query(ErpSupplier).filter(ErpSupplier.code == code).first():
         raise HTTPException(status_code=400, detail="供应商编码已存在")
@@ -427,7 +459,7 @@ def update_supplier(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-customer', 'edit')
     row = db.query(ErpSupplier).filter(ErpSupplier.id == sid).first()
     if not row:
         raise HTTPException(status_code=404, detail="供应商不存在")
@@ -456,7 +488,7 @@ def delete_supplier(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-customer', 'delete')
     row = db.query(ErpSupplier).filter(ErpSupplier.id == sid).first()
     if not row:
         raise HTTPException(status_code=404, detail="供应商不存在")
@@ -502,7 +534,7 @@ def create_warehouse(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'stock-wh', 'add')
     code = body.code.strip().upper()
     if db.query(ErpWarehouse).filter(ErpWarehouse.code == code).first():
         raise HTTPException(status_code=400, detail="仓库编码已存在")
@@ -527,7 +559,7 @@ def update_warehouse(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'stock-wh', 'edit')
     row = db.query(ErpWarehouse).filter(ErpWarehouse.id == wid).first()
     if not row:
         raise HTTPException(status_code=404, detail="仓库不存在")
@@ -980,6 +1012,135 @@ def list_stock_products(
     }
 
 
+@router.get("/stock-products/by-code")
+def get_stock_product_by_code(
+    code: str = Query(..., min_length=1, max_length=128),
+    db: Session = Depends(get_db),
+    _: AuthPrincipal = Depends(require_system_auth),
+):
+    """录单：货品编号带出名称/规格；支持去前缀字母模糊（14062498→B14062498）。"""
+    from master_data_service import resolve_stock_product_by_code
+
+    hit, err = resolve_stock_product_by_code(db, code)
+    if err and not hit:
+        status = 400 if "多个" in err else 404
+        raise HTTPException(status_code=status, detail=err)
+    if not hit:
+        raise HTTPException(status_code=404, detail=f"未找到货品编号：{(code or '').strip()}")
+    return hit
+
+
+@router.get("/stock-products/by-code/{code}/locks")
+def list_stock_product_locks(
+    code: str,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    """料号当前锁料占用：锁料单 / 销售单 / 加工单 / 占用数。用于货品库存点「锁定」自查。"""
+    from master_data_service import exclude_line_side_stock_sql, is_line_side_owner
+
+    material_code = (code or "").strip()
+    if not material_code:
+        raise HTTPException(status_code=400, detail="缺少物料编码")
+
+    stock_rows = (
+        db.query(WarehouseMaterial)
+        .filter(
+            WarehouseMaterial.material_code == material_code,
+            exclude_line_side_stock_sql(WarehouseMaterial.customer_id),
+        )
+        .all()
+    )
+    stock_qty = round(sum(float(r.qty or 0) for r in stock_rows), 4)
+    locked_qty = round(
+        sum(
+            float(r.locked_qty or 0)
+            for r in stock_rows
+            if not is_line_side_owner(str(r.customer_id or ""))
+        ),
+        4,
+    )
+
+    lines = (
+        db.query(SoMaterialLockLine, SoMaterialLock)
+        .join(SoMaterialLock, SoMaterialLock.id == SoMaterialLockLine.lock_id)
+        .filter(
+            SoMaterialLockLine.material_code == material_code,
+            SoMaterialLock.status == "posted",
+        )
+        .order_by(SoMaterialLockLine.qty.desc(), SoMaterialLock.id.desc())
+        .all()
+    )
+    so_ids = sorted({int(lock.so_id or 0) for _, lock in lines if int(lock.so_id or 0) > 0})
+    mos_by_so: dict[int, list[ProductionOrder]] = {}
+    if so_ids:
+        for mo in (
+            db.query(ProductionOrder)
+            .filter(
+                ProductionOrder.source_so_id.in_(so_ids),
+                ProductionOrder.status != "void",
+            )
+            .order_by(ProductionOrder.id.desc())
+            .all()
+        ):
+            mos_by_so.setdefault(int(mo.source_so_id or 0), []).append(mo)
+
+    items: list[dict] = []
+    hold_sum = 0.0
+    for ln, lock in lines:
+        hold = round(float(ln.qty or 0), 4)
+        if hold <= 1e-9:
+            # 已释放占用的行不进「当前锁定」；备注里可能有 cleared_stale 痕迹
+            continue
+        hold_sum = round(hold_sum + hold, 4)
+        sid = int(lock.so_id or 0)
+        mos = mos_by_so.get(sid) or []
+        mo_nos = [str(m.mo_no or "").strip() for m in mos if str(m.mo_no or "").strip()]
+        items.append(
+            {
+                "lock_id": int(lock.id),
+                "lock_no": lock.lock_no or "",
+                "so_id": sid or None,
+                "so_no": (lock.so_no or "").strip(),
+                "mo_nos": mo_nos,
+                "mo_no": mo_nos[0] if mo_nos else "",
+                "owner": _display_owner(str(ln.owner or "")),
+                "qty": hold,
+                "process": (ln.process or "").strip(),
+                "kit_status": (lock.kit_status or "").strip(),
+                "kit_status_label": (lock.kit_status_label or "").strip(),
+                "locked_by": (lock.locked_by or "").strip(),
+                "locked_at": lock.locked_at.isoformat(sep=" ", timespec="seconds")
+                if lock.locked_at
+                else "",
+                "remark": (ln.remark or "").strip(),
+            }
+        )
+
+    orphan = round(max(0.0, locked_qty - hold_sum), 4)
+    hint = ""
+    if locked_qty <= 1e-9 and not items:
+        hint = "当前无锁料占用（可用=结存）"
+    elif orphan > 1e-9:
+        hint = (
+            f"库存锁定 {locked_qty:g} 与锁料单占用合计 {hold_sum:g} 不一致"
+            f"（差额 {orphan:g}，疑似陈旧占用未释放）"
+        )
+    elif items:
+        hint = f"锁定 {locked_qty:g} 已按锁料单拆到下列销售单/加工单"
+
+    return {
+        "material_code": material_code,
+        "stock_qty": stock_qty,
+        "locked_qty": locked_qty,
+        "hold_qty": hold_sum,
+        "orphan_locked_qty": orphan,
+        "hint": hint,
+        "total": len(items),
+        "items": items,
+    }
+
+
 @router.get("/stock-products/by-code/{code}/issues")
 def list_stock_product_issues(
     code: str,
@@ -1089,7 +1250,7 @@ def create_stock_product(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-goods', 'add')
     code = body.material_code.strip()
     if db.query(ErpStockProduct).filter(ErpStockProduct.material_code == code).first():
         raise HTTPException(status_code=400, detail="物料编码已存在")
@@ -1125,7 +1286,7 @@ def update_stock_product(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-goods', 'edit')
     row = db.query(ErpStockProduct).filter(ErpStockProduct.id == pid).first()
     if not row:
         raise HTTPException(status_code=404, detail="库存产品不存在")
@@ -1166,7 +1327,7 @@ def delete_stock_product(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-goods', 'delete')
     row = db.query(ErpStockProduct).filter(ErpStockProduct.id == pid).first()
     if not row:
         raise HTTPException(status_code=404, detail="库存产品不存在")
@@ -1228,7 +1389,7 @@ def create_price(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-goods', 'add')
     row = ErpPriceItem(
         price_type=(body.price_type or "standard").strip(),
         customer_id=body.customer_id,
@@ -1254,7 +1415,7 @@ def update_price(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-goods', 'edit')
     row = db.query(ErpPriceItem).filter(ErpPriceItem.id == pid).first()
     if not row:
         raise HTTPException(status_code=404, detail="价格记录不存在")
@@ -1280,7 +1441,7 @@ def delete_price(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-goods', 'delete')
     row = db.query(ErpPriceItem).filter(ErpPriceItem.id == pid).first()
     if not row:
         raise HTTPException(status_code=404, detail="价格记录不存在")
@@ -1318,7 +1479,7 @@ def preview_doc_number(
     db: Session = Depends(get_db),
     principal: AuthPrincipal = Depends(require_system_auth),
 ):
-    _require_write(principal)
+    _require_write(principal, 'info-goods', 'edit')
     try:
         no = next_doc_number(db, body.doc_type.strip())
     except ValueError as exc:

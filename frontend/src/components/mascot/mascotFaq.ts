@@ -77,7 +77,7 @@ export const FAQ_ENTRIES: FaqEntry[] = [
     title: '齐套 / 缺料看哪里？',
     answer:
       '「订单进度」齐套列点「锁料」可看齐料明细并锁帐占库。AI/智能中心只提醒，不自动发料、不锁库过账。',
-    path: '/orders?open=kit',
+    path: '/planning/mc-workbench',
     pathLabel: '打开订单进度齐套',
   },
   {
@@ -100,12 +100,12 @@ export const FAQ_ENTRIES: FaqEntry[] = [
   },
   {
     id: 'plan',
-    keywords: ['生产计划', '采购计划', 'pmc', 'PMC', '计划'],
+    keywords: ['排产计划', '生产指挥台', '采购计划', 'pmc', 'PMC', '计划'],
     title: '计划 / PMC 入口？',
     answer:
-      '左侧「PMC」：生产计划、物料齐套、采购计划、采购单、委外计划等。销售确认后由计划侧推进；关键确认仍由人点。',
-    path: '/planning/production-plan',
-    pathLabel: '打开生产计划',
+      '左侧「PMC」：生产指挥台（含原排产计划下达）、物料齐套、采购计划、采购单、委外计划等。销售确认后由计划侧推进；关键确认仍由人点。',
+    path: '/planning/pmc-schedule',
+    pathLabel: '打开生产指挥台',
   },
   {
     id: 'agent',
@@ -121,7 +121,7 @@ export const FAQ_ENTRIES: FaqEntry[] = [
     keywords: ['库存', '货品', '查库存', '结存'],
     title: '怎么查库存？',
     answer:
-      '「仓储 → 货品库存」查看结存。客户料入库后在对应客户库；成品相关仓另有自购成品仓等入口。',
+      '「仓储 → 货品库存」查看结存。客户料入库后在对应客户库；成品相关仓另有 PCBA半成品仓 / 整机成品仓 等入口。',
     path: '/master/goods',
     pathLabel: '打开货品库存',
   },

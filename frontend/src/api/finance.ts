@@ -29,6 +29,7 @@ export type PaymentRequest = {
   supplier_name: string
   amount: number
   status: string
+  payment_id?: number | null
   lines?: Array<{ ap_id: number; ap_source_no: string; amount: number }>
 }
 export type PaymentDoc = { id: number; payment_no: string; request_no: string; amount: number; status: string }
@@ -58,8 +59,16 @@ export function createOtherExpense(body: { amount: number; supplier_name?: strin
   return apiFetch<ApItem>('/finance/ap/other-expense', { method: 'POST', body: JSON.stringify(body) })
 }
 
+export function voidAp(id: number) {
+  return apiFetch<ApItem>(`/finance/ap/${id}/void`, { method: 'POST' })
+}
+
 export function createOtherIncome(body: { amount: number; customer_name?: string; remark?: string }) {
   return apiFetch<ArItem>('/finance/ar/other-income', { method: 'POST', body: JSON.stringify(body) })
+}
+
+export function voidAr(id: number) {
+  return apiFetch<ArItem>(`/finance/ar/${id}/void`, { method: 'POST' })
 }
 
 export function fetchPaymentRequests() {
@@ -80,6 +89,10 @@ export function approvePaymentRequest(id: number, approve = true) {
   })
 }
 
+export function reversePaymentRequest(id: number) {
+  return apiFetch<PaymentRequest>(`/finance/payment-requests/${id}/reverse`, { method: 'POST' })
+}
+
 export function createPaymentFromRequest(requestId: number, account_id: number) {
   return apiFetch<PaymentDoc>(`/finance/payments/from-request/${requestId}`, {
     method: 'POST',
@@ -89,6 +102,10 @@ export function createPaymentFromRequest(requestId: number, account_id: number) 
 
 export function postPayment(id: number) {
   return apiFetch<PaymentDoc>(`/finance/payments/${id}/post`, { method: 'POST' })
+}
+
+export function reversePayment(id: number) {
+  return apiFetch<PaymentDoc>(`/finance/payments/${id}/reverse`, { method: 'POST' })
 }
 
 export function fetchPayments() {
@@ -101,6 +118,10 @@ export function createReceipt(body: { account_id: number; ar_ids: number[]; rema
 
 export function postReceipt(id: number) {
   return apiFetch<ReceiptDoc>(`/finance/receipts/${id}/post`, { method: 'POST' })
+}
+
+export function reverseReceipt(id: number) {
+  return apiFetch<ReceiptDoc>(`/finance/receipts/${id}/reverse`, { method: 'POST' })
 }
 
 export function fetchReceipts() {
@@ -131,6 +152,13 @@ export function cashierTransfer(body: {
   remark?: string
 }) {
   return apiFetch('/finance/cashier/transfer', { method: 'POST', body: JSON.stringify(body) })
+}
+
+export function reverseCashLedger(id: number) {
+  return apiFetch<{ items: Array<Record<string, unknown>>; message: string }>(
+    `/finance/ledgers/${id}/reverse`,
+    { method: 'POST' },
+  )
 }
 
 export function createInvoice(body: Record<string, unknown>) {

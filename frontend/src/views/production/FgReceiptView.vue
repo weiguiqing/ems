@@ -1,124 +1,158 @@
 <template>
-  <ShipFlowShell
-    :title="pageKindLabel"
-    subtitle="生产完工合格 → 生成入库单 → 审核入成品仓 → 再出库发货"
-    step="inbound"
-    :loading="loading"
-    :so-id="routeSoId"
-    ready-title="可入库"
-    :ready-count="readyShown.length"
-    list-title="入库单"
-    :list-count="filtered.length"
-    :stats="stats"
-  >
-    <template #toolbar>
-      <el-input
-        v-model="q"
-        clearable
-        size="small"
-        placeholder="入库单号/加工单/料号"
-        style="width: 200px"
-        @keyup.enter="load"
-      />
-      <el-button size="small" :loading="loading" @click="load">刷新</el-button>
-    </template>
+  <div class="fg-page">
+    <div class="fg-bar">
+      <div>
+        <h2 class="fg-title">{{ pageKindLabel }}</h2>
+        <p class="fg-sub">入库单查询与审核过账（无扫码）。库存请看「PCBA半成品仓 / 整机成品仓」；装箱请走「PCBA包装 / 整机包装」。</p>
+      </div>
+    </div>
 
-    <template v-if="readyShown.length" #ready>
-      <el-table :data="readyShown" border size="small" max-height="200">
-        <el-table-column prop="mo_no" label="加工单" width="150" />
-        <el-table-column prop="so_no" label="订单" width="140" />
-        <el-table-column prop="material_code" label="料号" min-width="120" show-overflow-tooltip />
-        <el-table-column prop="last_label" label="最后一道" width="90" />
-        <el-table-column prop="ready_qty" label="合格" width="70" align="right" />
-        <el-table-column prop="posted_qty" label="已入" width="70" align="right" />
-        <el-table-column prop="can_qty" label="可入" width="70" align="right" />
-        <el-table-column label="操作" width="160">
+    <ShipFlowShell
+      :title="pageKindLabel"
+      :subtitle="receiptSubtitle"
+      step="inbound"
+      :loading="loading"
+      :so-id="routeSoId"
+      ready-title="可入库"
+      :ready-count="readyShown.length"
+      list-title="入库单"
+      :list-count="filtered.length"
+      :stats="stats"
+    >
+      <template #toolbar>
+        <el-input
+          v-model="q"
+          clearable
+          size="small"
+          placeholder="入库单号/加工单/料号"
+          style="width: 200px"
+          @keyup.enter="onSearch"
+          @clear="onClearSearch"
+        />
+        <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+          列设置
+        </el-button>
+        <el-button size="small" :loading="loading" @click="onSearch">查询</el-button>
+        <el-button size="small" :loading="loading" @click="load">刷新</el-button>
+      </template>
+
+      <template v-if="readyShown.length" #ready>
+        <el-table :data="readyShown" border size="small" max-height="200">
+          <el-table-column prop="mo_no" label="加工单" width="150" />
+          <el-table-column prop="so_no" label="订单" width="140" />
+          <el-table-column prop="material_code" label="料号" min-width="120" show-overflow-tooltip />
+          <el-table-column prop="last_label" label="最后一道" width="90" />
+          <el-table-column prop="ready_qty" label="合格" width="70" align="right" />
+          <el-table-column prop="posted_qty" label="已入" width="70" align="right" />
+          <el-table-column prop="can_qty" label="可入" width="70" align="right" />
+          <el-table-column v-if="canOps" label="操作" width="160">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="onCreate(row)">生成入库单</el-button>
+              <el-button link @click="openFusion(row.mo_id, row.mo_no)">链路</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </template>
+
+      <el-table
+        :data="filtered"
+        border
+        stripe
+        size="small"
+        :height="mainTableHeight"
+        highlight-current-row
+        @row-click="openDoc"
+      >
+        <el-table-column
+          v-for="col in visibleCols"
+          :key="col.key"
+          :prop="col.prop"
+          :label="col.label"
+          v-bind="colSizeProps(col.key, col.width)"
+          :fixed="colFixed(col.key)"
+          :align="col.align || 'left'"
+          :show-overflow-tooltip="col.tooltip"
+        >
           <template #default="{ row }">
-            <el-button link type="primary" @click="onCreate(row)">生成入库单</el-button>
-            <el-button link @click="openFusion(row.mo_id, row.mo_no)">链路</el-button>
+            <span v-if="col.key === 'direct_outbound'">{{ row.direct_outbound ? '是' : '否' }}</span>
+            <el-tag v-else-if="col.key === 'status'" :type="docAuditTagType(row.status)" size="small" effect="plain">
+              {{ docAuditLabel(row.status) }}
+            </el-tag>
+            <span v-else>{{ col.prop ? row[col.prop as keyof FgDoc] : '' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="canOps" label="操作" width="72">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" @click.stop="openDoc(row)">打开</el-button>
           </template>
         </el-table-column>
       </el-table>
-    </template>
 
-    <el-table
-      :data="filtered"
-      border
-      stripe
-      size="small"
-      :height="mainTableHeight"
-      highlight-current-row
-      @row-click="openDoc"
-    >
-      <el-table-column prop="receipt_no" label="入库单号" width="150" />
-      <el-table-column prop="mo_no" label="加工单" width="140" />
-      <el-table-column prop="material_code" label="料号" min-width="120" show-overflow-tooltip />
-      <el-table-column prop="qty" label="数量" width="90" align="right" />
-      <el-table-column label="直接出库" width="88" align="center">
-        <template #default="{ row }">{{ row.direct_outbound ? '是' : '否' }}</template>
-      </el-table-column>
-      <el-table-column prop="status" label="状态" width="90">
-        <template #default="{ row }">
-          <el-tag :type="docAuditTagType(row.status)" size="small" effect="plain">
-            {{ docAuditLabel(row.status) }}
-          </el-tag>
-        </template>
-      </el-table-column>
-      <el-table-column label="操作" width="72">
-        <template #default="{ row }">
-          <el-button link type="primary" size="small" @click.stop="openDoc(row)">打开</el-button>
-        </template>
-      </el-table-column>
-    </el-table>
-
-    <template #extra>
-      <el-drawer v-model="drawerOpen" :title="drawerTitle" size="720px" destroy-on-close>
-        <template v-if="current">
-          <el-descriptions :column="2" size="small" border>
-            <el-descriptions-item label="入库单号">{{ current.receipt_no }}</el-descriptions-item>
-            <el-descriptions-item label="状态">
-              <el-tag :type="docAuditTagType(current.status)" size="small">
-                {{ docAuditLabel(current.status) }}
-              </el-tag>
-            </el-descriptions-item>
-            <el-descriptions-item label="加工单">{{ current.mo_no || '—' }}</el-descriptions-item>
-            <el-descriptions-item label="料号">{{ current.material_code || '—' }}</el-descriptions-item>
-            <el-descriptions-item label="数量">{{ current.qty }}</el-descriptions-item>
-            <el-descriptions-item label="直接出库">
-              {{ current.direct_outbound ? '是' : '否' }}
-            </el-descriptions-item>
-          </el-descriptions>
-          <div class="drawer-actions">
-            <el-button @click="exportDoc">导出</el-button>
-            <el-button v-if="current.mo_id" @click="openFusion(current.mo_id, current.mo_no)">
-              全链路
-            </el-button>
-            <el-button v-if="current.status === 'draft'" type="success" @click="onApprove(current)">
-              审核
-            </el-button>
-            <el-button v-if="current.status === 'posted'" type="warning" @click="onReverse(current)">
-              反审
-            </el-button>
-            <el-button v-if="current.status === 'posted'" type="primary" @click="onShip(current)">
-              去出库
-            </el-button>
-          </div>
-        </template>
-      </el-drawer>
-      <MoFusionDrawer v-model="fusionOpen" :mo-id="fusionMoId" :title="fusionTitle" />
-    </template>
-  </ShipFlowShell>
+      <template #extra>
+        <TableLayoutDialog
+          v-model="layoutDialogOpen"
+          :order="layoutOrder"
+          :widths="layoutWidths"
+          :visible="layoutVisible"
+          :frozen="layoutFrozen"
+          :order-labels="ORDER_LABELS"
+          :default-order="DEFAULT_ORDER"
+          :default-widths="DEFAULT_WIDTHS"
+          @apply="applyLayout"
+        />
+        <el-drawer v-model="drawerOpen" :title="drawerTitle" size="720px" destroy-on-close>
+          <template v-if="current">
+            <el-descriptions :column="2" size="small" border>
+              <el-descriptions-item label="入库单号">{{ current.receipt_no }}</el-descriptions-item>
+              <el-descriptions-item label="状态">
+                <el-tag :type="docAuditTagType(current.status)" size="small">
+                  {{ docAuditLabel(current.status) }}
+                </el-tag>
+              </el-descriptions-item>
+              <el-descriptions-item label="加工单">{{ current.mo_no || '—' }}</el-descriptions-item>
+              <el-descriptions-item label="料号">{{ current.material_code || '—' }}</el-descriptions-item>
+              <el-descriptions-item label="数量">{{ current.qty }}</el-descriptions-item>
+              <el-descriptions-item label="直接出库">
+                {{ current.direct_outbound ? '是' : '否' }}
+              </el-descriptions-item>
+            </el-descriptions>
+            <div class="drawer-actions">
+              <el-button @click="exportDoc">导出</el-button>
+              <el-button v-if="current.mo_id" @click="openFusion(current.mo_id, current.mo_no)">
+                全链路
+              </el-button>
+              <el-button v-if="current.status === 'draft'" type="success" @click="onApprove(current)">
+                审核
+              </el-button>
+              <el-button v-if="current.status === 'posted'" type="warning" @click="onReverse(current)">
+                反审
+              </el-button>
+              <el-button v-if="current.status === 'posted'" type="primary" @click="onShip(current)">
+                去出库
+              </el-button>
+            </div>
+          </template>
+        </el-drawer>
+        <MoFusionDrawer v-model="fusionOpen" :mo-id="fusionMoId" :title="fusionTitle" />
+      </template>
+    </ShipFlowShell>
+  </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import MoFusionDrawer from '@/components/production/MoFusionDrawer.vue'
 import ShipFlowShell from '@/components/shipping/ShipFlowShell.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { docAuditLabel, docAuditTagType } from '@/utils/docAudit'
 import { downloadExcel } from '@/utils/exportExcel'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
 import {
   approveFg,
   createFgFromScan,
@@ -129,9 +163,54 @@ import {
   type FgDoc,
 } from '@/api/production'
 import { createIssueFromFg, fetchSalesIssues, type SalesIssue } from '@/api/shipping'
+const { canOps } = usePagePerms('prd-in')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'receipt_no', label: '入库单号', prop: 'receipt_no', width: 150 },
+  { key: 'mo_no', label: '加工单', prop: 'mo_no', width: 140 },
+  { key: 'material_code', label: '料号', prop: 'material_code', width: 120, tooltip: true },
+  { key: 'qty', label: '数量', prop: 'qty', width: 90, align: 'right' },
+  { key: 'direct_outbound', label: '直接出库', width: 88, align: 'center' },
+  { key: 'status', label: '状态', width: 90 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'production.fg-receipt',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
+const receiptSubtitle = '生产完工合格 → 生成入库单 → 审核入仓（本页无扫码）'
 const routeSoId = computed(() => {
   const n = Number(route.query.so_id || 0)
   return n > 0 ? n : undefined
@@ -143,12 +222,16 @@ const routeCategory = computed(() => {
   return ''
 })
 const pageKindLabel = computed(() => {
-  if (routeCategory.value === 'board') return 'PCBA入库'
-  if (routeCategory.value === 'finished') return '成品入库'
+  if (routeCategory.value === 'board') return 'PCBA半成品仓'
+  if (routeCategory.value === 'finished') return '整机成品仓'
   return '生产入库'
 })
 const loading = ref(false)
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id', 'create'],
+    seedFromSoId: true,
+  })
 const rows = ref<FgDoc[]>([])
 const drawerOpen = ref(false)
 const current = ref<FgDoc | null>(null)
@@ -158,7 +241,7 @@ const drawerTitle = computed(() =>
 const fusionOpen = ref(false)
 const fusionMoId = ref(0)
 const fusionTitle = ref('全链路')
-const mainTableHeight = ref(360)
+const mainTableHeight = ref<number | string>('100%')
 const ready = ref<
   Array<{
     mo_id: number
@@ -175,7 +258,8 @@ const ready = ref<
 >([])
 
 function syncTableHeight() {
-  mainTableHeight.value = Math.max(260, window.innerHeight - (readyShown.value.length ? 420 : 320))
+  // 壳层令牌对齐：不再用 window.innerHeight 估算
+  mainTableHeight.value = '100%'
 }
 
 function matchCategory(cat: string | undefined | null) {
@@ -264,10 +348,27 @@ async function maybeOfferCreateFromReady() {
   }
 }
 
-async function load() {
-  loading.value = true
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
-    const [fg, wait] = await Promise.all([fetchFgReceipts(), fetchFgReady()])
+    const cat = routeCategory.value || undefined
+    const [fg, wait] = await Promise.all([
+      fetchFgReceipts({ category: cat }),
+      fetchFgReady({ category: cat }),
+    ])
     rows.value = fg.items || []
     ready.value = wait.items || []
     syncTableHeight()
@@ -275,7 +376,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -284,16 +385,7 @@ async function onCreate(row: { mo_id: number }) {
     const fg = await createFgFromScan(row.mo_id)
     ElMessage.success('已生成入库单，请过账')
     await load()
-    try {
-      await ElMessageBox.confirm('入库单已生成。下一步：打开并过账。', '下一步', {
-        type: 'success',
-        confirmButtonText: '打开入库单',
-        cancelButtonText: '稍后',
-      })
-      await openDoc(fg)
-    } catch {
-      /* 稍后 */
-    }
+    await offerNextStep(router, NextStepPresets.afterFgCreated({ onOpen: () => openDoc(fg) }))
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')
   }
@@ -354,20 +446,20 @@ function exportDoc() {
 
 async function onApprove(row: FgDoc) {
   try {
+    await ElMessageBox.confirm(
+      `审核入库单 ${row.receipt_no}？审核后成品入库。`,
+      '审核入库',
+      { type: 'warning', confirmButtonText: '确认审核', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
     const doc = await approveFg(row.id)
     ElMessage.success('已审核入库')
     if (current.value?.id === row.id) current.value = doc
     await load()
-    try {
-      await ElMessageBox.confirm('入库已过账。下一步：建/打开销售出库单。', '下一步', {
-        type: 'success',
-        confirmButtonText: '去销售出库',
-        cancelButtonText: '稍后',
-      })
-      await onShip(doc)
-    } catch {
-      /* 稍后 */
-    }
+    await offerNextStep(router, NextStepPresets.afterFgApproved({ onShip: () => onShip(doc) }))
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '审核失败')
   }
@@ -397,8 +489,9 @@ onUnmounted(() => window.removeEventListener('resize', syncTableHeight))
 usePageReload(load)
 watch(
   () => [route.query.q, route.query.so_id, route.query.create, route.query.category],
-  ([qv]) => {
-    if (qv != null) q.value = String(qv)
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
     offeredCreateFromReady = false
     void load()
   },
@@ -422,6 +515,32 @@ watch(readyShown, () => syncTableHeight())
 </script>
 
 <style scoped>
+.fg-page {
+  height: 100%;
+  max-height: var(--ems-content-h);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 12px 16px;
+  box-sizing: border-box;
+}
+.fg-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.fg-title {
+  margin: 0;
+  font-size: 20px;
+}
+.fg-sub {
+  margin: 4px 0 0;
+  color: #64748b;
+  font-size: 13px;
+}
 .drawer-actions {
   margin-top: 16px;
   display: flex;

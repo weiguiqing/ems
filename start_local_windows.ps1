@@ -143,12 +143,29 @@ function Get-Listeners([int]$p) {
         Select-Object -ExpandProperty OwningProcess -Unique)
 }
 
-$ApiPort = 8891
-$AoiPort = 8890
+# 业务 API 8897；AOI 8891（与 restart_api_only / 现场一致）；产线 shop 8892
+$ApiPort = 8897
+$AoiPort = 8891
+$ShopPort = 8892
+$UpstreamsFile = Join-Path $Backend "runtime\ems_upstreams.json"
+
+function Write-EmsUpstreamsFile {
+    $rt = Split-Path -Parent $UpstreamsFile
+    New-Item -ItemType Directory -Force -Path $rt | Out-Null
+    $payload = (@{
+        api = "http://127.0.0.1:$ApiPort"
+        aoi = "http://127.0.0.1:$AoiPort"
+        shop = "http://127.0.0.1:$ShopPort"
+        updated_at = (Get-Date).ToString("s")
+    } | ConvertTo-Json -Compress)
+    # 无 BOM，避免网关读 upstreams 失败回落到默认 8896
+    [System.IO.File]::WriteAllText($UpstreamsFile, $payload, (New-Object System.Text.UTF8Encoding $false))
+    Write-Host "Wrote $UpstreamsFile"
+}
 
 function Stop-EmsBackendProcesses {
-    # Kill gateway / API / AOI ingest / sync leftovers
-    foreach ($p in @(8000, $Port, $ApiPort, $AoiPort)) {
+    # Kill gateway / API / AOI / shop / sync leftovers
+    foreach ($p in @(8000, $Port, $ApiPort, $AoiPort, $ShopPort, 8891)) {
         foreach ($procId in (Get-Listeners $p)) {
             if ($procId -and $procId -gt 0) {
                 Write-Host ("Stopping listener on {0} pid={1}" -f $p, $procId)
@@ -163,6 +180,7 @@ function Stop-EmsBackendProcesses {
         $hit = $false
         if ($cmd -like '*uvicorn*main:app*') { $hit = $true }
         if ($cmd -like '*uvicorn*aoi_ingest_app:app*') { $hit = $true }
+        if ($cmd -like '*uvicorn*shop_ingest_app:app*') { $hit = $true }
         if ($cmd -like '*uvicorn*ems_gateway:app*') { $hit = $true }
         if ($cmd -like '*multiprocessing.spawn*') { $hit = $true }
         if ($cmd -like '*run_sync_worker*') { $hit = $true }
@@ -181,10 +199,16 @@ if ($Force) {
     Start-Sleep -Seconds 1
 }
 elseif ((Get-Listeners $Port).Count -gt 0) {
-    Write-Host "Port $Port already listening:"
+    Write-Host "Port $Port already listening — restart API only (gateway/AOI untouched)"
     Write-Host "  Local: http://127.0.0.1:$Port"
     Write-Host "  LAN:   $PublicUrl"
-    exit 0
+    $restartScript = Join-Path $RepoRoot "scripts\restart_api_only.ps1"
+    if (-not (Test-Path -LiteralPath $restartScript)) {
+        Write-Host "ERROR: missing $restartScript"
+        exit 1
+    }
+    & $restartScript
+    exit $LASTEXITCODE
 }
 
 try {
@@ -212,8 +236,9 @@ $tempRoot = $env:TEMP
 if ([string]::IsNullOrWhiteSpace($tempRoot)) { $tempRoot = [IO.Path]::GetTempPath() }
 $ApiLog = Join-Path $tempRoot "ems-api-uvicorn.log"
 $AoiLog = Join-Path $tempRoot "ems-aoi-ingest.log"
+$ShopLog = Join-Path $tempRoot "ems-shop-ingest.log"
 $GwLog = Join-Path $tempRoot "ems-gateway.log"
-foreach ($f in @($Log, "$Log.err", $ApiLog, "$ApiLog.err", $AoiLog, "$AoiLog.err", $GwLog, "$GwLog.err")) {
+foreach ($f in @($Log, "$Log.err", $ApiLog, "$ApiLog.err", $AoiLog, "$AoiLog.err", $ShopLog, "$ShopLog.err", $GwLog, "$GwLog.err")) {
     if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 }
 
@@ -221,6 +246,20 @@ foreach ($f in @($Log, "$Log.err", $ApiLog, "$ApiLog.err", $AoiLog, "$AoiLog.err
 if (-not $env:EMS_DB_POOL_SIZE) { $env:EMS_DB_POOL_SIZE = "8" }
 if (-not $env:EMS_DB_MAX_OVERFLOW) { $env:EMS_DB_MAX_OVERFLOW = "7" }
 Write-Host ("DB pool per process: size={0} overflow={1}" -f $env:EMS_DB_POOL_SIZE, $env:EMS_DB_MAX_OVERFLOW)
+
+# 起多进程前单次 migrate，API lifespan 跳过 DDL
+$MigrateScript = Join-Path $RepoRoot "scripts\run_db_migrate.ps1"
+if (Test-Path -LiteralPath $MigrateScript) {
+    & $MigrateScript
+} else {
+    $VenvPy = Join-Path $Backend ".venv\Scripts\python.exe"
+    $env:PYTHONPATH = $Backend
+    & $VenvPy -u (Join-Path $Backend "migrate.py")
+    if ($LASTEXITCODE -ne 0) { throw "migrate.py failed" }
+}
+$env:EMS_SKIP_STARTUP_MIGRATE = "1"
+
+$shopWorkers = if ($env:EMS_SHOP_UVICORN_WORKERS) { $env:EMS_SHOP_UVICORN_WORKERS } else { "2" }
 
 # --- 1) AOI 采集独立进程（机台 /swiftmom 流量）---
 $aoiProc = Start-Process -FilePath $VenvUvicorn `
@@ -232,8 +271,19 @@ $aoiProc = Start-Process -FilePath $VenvUvicorn `
     -PassThru
 Write-Host ("AOI ingest started pid={0} :{1}" -f $aoiProc.Id, $AoiPort)
 
-# --- 2) 业务 API（不挂 /swiftmom，多 worker）---
+# --- 1b) 产线热路径（DIP 扫码 / ATE 推送）---
+$shopProc = Start-Process -FilePath $VenvUvicorn `
+    -ArgumentList @("shop_ingest_app:app","--host","127.0.0.1","--port","$ShopPort","--workers",$shopWorkers) `
+    -WorkingDirectory $Backend `
+    -RedirectStandardOutput $ShopLog `
+    -RedirectStandardError "$ShopLog.err" `
+    -WindowStyle Hidden `
+    -PassThru
+Write-Host ("Shop ingest started pid={0} :{1} workers={2}" -f $shopProc.Id, $ShopPort, $shopWorkers)
+
+# --- 2) 业务 API（不挂 /swiftmom / 产线热路径，多 worker）---
 $env:EMS_SKIP_AOI_COLLECTOR = "1"
+$env:EMS_SKIP_SHOP_INGEST = "1"
 $apiWorkers = if ($env:EMS_UVICORN_WORKERS) { $env:EMS_UVICORN_WORKERS } else { "3" }
 $apiProc = Start-Process -FilePath $VenvUvicorn `
     -ArgumentList @("main:app","--host","127.0.0.1","--port","$ApiPort","--workers",$apiWorkers) `
@@ -243,12 +293,14 @@ $apiProc = Start-Process -FilePath $VenvUvicorn `
     -WindowStyle Hidden `
     -PassThru
 Remove-Item Env:EMS_SKIP_AOI_COLLECTOR -ErrorAction SilentlyContinue
+Remove-Item Env:EMS_SKIP_SHOP_INGEST -ErrorAction SilentlyContinue
 Write-Host ("API started pid={0} :{1} workers={2}" -f $apiProc.Id, $ApiPort, $apiWorkers)
 Write-Host "Auto-sync in API: OFF (EMS_SYNC_IN_API=0)"
 
-# --- 3) 网关 8888：/swiftmom → AOI，其它 → API ---
+# --- 3) 网关 8888：/aoi → AOI，process-scan/ate → shop，其它 → API ---
 $env:EMS_API_UPSTREAM = "http://127.0.0.1:$ApiPort"
 $env:EMS_AOI_UPSTREAM = "http://127.0.0.1:$AoiPort"
+$env:EMS_SHOP_UPSTREAM = "http://127.0.0.1:$ShopPort"
 $gwProc = Start-Process -FilePath $VenvUvicorn `
     -ArgumentList @("ems_gateway:app","--host",$BindHost,"--port","$Port") `
     -WorkingDirectory $Backend `
@@ -258,8 +310,10 @@ $gwProc = Start-Process -FilePath $VenvUvicorn `
     -PassThru
 Remove-Item Env:EMS_API_UPSTREAM -ErrorAction SilentlyContinue
 Remove-Item Env:EMS_AOI_UPSTREAM -ErrorAction SilentlyContinue
+Remove-Item Env:EMS_SHOP_UPSTREAM -ErrorAction SilentlyContinue
 Write-Host ("Gateway started pid={0} :{1}" -f $gwProc.Id, $Port)
 $Log = $GwLog
+Write-EmsUpstreamsFile
 
 # 独立同步 worker（与 API 分进程）
 $SyncLog = Join-Path $tempRoot "ems-sync-worker.log"
@@ -295,9 +349,9 @@ if (-not (Test-Path -LiteralPath $SyncPython) -or -not (Test-Path -LiteralPath $
 
 $ok = $false
 for ($i = 1; $i -le 90; $i++) {
-    if ($gwProc.HasExited -or $apiProc.HasExited -or $aoiProc.HasExited) {
-        Write-Host "Process exited early gw=$($gwProc.ExitCode) api=$($apiProc.ExitCode) aoi=$($aoiProc.ExitCode)"
-        foreach ($lf in @($GwLog, "$GwLog.err", $ApiLog, "$ApiLog.err", $AoiLog, "$AoiLog.err")) {
+    if ($gwProc.HasExited -or $apiProc.HasExited -or $aoiProc.HasExited -or $shopProc.HasExited) {
+        Write-Host "Process exited early gw=$($gwProc.ExitCode) api=$($apiProc.ExitCode) aoi=$($aoiProc.ExitCode) shop=$($shopProc.ExitCode)"
+        foreach ($lf in @($GwLog, "$GwLog.err", $ApiLog, "$ApiLog.err", $AoiLog, "$AoiLog.err", $ShopLog, "$ShopLog.err")) {
             if (Test-Path -LiteralPath $lf) { Write-Host "---- $lf"; Get-Content -LiteralPath $lf -Tail 30 }
         }
         exit 1
@@ -316,16 +370,16 @@ for ($i = 1; $i -le 90; $i++) {
 
 if (-not $ok) {
     Write-Host "Start timeout. Recent log:"
-    foreach ($lf in @($GwLog, "$GwLog.err", $ApiLog, "$ApiLog.err", $AoiLog, "$AoiLog.err")) {
+    foreach ($lf in @($GwLog, "$GwLog.err", $ApiLog, "$ApiLog.err", $AoiLog, "$AoiLog.err", $ShopLog, "$ShopLog.err")) {
         if (Test-Path -LiteralPath $lf) { Write-Host "---- $lf"; Get-Content -LiteralPath $lf -Tail 40 }
     }
     exit 1
 }
 
 Write-Host ""
-Write-Host "EMS ready (gateway + isolated AOI ingest):"
+Write-Host "EMS ready (gateway + isolated AOI + shop ingest):"
 Write-Host "  Local: http://127.0.0.1:$Port"
 Write-Host "  LAN:   $PublicUrl"
-Write-Host ("  Split: /swiftmom -> :{0}  |  API -> :{1} (workers={2})" -f $AoiPort, $ApiPort, $apiWorkers)
+Write-Host ("  Split: /aoi -> :{0}  |  process-scan/ate -> :{1}  |  API -> :{2} (workers={3})" -f $AoiPort, $ShopPort, $ApiPort, $apiWorkers)
 Write-Host "  Tip:   if browser keeps spinning, do NOT open 192.168.2.168 (old plant)"
 Write-Host "  Check: .\scripts\check_prod_ready.ps1"

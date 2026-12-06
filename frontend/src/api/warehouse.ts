@@ -54,12 +54,20 @@ export async function fetchFinishedGoods(opts: {
   keyword?: string
   includeCompleted?: boolean
   onlyWithInbound?: boolean
+  category?: string
+  shipPlanId?: number
+  packToday?: boolean
+  planDate?: string
 } = {}) {
   const qs = new URLSearchParams()
   if (opts.customerId) qs.set('customer_id', opts.customerId)
   if (opts.keyword) qs.set('keyword', opts.keyword)
   if (opts.includeCompleted) qs.set('include_completed', 'true')
   if (opts.onlyWithInbound) qs.set('only_with_inbound', 'true')
+  if (opts.category) qs.set('category', opts.category)
+  if (opts.shipPlanId) qs.set('ship_plan_id', String(opts.shipPlanId))
+  if (opts.packToday) qs.set('pack_today', 'true')
+  if (opts.planDate) qs.set('plan_date', opts.planDate)
   const q = qs.toString()
   return apiFetch<FinishedGoodsRow[]>(`${BASE}/finished-goods${q ? `?${q}` : ''}`)
 }
@@ -187,7 +195,14 @@ export async function createWarehouseOperation(payload: WarehouseOperationPayloa
 export async function batchInbound(
   customerId: string,
   items: BatchInboundLine[],
-  opts: { remark?: string; giver?: string; receiver?: string; ref_no?: string; so_id?: number } | string = '',
+  opts: {
+    remark?: string
+    giver?: string
+    receiver?: string
+    ref_no?: string
+    so_id?: number
+    entry?: string
+  } | string = '',
 ) {
   const options = typeof opts === 'string' ? { remark: opts } : opts
   return apiFetch<BatchOperationResult>(`${BASE}/batch-inbound`, {
@@ -201,6 +216,7 @@ export async function batchInbound(
       giver: options.giver || '',
       receiver: options.receiver || '',
       so_id: options.so_id || undefined,
+      entry: options.entry || '',
     }),
   })
 }
@@ -444,6 +460,14 @@ export async function rejectIssue(id: number, remark = '') {
   return apiFetch(`${BASE}/issues/${id}/reject?remark=${encodeURIComponent(remark)}`, {
     method: 'POST',
   })
+}
+
+export async function reverseIssue(id: number) {
+  return apiFetch(`${BASE}/issues/${id}/reverse`, { method: 'POST' })
+}
+
+export async function reverseReturn(id: number) {
+  return apiFetch(`${BASE}/returns/${id}/reverse`, { method: 'POST' })
 }
 
 export async function createReturn(materialId: number, qty: number, remark = '') {

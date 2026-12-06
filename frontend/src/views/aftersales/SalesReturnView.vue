@@ -9,6 +9,9 @@
           </p>
         </div>
         <div style="display: flex; gap: 8px">
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
           <el-button @click="load">刷新</el-button>
           <el-button type="primary" @click="fromOpen = true">从出库单退货</el-button>
         </div>
@@ -24,23 +27,50 @@
           highlight-current-row
           :row-class-name="rowClassName"
         >
-          <el-table-column prop="return_no" label="退货单号" width="140" />
-          <el-table-column prop="so_no" label="销售订单" width="130" />
-          <el-table-column prop="issue_no" label="出库单" width="130" />
-          <el-table-column prop="status" label="状态" width="90" />
-          <el-table-column label="不良判定" width="100">
-            <template #default="{ row }">{{ row.defect_kind_label || row.defect_kind || '—' }}</template>
-          </el-table-column>
-          <el-table-column prop="branch" label="分支" width="90" />
-          <el-table-column prop="flow_doc_no" label="回流单据" width="140" />
-          <el-table-column label="行摘要" min-width="140">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') }}
+              <span v-if="col.key === 'defect_kind'">{{ row.defect_kind_label || row.defect_kind || '—' }}</span>
+              <span v-else-if="col.key === 'lines'">
+                {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') }}
+              </span>
+              <span v-else>{{ col.prop ? row[col.prop as keyof SalesReturn] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="360" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="360" fixed="right">
             <template #default="{ row }">
-              <el-button v-if="row.status === 'draft'" link type="success" @click="onConfirm(row)">确认退货</el-button>
+              <el-button
+                v-if="canAudit && row.status === 'draft'"
+                link
+                type="success"
+                @click="onConfirm(row)"
+              >
+                确认退货
+              </el-button>
+              <el-button
+                v-if="(row.status === 'confirmed' && (row.branch === 'none' || !row.branch)) && canUnaudit"
+                link
+                type="danger"
+                @click="onReverse(row)"
+              >
+                反审
+              </el-button>
+              <el-button
+                v-if="(row.status === 'confirmed' && row.branch && row.branch !== 'none') && canUnaudit"
+                link
+                type="warning"
+                @click="onReverseBranch(row)"
+              >
+                反审分流
+              </el-button>
               <el-button
                 v-if="row.status === 'confirmed' && row.branch === 'none' && !row.defect_kind"
                 link
@@ -92,6 +122,19 @@
         </el-table>
       </div>
     </div>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
+
     <el-dialog v-model="fromOpen" title="从销售出库单退货" width="400px" destroy-on-close>
       <el-form label-width="100px">
         <el-form-item label="出库单ID"><el-input-number v-model="issueId" :min="1" /></el-form-item>
@@ -105,21 +148,73 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import {
-  confirmSalesReturn,
+    confirmSalesReturn,
   createReturnFromIssue,
   fetchSalesReturns,
   iqcReturn,
   reissueReturn,
   replenishReturn,
+  reverseSalesReturn,
+  reverseSalesReturnBranch,
   reworkReturn,
   setReturnDefect,
-  type SalesReturn } from '@/api/aftersales'
+  type SalesReturn 
+} from '@/api/aftersales'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('ship-issue')
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'return_no', label: '退货单号', prop: 'return_no', width: 140 },
+  { key: 'so_no', label: '销售订单', prop: 'so_no', width: 130 },
+  { key: 'issue_no', label: '出库单', prop: 'issue_no', width: 130 },
+  { key: 'status', label: '状态', prop: 'status', width: 90 },
+  { key: 'defect_kind', label: '不良判定', width: 100 },
+  { key: 'branch', label: '分支', prop: 'branch', width: 90 },
+  { key: 'flow_doc_no', label: '回流单据', prop: 'flow_doc_no', width: 140 },
+  { key: 'lines', label: '行摘要', width: 140 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'aftersales.sales-return',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -211,15 +306,16 @@ async function offerReturnHandoff(
   }
 }
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     rows.value = (await fetchSalesReturns()).items || []
     await maybeBootstrapFromIssue()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -287,6 +383,44 @@ async function onConfirm(row: SalesReturn) {
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')
+  }
+}
+
+async function onReverse(row: SalesReturn) {
+  try {
+    await ElMessageBox.confirm(
+      `反审销退 ${row.return_no}？将扣回退货库存、恢复应收冲减，单据回草稿。`,
+      '反审销退',
+      { type: 'warning', confirmButtonText: '确认反审', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await reverseSalesReturn(row.id)
+    ElMessage.success('已反审，单据回草稿')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
+  }
+}
+
+async function onReverseBranch(row: SalesReturn) {
+  try {
+    await ElMessageBox.confirm(
+      `反审分流 ${row.return_no}（${row.branch}）？将撤回补发/返工/IQC/补货下游，销退仍保持已确认。`,
+      '反审分流',
+      { type: 'warning', confirmButtonText: '确认反审', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await reverseSalesReturnBranch(row.id)
+    ElMessage.success('分流已反审，可重新分流或反审销退')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审分流失败')
   }
 }
 

@@ -2,7 +2,10 @@ import { type Ref } from 'vue'
 import { type RouteLocationNormalizedLoaded } from 'vue-router'
 import { fetchSalesOrder } from '@/api/sales'
 
-/** 智能体看板：从 route 的 q / so_id 同步筛选词（编排深链常用 so_id）。 */
+/**
+ * 智能体看板：从 route 的 q / so_id 同步筛选词（编排深链常用 so_id）。
+ * 仅在深链有值时写入；干净入口不强制盖掉用户已输入内容。
+ */
 export async function syncAgentBoardQ(
   route: RouteLocationNormalizedLoaded,
   q: Ref<string>,

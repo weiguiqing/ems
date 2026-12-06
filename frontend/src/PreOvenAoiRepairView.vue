@@ -3,7 +3,7 @@
     <div class="erp-page-card">
       <div class="erp-page-toolbar">
         <div>
-          <h2 style="margin: 0; font-size: 18px">炉前AOI维修改判</h2>
+          <h2 style="margin: 0; font-size: 18px">插件AOI维修改判</h2>
           <p style="margin: 4px 0 0; color: var(--erp-text-muted); font-size: 13px">
             列出后焊产线已确认真不良的板；维修完成后可改判 PASS，后焊扫码即可通过。
           </p>
@@ -59,7 +59,7 @@
           <el-table-column label="测试时间" width="160">
             <template #default="{ row }">{{ formatTs(row.tested_at) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="110" fixed="right" align="center">
+          <el-table-column v-if="canOps" label="操作" width="110" fixed="right" align="center">
             <template #default="{ row }">
               <el-button type="primary" link size="small" @click="openOverride(row)">改判 PASS</el-button>
             </template>
@@ -68,14 +68,14 @@
 
         <div style="margin-top: 12px; display: flex; justify-content: flex-end">
           <el-pagination
-            v-model:current-page="page"
-            v-model:page-size="pageSize"
+            :current-page="page"
+            :page-size="pageSize"
             :total="failTotal"
             :page-sizes="[50, 100, 200]"
             layout="total, sizes, prev, pager, next"
             background
             small
-            @current-change="loadFails"
+            @current-change="onPageChange"
             @size-change="onPageSizeChange"
           />
         </div>
@@ -170,6 +170,7 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
@@ -179,6 +180,9 @@ import {
   type PreOvenAoiFailRow,
 } from '@/api/quality'
 import { ApiError } from '@/api/http'
+import { usePersistedPager } from '@/composables/usePersistedPager'
+const { canOps } = usePagePerms('qc-aoi-repair')
+
 
 const QC_PASSWORD_NAMES: Record<string, string> = {
   dxpz888: '胡椒',
@@ -189,8 +193,10 @@ const filters = reactive({
   purchase_no: '',
   model_code: '',
 })
-const page = ref(1)
-const pageSize = ref(50)
+const { page, pageSize, applyPageSize, applyCurrentPage } = usePersistedPager({
+  key: 'qa.pre-oven-aoi-repair',
+  defaultPageSize: 50,
+})
 const failLoading = ref(false)
 const failRows = ref<PreOvenAoiFailRow[]>([])
 const failTotal = ref(0)
@@ -242,8 +248,13 @@ function onResetFilters() {
   loadFails()
 }
 
-function onPageSizeChange() {
-  page.value = 1
+function onPageChange(p: number) {
+  if (!applyCurrentPage(p)) return
+  loadFails()
+}
+
+function onPageSizeChange(size: number) {
+  if (!applyPageSize(size)) return
   loadFails()
 }
 

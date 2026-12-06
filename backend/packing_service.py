@@ -1,16 +1,19 @@
 import json
 import os
+import re
 from collections import Counter
 from datetime import datetime
+
+from timeutil import now_shanghai
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote
 
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from barcode_quality import purge_truncated_suffixes, validate_packing_barcode
-from board_gate import check_packing_gate
+from board_gate import _so_id_from_line_key, check_packing_gate
 from laser_service import resolve_packing_line_by_laser
 from models import OrderScan, Shipment, ShipmentBox, ShipmentSlip, SrmOrder
 
@@ -32,7 +35,10 @@ BACKFILL_BARCODE_PREFIX = "__EMS_BF__"
 BACKFILL_OPERATOR_PREFIX = "backfill:"
 BACKFILL_REMARK_TAG = "【历史发货补录】"
 
-COMPANY_NAME = "深圳市景立科技有限公司"
+COMPANY_NAME = "惠州市景立创科技有限公司"
+COMPANY_ADDRESS = (
+    "地址：惠州市惠阳区镇隆镇甘陂村地段(惠州市创祥投资运营有限公司厂区内)厂房A栋8楼"
+)
 
 
 def expand_box_qtys(total: int, boxes: int, per: int) -> list[int]:
@@ -173,8 +179,9 @@ def box_trace_url(box_no: str) -> str:
 
 
 def _next_box_no(db: Session) -> str:
+    """新箱号：JL-YYYYMMDD-######（历史 BX- 仍可查询，不再新发）。"""
     today = datetime.now().strftime("%Y%m%d")
-    prefix = f"BX-{today}-"
+    prefix = f"JL-{today}-"
     last = (
         db.query(ShipmentBox)
         .filter(ShipmentBox.box_no.like(f"{prefix}%"))
@@ -323,14 +330,30 @@ def get_open_pack_box(db: Session, line_key: str) -> Optional[ShipmentBox]:
     )
 
 
-def open_pack_box(db: Session, *, line_key: str, qty_target: int, operator: str = "") -> dict:
+def open_pack_box(
+    db: Session,
+    *,
+    line_key: str,
+    qty_target: int,
+    operator: str = "",
+    force_new: bool = False,
+) -> dict:
     order = get_order_or_404(db, line_key)
     target = int(qty_target or 0)
     if target < 1:
         raise ValueError("每箱数量须大于 0")
     existing = get_open_pack_box(db, order.line_key)
-    if existing:
-        raise ValueError(f"已有未封箱 {existing.box_no}（{existing.qty}/{existing.qty_target}），请先封箱或继续往这箱扫")
+    if existing and not force_new:
+        # 幂等：已有开箱直接续扫，避免前端重复点「开始扫码」报错闪一下
+        filled = int(existing.qty or 0)
+        if filled < 1 and int(existing.qty_target or 0) != target:
+            existing.qty_target = target
+            db.flush()
+        return _box_payload(db, existing, with_codes=True)
+    if existing and force_new:
+        raise ValueError(
+            f"已有未封箱 {existing.box_no}（{existing.qty}/{existing.qty_target}），请先封箱或继续往这箱扫"
+        )
     sealed_n = (
         db.query(func.count(ShipmentBox.id))
         .filter(ShipmentBox.line_key == order.line_key, ShipmentBox.pack_mode == "scan")
@@ -370,6 +393,69 @@ def open_pack_box(db: Session, *, line_key: str, qty_target: int, operator: str 
     return _box_payload(db, box, with_codes=True)
 
 
+def _enqueue_label_print(box_no: str, reason: str = "seal") -> None:
+    try:
+        from label_print_queue import enqueue_box_label_print
+
+        enqueue_box_label_print(box_no, reason=reason)
+    except Exception:
+        pass
+
+
+def set_pack_box_qty_target(
+    db: Session, *, box_id: int, qty_target: int, operator: str = ""
+) -> dict:
+    """开箱中改每箱目标数；不可小于已装片数。"""
+    box = db.query(ShipmentBox).filter(ShipmentBox.id == int(box_id)).first()
+    if not box:
+        raise ValueError("箱子不存在")
+    if (box.pack_mode or "") != "scan":
+        raise ValueError("只能改扫码装箱的每箱数量")
+    if box.status != BOX_STATUS_OPEN:
+        raise ValueError("该箱已封箱，不能改每箱数量")
+    target = int(qty_target or 0)
+    if target < 1:
+        raise ValueError("每箱数量须大于 0")
+    filled = (
+        db.query(func.count(OrderScan.id)).filter(OrderScan.box_id == box.id).scalar() or 0
+    )
+    filled_n = int(filled)
+    if target < filled_n:
+        raise ValueError(f"已装 {filled_n} 片，每箱数量不能小于已装数")
+    box.qty_target = target
+    box.qty = filled_n
+    db.flush()
+    append_scan_log(
+        {
+            "event": "box_set_target",
+            "box_no": box.box_no,
+            "line_key": box.line_key,
+            "qty": filled_n,
+            "qty_target": target,
+            "operator": operator,
+            "at": datetime.utcnow().isoformat(),
+        }
+    )
+    return _box_payload(db, box, with_codes=True)
+
+
+def cancel_empty_open_box(db: Session, *, box_id: int, operator: str = "") -> dict:
+    """作废空的开箱中箱子，便于重新设每箱数量。"""
+    box = db.query(ShipmentBox).filter(ShipmentBox.id == int(box_id)).first()
+    if not box:
+        raise ValueError("箱子不存在")
+    if (box.pack_mode or "") != "scan":
+        raise ValueError("只能作废扫码装箱空箱")
+    if box.status != BOX_STATUS_OPEN:
+        raise ValueError("只能作废开箱中的空箱")
+    filled = (
+        db.query(func.count(OrderScan.id)).filter(OrderScan.box_id == box.id).scalar() or 0
+    )
+    if int(filled) > 0:
+        raise ValueError(f"箱内已有 {int(filled)} 片，请先删板或封箱，不能直接作废")
+    return delete_pack_box(db, box_id=box.id, operator=operator)
+
+
 def seal_pack_box(db: Session, *, box_id: int, operator: str = "") -> dict:
     box = db.query(ShipmentBox).filter(ShipmentBox.id == int(box_id)).first()
     if not box:
@@ -394,6 +480,7 @@ def seal_pack_box(db: Session, *, box_id: int, operator: str = "") -> dict:
             "at": datetime.utcnow().isoformat(),
         }
     )
+    _enqueue_label_print(box.box_no or "", "seal")
     return _box_payload(db, box, with_codes=True)
 
 
@@ -600,16 +687,64 @@ _BOX_STATUS_LABELS = {
 }
 
 
-def lookup_pack_box_query(db: Session, raw: str) -> dict:
-    """PDA 查箱号：扫板码或箱号，只读，不写库。"""
+def _normalize_box_query(raw: str) -> str:
+    """扫枪可能扫到箱号，或旧版追溯 URL（…box_trace.html?no=JL-…）。"""
     text = (raw or "").strip()
     if not text:
+        return ""
+    # 从追溯页 URL 抽出箱号
+    m = re.search(r"[?&]no=([^&#]+)", text, re.I)
+    if m:
+        from urllib.parse import unquote
+
+        text = unquote(m.group(1)).strip()
+    # 路径末段误带 /static/... 时再兜底
+    if "box_trace" in text.lower() and "/" in text:
+        text = text.rstrip("/").split("/")[-1]
+    return text.strip()
+
+
+def _box_no_lookup_candidates(box_no: str) -> list[str]:
+    """箱号查询候选：兼容漏扫年份首位（JL-0261127 → JL-20261127）。"""
+    no = (box_no or "").strip()
+    if not no:
+        return []
+    out: list[str] = [no]
+    up = no.upper()
+    if up != no:
+        out.append(up)
+    # JL-/BX- + 0YYMMDD-序号 → 补成 20YYMMDD（标签/手输常漏掉 2）
+    m = re.match(r"^((?:JL|BX)-)0(\d{6}-\d+)$", up, re.I)
+    if m:
+        fixed = f"{m.group(1).upper()}20{m.group(2)}"
+        if fixed not in out:
+            out.append(fixed)
+    # 互换 JL/BX 前缀
+    if up.startswith("JL-"):
+        alt = "BX-" + up[3:]
+        if alt not in out:
+            out.append(alt)
+    elif up.startswith("BX-"):
+        alt = "JL-" + up[3:]
+        if alt not in out:
+            out.append(alt)
+    return out
+
+
+def _find_shipment_box(db: Session, box_no: str) -> ShipmentBox | None:
+    for cand in _box_no_lookup_candidates(box_no):
+        hit = db.query(ShipmentBox).filter(ShipmentBox.box_no == cand).first()
+        if hit is not None:
+            return hit
+    return None
+
+
+def lookup_pack_box_query(db: Session, raw: str, *, category: str = "") -> dict:
+    """PDA 查箱号：扫板码或箱号，只读，不写库。"""
+    text = _normalize_box_query(raw)
+    if not text:
         raise ValueError("请扫描板码")
-    box = db.query(ShipmentBox).filter(ShipmentBox.box_no == text).first()
-    if not box:
-        up = text.upper()
-        if up.startswith("BX"):
-            box = db.query(ShipmentBox).filter(ShipmentBox.box_no == up).first()
+    box = _find_shipment_box(db, text)
     matched = ""
     if not box:
         scan = _find_scan_by_barcode(db, text)
@@ -621,6 +756,10 @@ def lookup_pack_box_query(db: Session, raw: str) -> dict:
         box = db.query(ShipmentBox).filter(ShipmentBox.id == int(scan.box_id)).first()
         if not box:
             raise ValueError("该板码已入库，但还没有入箱")
+    order_category = resolve_pack_order_category(
+        db, purchase_no=box.purchase_no or "", line_key=box.line_key or ""
+    )
+    assert_pack_category(order_category, category)
     filled = (
         db.query(func.count(OrderScan.id)).filter(OrderScan.box_id == box.id).scalar() or 0
     )
@@ -635,6 +774,7 @@ def lookup_pack_box_query(db: Session, raw: str) -> dict:
         "goods_no": box.product_goods_no or "",
         "goods_name": box.product_goods_name or "",
         "matched_barcode": matched or text,
+        "order_category": order_category,
     }
 
 
@@ -683,6 +823,8 @@ def attach_scan_to_open_box(db: Session, scan: OrderScan, *, line_key: str) -> d
             }
         )
     db.flush()
+    if sealed:
+        _enqueue_label_print(box.box_no or "", "auto_seal")
     payload = _box_payload(db, box, with_codes=False)
     payload["sealed"] = sealed
     return payload
@@ -744,6 +886,7 @@ def absorb_loose_pending_into_box(
                 "at": datetime.utcnow().isoformat(),
             }
         )
+        _enqueue_label_print(box.box_no or "", "absorb_seal")
     remaining = count_loose_pending(db, box.line_key)
     append_scan_log(
         {
@@ -845,6 +988,155 @@ def count_loose_pending(db: Session, line_key: str) -> int:
         .scalar()
         or 0
     )
+
+
+def list_sealed_pending_boxes(db: Session, line_key: str) -> list[ShipmentBox]:
+    """已封箱、尚未挂出库单的箱子（按箱号发货时可直接勾选，不必再填数量）。"""
+    key = (line_key or "").strip()
+    if not key:
+        return []
+    return (
+        db.query(ShipmentBox)
+        .filter(
+            ShipmentBox.line_key == key,
+            ShipmentBox.status == BOX_STATUS_SEALED,
+            ShipmentBox.shipment_id.is_(None),
+        )
+        .order_by(ShipmentBox.id.asc())
+        .all()
+    )
+
+
+def list_pending_boxes_for_ship(db: Session, line_key: str) -> list[ShipmentBox]:
+    """发货可带走的箱子：仅已封箱、未挂出库单（未封箱不算待出库）。"""
+    return list_sealed_pending_boxes(db, line_key)
+
+
+def count_line_pending(db: Session, line_key: str) -> int:
+    """待出库/可发货数：仅已封箱待发数量（散板、未封箱都不算）。"""
+    key = (line_key or "").strip()
+    if not key:
+        return 0
+    sealed = list_sealed_pending_boxes(db, key)
+    if not sealed:
+        return 0
+    sealed_ids = [int(b.id) for b in sealed]
+    # 以箱内 pending 扫码为准（比箱子 qty 字段更稳）
+    return int(
+        db.query(func.count(OrderScan.id))
+        .filter(
+            OrderScan.line_key == key,
+            OrderScan.status == SCAN_STATUS_PENDING,
+            OrderScan.box_id.in_(sealed_ids),
+        )
+        .scalar()
+        or 0
+    )
+
+
+def line_box_summary_map(
+    db: Session,
+    line_keys: list[str],
+    *,
+    max_nos: int = 12,
+) -> dict[str, dict[str, Any]]:
+    """批量：按订单行汇总包装箱（箱数/箱号/已封待发箱数）。"""
+    keys = [(k or "").strip() for k in line_keys if (k or "").strip()]
+    if not keys:
+        return {}
+    empty = {
+        "box_count": 0,
+        "sealed_box_count": 0,
+        "open_box_count": 0,
+        "box_nos": "",
+        "sealed_box_nos": "",
+    }
+    out: dict[str, dict[str, Any]] = {k: dict(empty) for k in keys}
+    rows = (
+        db.query(ShipmentBox)
+        .filter(
+            ShipmentBox.line_key.in_(keys),
+            ShipmentBox.pack_mode == "scan",
+        )
+        .order_by(ShipmentBox.id.asc())
+        .all()
+    )
+    nos: dict[str, list[str]] = {k: [] for k in keys}
+    sealed_nos: dict[str, list[str]] = {k: [] for k in keys}
+    for b in rows:
+        lk = (b.line_key or "").strip()
+        if lk not in out:
+            continue
+        st = (b.status or "").strip()
+        no = (b.box_no or "").strip()
+        if st == BOX_STATUS_SEALED:
+            out[lk]["box_count"] = int(out[lk]["box_count"] or 0) + 1
+            if b.shipment_id is None:
+                # 已封箱且未挂出库 = 在库封箱
+                out[lk]["sealed_box_count"] = int(out[lk]["sealed_box_count"] or 0) + 1
+                if no:
+                    nos[lk].append(no)
+                    sealed_nos[lk].append(no)
+            elif no:
+                nos[lk].append(no)
+        elif st == BOX_STATUS_OPEN or st == "open":
+            out[lk]["open_box_count"] = int(out[lk]["open_box_count"] or 0) + 1
+            out[lk]["box_count"] = int(out[lk]["box_count"] or 0) + 1
+            if no:
+                nos[lk].append(no)
+        else:
+            # shipped / void 等：仍计入总箱数与箱号便于追溯
+            out[lk]["box_count"] = int(out[lk]["box_count"] or 0) + 1
+            if no:
+                nos[lk].append(no)
+
+    def _join(vals: list[str]) -> str:
+        if not vals:
+            return ""
+        cap = max(1, int(max_nos or 12))
+        if len(vals) <= cap:
+            return "、".join(vals)
+        return "、".join(vals[:cap]) + f" 等{len(vals)}箱"
+
+    for lk in keys:
+        out[lk]["box_nos"] = _join(nos.get(lk) or [])
+        out[lk]["sealed_box_nos"] = _join(sealed_nos.get(lk) or [])
+    return out
+
+
+def count_line_pending_map(db: Session, line_keys: list[str]) -> dict[str, int]:
+    """批量：待出库 = 仅已封箱内 pending（散板、未封箱都不算）。"""
+    keys = [(k or "").strip() for k in line_keys if (k or "").strip()]
+    if not keys:
+        return {}
+    out = {k: 0 for k in keys}
+    sealed_ids = (
+        db.query(ShipmentBox.id, ShipmentBox.line_key)
+        .filter(
+            ShipmentBox.line_key.in_(keys),
+            ShipmentBox.status == BOX_STATUS_SEALED,
+            ShipmentBox.shipment_id.is_(None),
+        )
+        .all()
+    )
+    if not sealed_ids:
+        return out
+    id_to_line = {int(i): str(lk) for i, lk in sealed_ids}
+    boxed_rows = (
+        db.query(OrderScan.box_id, func.count(OrderScan.id))
+        .filter(
+            OrderScan.line_key.in_(keys),
+            OrderScan.status == SCAN_STATUS_PENDING,
+            OrderScan.box_id.in_(list(id_to_line.keys())),
+        )
+        .group_by(OrderScan.box_id)
+        .all()
+    )
+    for bid, n in boxed_rows:
+        lk = id_to_line.get(int(bid or 0))
+        if lk:
+            out[lk] = int(out.get(lk) or 0) + int(n or 0)
+    return out
 
 
 def pack_box_station_state(db: Session, line_key: str) -> dict:
@@ -989,6 +1281,101 @@ def get_order_or_404(db: Session, line_key: str) -> SrmOrder:
     raise ValueError("订单不存在")
 
 
+def format_print_laser_conflict(print_pn: str, laser_pn: str) -> str:
+    """打印单号与镭雕单号不一致时，并列两边单号。一致或只有一边则返回空串。"""
+    left = (print_pn or "").strip()
+    right = (laser_pn or "").strip()
+    if not left or not right or left == right:
+        return ""
+    return f"打印单号 {left} 与镭雕单号 {right} 冲突"
+
+
+def _lookup_print_purchase(db: Session, barcode: str) -> str:
+    """条码打印登记上的订单号。查不到或查询失败时返回空，不拿它改单。"""
+    try:
+        from barcode_print_service import lookup_barcode
+
+        hit = lookup_barcode(db, barcode) or {}
+    except Exception:
+        return ""
+    if not hit.get("ok"):
+        return ""
+    return (hit.get("purchase_no") or hit.get("order_no") or "").strip()
+
+
+def _so_id_from_pack_line(row) -> int:
+    """从进度行 line_key（ems_so|{so_id}|{line_id}）取销售单 id。"""
+    lk = (getattr(row, "line_key", None) or "").strip()
+    if not lk.startswith("ems_so|"):
+        return 0
+    parts = lk.split("|")
+    if len(parts) < 2:
+        return 0
+    try:
+        return int(parts[1])
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pack_line_same_mo_pcba(a, b) -> bool:
+    """同工单+同PCBA，或无工单时同销售单+同PCBA：采购单号不同也可同箱（拆单/-2），不算串单。"""
+    if a is None or b is None:
+        return False
+    m_a = (getattr(a, "product_goods_no", None) or "").strip().upper()
+    m_b = (getattr(b, "product_goods_no", None) or "").strip().upper()
+    if not (m_a and m_a == m_b):
+        return False
+    wo_a = (getattr(a, "workorder_no", None) or "").strip()
+    wo_b = (getattr(b, "workorder_no", None) or "").strip()
+    if wo_a and wo_b and wo_a == wo_b:
+        return True
+    # 销售直装未建加工单：勿因双方工单皆空误报「工单不同」
+    if not wo_a and not wo_b:
+        sa = _so_id_from_pack_line(a)
+        sb = _so_id_from_pack_line(b)
+        if sa and sa == sb:
+            return True
+    return False
+
+
+def _format_pack_po_mismatch(selected, other_pn: str, other_wo: str = "", other_model: str = "") -> str:
+    """打印登记挂到另一张采购单时的提示（勿再误写成「镭雕」）。"""
+    sel_pn = (getattr(selected, "purchase_no", None) or "").strip() or "—"
+    sel_wo = (getattr(selected, "workorder_no", None) or "").strip()
+    sel_m = (getattr(selected, "product_goods_no", None) or "").strip()
+    right = (other_pn or "").strip() or "—"
+    right_wo = (other_wo or "").strip()
+    right_m = (other_model or "").strip() or sel_m
+    left = f"{sel_pn}" + (f"（工单 {sel_wo}）" if sel_wo else "")
+    right_s = f"{right}" + (f"（工单 {right_wo}）" if right_wo else "")
+    if sel_m and right_m and sel_m.upper() == right_m.upper():
+        reason = (
+            "工单不同不能混装"
+            if (sel_wo or right_wo)
+            else "订单不同不能混装"
+        )
+        return (
+            f"该板打印登记为 {right_s}，当前包装单为 {left}；"
+            f"虽同为 PCBA {sel_m}，{reason}，请换单后再扫"
+        )
+    return f"该板打印登记为 {right_s}，当前包装单为 {left}，请换单后再扫"
+
+
+def _srm_by_purchase_model(db: Session, purchase_no: str, model_code: str = ""):
+    from models import SrmOrder
+
+    pn = (purchase_no or "").strip()
+    if not pn:
+        return None
+    q = db.query(SrmOrder).filter(SrmOrder.purchase_no == pn)
+    model = (model_code or "").strip()
+    if model:
+        rows = q.filter(SrmOrder.product_goods_no == model).all()
+        if rows:
+            return rows[0]
+    return q.order_by(SrmOrder.id.desc()).first()
+
+
 def register_scan(
     db: Session,
     *,
@@ -1007,34 +1394,115 @@ def register_scan(
     if order.is_completed:
         raise ValueError("订单已结案，不能继续扫码")
 
-    # 残码/半截码直接拦截，不计入库
+    # 残码/半截码直接拦截，不计入库（db 仅作兼容旧调用位，当前校验不读库）
     barcode = validate_packing_barcode(
-        db,
         raw,
         customer_id=(order.customer_id or "").strip(),
         purchase_no=(order.purchase_no or "").strip(),
         line_key=line_key,
     )
 
-    # 权威：条码按镭雕登记表对应订单行；与选中行冲突时硬拦（不再静默改行）
+    # 权威：条码按镭雕/打印登记对应订单行。真镭雕与打印单号冲突时硬拦；打印桥接批次不跟「镭雕」互比。
     selected_model = (order.product_goods_no or "").strip()
     selected_pn = (order.purchase_no or "").strip()
     laser_order, laser_batch, laser_err = resolve_packing_line_by_laser(
         db, barcode=barcode, selected_line_key=line_key
     )
+    is_print_bridge = bool(
+        laser_batch is not None
+        and (getattr(laser_batch, "customer_id", None) or "") == "barcode_print"
+    )
+    laser_pn = ""
+    # 打印桥接进来的批次不是独立镭雕单，不拿它和打印单号互比
+    if laser_batch is not None and not is_print_bridge:
+        laser_pn = (getattr(laser_batch, "purchase_no", None) or "").strip()
+    # 始终查打印登记：对不上当前包装单则硬拦（与是否有镭雕无关）
+    print_pn = _lookup_print_purchase(db, barcode)
+    if print_pn and selected_pn and print_pn != selected_pn:
+        try:
+            from aoi_match_service import same_po_family
+
+            print_ok = same_po_family(print_pn, selected_pn)
+        except Exception:
+            print_ok = False
+        if not print_ok:
+            other = _srm_by_purchase_model(db, print_pn, selected_model)
+            if not _pack_line_same_mo_pcba(order, other):
+                raise ValueError(
+                    _format_pack_po_mismatch(
+                        order,
+                        print_pn,
+                        other_wo=(getattr(other, "workorder_no", None) or "") if other else "",
+                        other_model=(getattr(other, "product_goods_no", None) or "") if other else "",
+                    )
+                )
+    conflict = format_print_laser_conflict(print_pn or selected_pn, laser_pn)
+    if conflict:
+        raise ValueError(conflict)
     if laser_err:
-        raise ValueError(laser_err)
+        # 打印登记挂到另一采购单：同工单+同 PCBA 视为可同箱；否则明确提示换单（不再误报「镭雕冲突」）
+        if is_print_bridge:
+            other_pn = (getattr(laser_batch, "purchase_no", None) or "").strip()
+            other = _srm_by_purchase_model(
+                db,
+                other_pn,
+                (getattr(laser_batch, "model_code", None) or selected_model),
+            )
+            if _pack_line_same_mo_pcba(order, other):
+                laser_err = None
+            else:
+                raise ValueError(
+                    _format_pack_po_mismatch(
+                        order,
+                        other_pn,
+                        other_wo=(getattr(other, "workorder_no", None) or "") if other else "",
+                        other_model=(getattr(laser_batch, "model_code", None) or ""),
+                    )
+                )
+        if laser_err:
+            err_laser = laser_pn or (getattr(laser_batch, "purchase_no", None) or "").strip()
+            conflict = format_print_laser_conflict(print_pn or selected_pn, err_laser)
+            if conflict:
+                raise ValueError(conflict)
+            raise ValueError(laser_err)
     if laser_order is not None:
-        order = laser_order
-        line_key = order.line_key
+        new_pn = (laser_order.purchase_no or "").strip()
+        same_line = (laser_order.line_key or "") == (line_key or "")
+        switched = (not same_line) or bool(selected_pn and new_pn and selected_pn != new_pn)
+        if switched and _pack_line_same_mo_pcba(order, laser_order):
+            # 同工单同料：留在当前已开箱行，不改挂、不报冲突
+            switched = False
+            laser_order = None
+        if switched:
+            # 硬拦：不把包装行静默改到另一张单
+            if is_print_bridge:
+                raise ValueError(
+                    _format_pack_po_mismatch(
+                        order,
+                        new_pn or (getattr(laser_batch, "purchase_no", None) or ""),
+                        other_wo=(getattr(laser_order, "workorder_no", None) or ""),
+                        other_model=(getattr(laser_order, "product_goods_no", None) or ""),
+                    )
+                )
+            raise ValueError(
+                format_print_laser_conflict(print_pn or selected_pn, new_pn or laser_pn)
+                or f"打印单号 {selected_pn or '—'} 与镭雕单号 {new_pn or '—'} 冲突"
+            )
+        if laser_order is not None:
+            order = laser_order
+            line_key = order.line_key
 
     # 防串机型：对照「操作员选中的行」（勿用纠正后的行，否则同单错机型会被放过）
+    # 工序卡控带上 line_key/so，按本单工程工序（有三防才验三防）
+    resolved_key = line_key or (order.line_key or "")
     gate = check_packing_gate(
         db,
         barcode,
         model_code=selected_model or (order.product_goods_no or "").strip(),
         customer_id=(order.customer_id or "").strip(),
         purchase_no=selected_pn or (order.purchase_no or "").strip(),
+        line_key=resolved_key,
+        so_id=_so_id_from_line_key(resolved_key),
     )
     if not gate.get("ok"):
         raise ValueError(gate.get("message") or "工序卡控未通过")
@@ -1063,7 +1531,7 @@ def register_scan(
         code_type=resolved_type,
         status=SCAN_STATUS_PENDING,
         operator=(operator or "").strip() or None,
-        scanned_at=datetime.utcnow(),
+        scanned_at=now_shanghai(),
     )
     db.add(scan)
     db.flush()
@@ -1151,6 +1619,7 @@ def create_shipment(
     box_ids: Optional[list[int]] = None,
     pack_specs: Optional[list] = None,
     remainder_qty: int = 0,
+    ship_plan_id: Optional[int] = None,
 ) -> Shipment:
     """创建出库单。
 
@@ -1162,6 +1631,31 @@ def create_shipment(
     box_qtys: Optional[list[int]] = None
     extra_loose: list[OrderScan] = []
     id_list = [int(x) for x in (box_ids or []) if int(x) > 0]
+    # 未指定箱号时：自动带已封箱待发；数量可空=全部已封待出（散板不算待出库）
+    if not id_list:
+        auto_boxes = list_pending_boxes_for_ship(db, line_key)
+        if auto_boxes:
+            id_list = [int(b.id) for b in auto_boxes]
+            boxed_sum = sum(int(b.qty or 0) for b in auto_boxes)
+            if qty is None or int(qty) <= 0:
+                remainder_qty = 0
+            else:
+                want = int(qty)
+                if want < boxed_sum:
+                    running = 0
+                    keep: list[int] = []
+                    for b in auto_boxes:
+                        qn = int(b.qty or 0)
+                        if running + qn <= want:
+                            keep.append(int(b.id))
+                            running += qn
+                        else:
+                            break
+                    id_list = keep
+                    remainder_qty = 0
+                else:
+                    # 超出已封箱部分不再自动带散板
+                    remainder_qty = 0
     if id_list:
         pack_boxes = (
             db.query(ShipmentBox)
@@ -1174,8 +1668,8 @@ def create_shipment(
         for b in pack_boxes:
             if b.line_key != line_key:
                 raise ValueError(f"箱子 {b.box_no} 不属于本订单")
-            if b.status != BOX_STATUS_SEALED:
-                raise ValueError(f"箱子 {b.box_no} 不是已封箱待发（当前 {b.status}）")
+            if (b.status or "").strip() != BOX_STATUS_SEALED:
+                raise ValueError(f"箱子 {b.box_no} 不是已封箱待发（当前 {b.status}）；未封箱不算待出库")
             if b.shipment_id:
                 raise ValueError(f"箱子 {b.box_no} 已在出库单中")
         pending_scans = (
@@ -1294,9 +1788,21 @@ def create_shipment(
         appr_by = None
         appr_at = None
 
+    plan_id = int(ship_plan_id) if ship_plan_id else 0
+    if plan_id <= 0:
+        try:
+            from ship_plan_service import find_open_plan_line
+
+            open_ln = find_open_plan_line(db, line_key)
+            if open_ln is not None:
+                plan_id = int(open_ln.plan_id)
+        except Exception:
+            plan_id = 0
+
     shipment = Shipment(
         shipment_no=(shipment_no or "").strip() or _next_shipment_no(db),
         slip_id=int(slip_id) if slip_id else None,
+        ship_plan_id=plan_id or None,
         line_key=line_key,
         purchase_no=order.purchase_no,
         customer_name=order.customer_name,
@@ -1316,6 +1822,14 @@ def create_shipment(
     )
     db.add(shipment)
     db.flush()
+
+    # 计划完成率仅在审核通过后回写；提交待审不记入计划已发
+    if plan_id > 0 and auto_approve:
+        from ship_plan_service import apply_shipment_to_plan
+
+        apply_shipment_to_plan(
+            db, ship_plan_id=plan_id, line_key=line_key, qty=int(ship_n)
+        )
 
     for scan in to_ship:
         scan.status = scan_status
@@ -1379,6 +1893,7 @@ def create_multi_shipment(
     logistics: str = "",
     remark: str = "",
     operator: str = "",
+    ship_plan_id: Optional[int] = None,
 ) -> dict:
     """同客户多订单合并发货：手填每单数量，不得超过该单待发。
 
@@ -1415,9 +1930,9 @@ def create_multi_shipment(
         except (TypeError, ValueError) as exc:
             raise ValueError(f"发货数量无效：{key}") from exc
         try:
-            boxes = int((raw or {}).get("box_count") or 1)
+            boxes = int((raw or {}).get("box_count") or 0)
         except (TypeError, ValueError):
-            boxes = 1
+            boxes = 0
         try:
             per = int((raw or {}).get("qty_per_box") or 0)
         except (TypeError, ValueError):
@@ -1473,32 +1988,23 @@ def create_multi_shipment(
             if qty <= 0:
                 raise ValueError(f"订单 {order.purchase_no} 所选箱子数量为 0")
         else:
+            # 未勾选箱号：自动带封箱+散板；数量可空=全部待发（不必为箱号再填数量）
+            pending_all = count_line_pending(db, key)
             if qty <= 0:
-                raise ValueError(f"发货数量须大于 0：{key}")
-            pending_n = count_loose_pending(db, key)
-            if qty > int(pending_n):
+                qty = int(pending_all)
+            if qty <= 0:
+                raise ValueError(f"订单 {order.purchase_no} 没有待发数量")
+            if qty > int(pending_all):
                 raise ValueError(
-                    f"订单 {order.purchase_no} 出货数 {qty} 超过散板待发 {pending_n}（已封箱请勾选箱子）"
+                    f"订单 {order.purchase_no} 出货数 {qty} 超过待发 {pending_all}"
                 )
-            if spec_rows or rem:
-                try:
-                    qtys = expand_pack_specs(spec_rows, rem)
-                except ValueError as exc:
-                    raise ValueError(f"订单 {order.purchase_no}：{exc}") from exc
-                if sum(qtys) != qty:
-                    raise ValueError(
-                        f"订单 {order.purchase_no}：各棉片数+尾数 {sum(qtys)} 与发货数 {qty} 不一致"
-                    )
-                boxes = len(qtys)
-                pers = [int(s.get("qty_per_box") or 0) for s in spec_rows if int(s.get("qty") or 0) > 0]
-                per = max(pers) if pers else 1
-            else:
-                if per < 1:
-                    per = qty if boxes <= 1 else 1
-                try:
-                    expand_box_qtys(qty, max(boxes, 1), per)
-                except ValueError as exc:
-                    raise ValueError(f"订单 {order.purchase_no}：{exc}") from exc
+            # 箱数/每箱可不填：交给 create_shipment 自动按已封箱分解
+            if boxes < 1:
+                boxes = 1
+            if per < 1:
+                per = 0
+            rem = 0
+            spec_rows = []
         normalized.append((order, qty, max(boxes, 1), per, box_id_list, spec_rows, rem))
 
     slip_no = _next_shipment_no(db)
@@ -1538,6 +2044,7 @@ def create_multi_shipment(
             box_ids=box_id_list,
             pack_specs=spec_rows,
             remainder_qty=rem,
+            ship_plan_id=ship_plan_id,
         )
         shipments.append(ship)
         total_qty += int(ship.qty or 0)
@@ -1660,6 +2167,17 @@ def revoke_shipment(
         "ship_date": shipment.ship_date,
         "is_backfill": bool(deleted_backfill or is_backfill_shipment(shipment)),
     }
+    try:
+        from ship_plan_service import reverse_shipment_from_plan
+
+        reverse_shipment_from_plan(
+            db,
+            ship_plan_id=getattr(shipment, "ship_plan_id", None),
+            line_key=shipment.line_key or "",
+            qty=int(shipment.qty or 0),
+        )
+    except Exception:
+        pass
     append_scan_log(
         {
             "event": "ship_revoke",
@@ -1869,7 +2387,7 @@ def approve_shipments(
 
     who = (approver or "").strip()
     if not is_ship_approver_username(who):
-        raise ValueError("仅 dxgc / dxgc002 / WGQ 可确认已发货")
+        raise ValueError("无发货确认权限")
 
     shipments: list[Shipment] = []
     if shipment_id:
@@ -1917,6 +2435,20 @@ def approve_shipments(
             {ShipmentBox.status: BOX_STATUS_SHIPPED},
             synchronize_session=False,
         )
+        # 审核通过 = 真正出货：回写发货计划完成率
+        pid = int(getattr(ship, "ship_plan_id", None) or 0)
+        if pid > 0 and int(ship.qty or 0) > 0:
+            try:
+                from ship_plan_service import apply_shipment_to_plan
+
+                apply_shipment_to_plan(
+                    db,
+                    ship_plan_id=pid,
+                    line_key=str(ship.line_key or ""),
+                    qty=int(ship.qty or 0),
+                )
+            except Exception:
+                pass
         approved_ids.append(ship.id)
         total_qty += int(ship.qty or 0)
 
@@ -1939,6 +2471,252 @@ def approve_shipments(
         "total_qty": total_qty,
         "approver": who,
         "message": f"已确认发货 {len(approved_ids)} 单，共 {total_qty} 片",
+        "slip_id": int(slip_id) if slip_id else (int(shipments[0].slip_id) if shipments and shipments[0].slip_id else None),
+        "slip_no": "",
+    }
+
+
+def merge_and_approve_shipments(
+    db: Session,
+    *,
+    shipment_ids: list[int],
+    approver: str = "",
+) -> dict:
+    """销售出库：勾选待审出库单，同客户合并到一张送货单并审核。"""
+    from system_auth import is_ship_approver_username
+
+    who = (approver or "").strip()
+    if not is_ship_approver_username(who):
+        raise ValueError("无发货确认权限")
+
+    ids: list[int] = []
+    seen: set[int] = set()
+    for raw in shipment_ids or []:
+        try:
+            n = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if n > 0 and n not in seen:
+            seen.add(n)
+            ids.append(n)
+    if not ids:
+        raise ValueError("请勾选待审核的出库批次")
+
+    rows = (
+        db.query(Shipment)
+        .filter(Shipment.id.in_(ids))
+        .order_by(Shipment.id.asc())
+        .all()
+    )
+    if len(rows) != len(ids):
+        raise ValueError("部分出库批次不存在，请刷新后重试")
+
+    for ship in rows:
+        st = (ship.approval_status or "").strip()
+        if st != SHIP_APPROVAL_PENDING:
+            raise ValueError(
+                f"{ship.shipment_no} 不是待审核状态（当前 {st or '未知'}）"
+            )
+
+    cust_keys = {(ship.customer_name or "").strip() for ship in rows}
+    if len(cust_keys) > 1:
+        raise ValueError("只能合并同一客户的待审出库，请按客户勾选")
+
+    customer_name = next(iter(cust_keys)) if cust_keys else ""
+    customer_id = ""
+    for ship in rows:
+        order = (
+            db.query(SrmOrder)
+            .filter(SrmOrder.line_key == (ship.line_key or "").strip())
+            .first()
+        )
+        if order and (order.customer_id or "").strip():
+            customer_id = (order.customer_id or "").strip()
+            if not customer_name:
+                customer_name = (order.customer_name or customer_id).strip()
+            break
+    if not customer_id:
+        customer_id = customer_name or "merge"
+
+    slip_ids = {int(s.slip_id) for s in rows if s.slip_id}
+    reuse_slip: Optional[ShipmentSlip] = None
+    if len(slip_ids) == 1:
+        sid = next(iter(slip_ids))
+        pending_on_slip = (
+            db.query(Shipment)
+            .filter(
+                Shipment.slip_id == sid,
+                Shipment.approval_status == SHIP_APPROVAL_PENDING,
+            )
+            .all()
+        )
+        pending_ids = {int(x.id) for x in pending_on_slip}
+        if pending_ids == set(ids):
+            reuse_slip = db.query(ShipmentSlip).filter(ShipmentSlip.id == sid).first()
+
+    if reuse_slip is None:
+        slip_no = _next_shipment_no(db)
+        ship_date = (rows[0].ship_date or "").strip() or datetime.now().strftime(
+            "%Y-%m-%d"
+        )
+        logistics = next(
+            ((s.logistics or "").strip() for s in rows if (s.logistics or "").strip()),
+            "",
+        )
+        remark = next(
+            ((s.remark or "").strip() for s in rows if (s.remark or "").strip()),
+            "",
+        )
+        reuse_slip = ShipmentSlip(
+            slip_no=slip_no,
+            customer_id=customer_id,
+            customer_name=customer_name or customer_id,
+            ship_date=ship_date,
+            logistics=logistics or None,
+            remark=remark or None,
+            operator=who[:64] or None,
+            line_count=0,
+            total_qty=0,
+            created_at=datetime.utcnow(),
+        )
+        db.add(reuse_slip)
+        db.flush()
+
+    target_slip_id = int(reuse_slip.id)
+    total_qty = 0
+    for ship in rows:
+        ship.slip_id = target_slip_id
+        total_qty += int(ship.qty or 0)
+        db.query(ShipmentBox).filter(ShipmentBox.shipment_id == ship.id).update(
+            {ShipmentBox.slip_id: target_slip_id},
+            synchronize_session=False,
+        )
+
+    reuse_slip.line_count = len(rows)
+    reuse_slip.total_qty = total_qty
+    if customer_name and not (reuse_slip.customer_name or "").strip():
+        reuse_slip.customer_name = customer_name
+    if customer_id and not (reuse_slip.customer_id or "").strip():
+        reuse_slip.customer_id = customer_id
+    db.flush()
+
+    result = approve_shipments(
+        db,
+        slip_id=target_slip_id,
+        approver=who,
+    )
+    result["slip_id"] = target_slip_id
+    result["slip_no"] = reuse_slip.slip_no or ""
+    result["message"] = (
+        f"已审核合并发货单 {reuse_slip.slip_no}："
+        f"{result.get('approved_count') or 0} 单 / {result.get('total_qty') or 0} 片"
+    )
+    append_scan_log(
+        {
+            "event": "ship_approve_merge",
+            "slip_id": target_slip_id,
+            "slip_no": reuse_slip.slip_no,
+            "shipment_ids": result.get("shipment_ids") or ids,
+            "qty": result.get("total_qty") or total_qty,
+            "approver": who,
+            "at": datetime.utcnow().isoformat(),
+        }
+    )
+    return result
+
+
+def reverse_ship_approve(
+    db: Session,
+    *,
+    shipment_id: Optional[int] = None,
+    slip_id: Optional[int] = None,
+    operator: str = "",
+) -> dict:
+    """反审确认已发货：approved → pending，扫码/箱态回 awaiting_approve。不改动产线扫码写入。"""
+    from system_auth import is_ship_approver_username
+
+    who = (operator or "").strip()
+    if not is_ship_approver_username(who):
+        raise ValueError("无发货确认反审权限")
+
+    shipments: list[Shipment] = []
+    if shipment_id:
+        row = db.query(Shipment).filter(Shipment.id == int(shipment_id)).first()
+        if not row:
+            raise ValueError("发货单不存在")
+        shipments = [row]
+    elif slip_id:
+        shipments = (
+            db.query(Shipment)
+            .filter(Shipment.slip_id == int(slip_id))
+            .order_by(Shipment.id.asc())
+            .all()
+        )
+        if not shipments:
+            raise ValueError("合并送货单下没有出库明细")
+    else:
+        raise ValueError("请指定出库单或合并送货单")
+
+    now = datetime.utcnow()
+    reversed_ids: list[int] = []
+    total_qty = 0
+    for ship in shipments:
+        st = (ship.approval_status or "").strip()
+        if st != SHIP_APPROVAL_APPROVED:
+            continue
+        scans = (
+            db.query(OrderScan)
+            .filter(OrderScan.shipment_id == ship.id)
+            .order_by(OrderScan.id.asc())
+            .all()
+        )
+        for scan in scans:
+            if (scan.status or "") == SCAN_STATUS_SHIPPED:
+                scan.status = SCAN_STATUS_AWAITING
+                scan.shipped_at = None
+        ship.approval_status = SHIP_APPROVAL_PENDING
+        ship.approved_by = ""
+        ship.approved_at = None
+        db.query(ShipmentBox).filter(ShipmentBox.shipment_id == ship.id).update(
+            {ShipmentBox.status: BOX_STATUS_AWAITING},
+            synchronize_session=False,
+        )
+        # 反审：回退计划已发
+        pid = int(getattr(ship, "ship_plan_id", None) or 0)
+        if pid > 0 and int(ship.qty or 0) > 0:
+            try:
+                from ship_plan_service import reverse_shipment_from_plan
+
+                reverse_shipment_from_plan(
+                    db,
+                    ship_plan_id=pid,
+                    line_key=str(ship.line_key or ""),
+                    qty=int(ship.qty or 0),
+                )
+            except Exception:
+                pass
+        reversed_ids.append(ship.id)
+        total_qty += int(ship.qty or 0)
+
+    if not reversed_ids:
+        raise ValueError("没有可反审的已确认出库单")
+
+    append_scan_log(
+        {
+            "event": "ship_approve_reverse",
+            "shipment_ids": reversed_ids,
+            "slip_id": slip_id,
+            "qty": total_qty,
+            "operator": who,
+            "at": now.isoformat(),
+        }
+    )
+    return {
+        "reversed_count": len(reversed_ids),
+        "shipment_ids": reversed_ids,
+        "total_qty": total_qty,
+        "operator": who,
+        "message": f"已反审发货确认 {len(reversed_ids)} 单，共 {total_qty} 片",
     }
 
 
@@ -2079,11 +2857,32 @@ def get_line_reconcile(db: Session, line_key: str) -> dict:
     }
 
 
+def _pack_note_for_shipment(db: Session, shipment: Shipment) -> str:
+    """备注保留装箱自动核算：优先单据备注中的装箱句，否则按本单箱明细重算。"""
+    raw = (shipment.remark or "").strip()
+    if "装箱：" in raw:
+        return raw
+    qtys = [
+        int(b.qty or 0)
+        for b in (
+            db.query(ShipmentBox)
+            .filter(ShipmentBox.shipment_id == int(shipment.id))
+            .order_by(ShipmentBox.box_index.asc(), ShipmentBox.id.asc())
+            .all()
+        )
+        if int(b.qty or 0) > 0
+    ]
+    note = format_pack_note_from_qtys(qtys)
+    if note and raw:
+        return f"{raw}；{note}"
+    return note or raw
+
+
 def build_delivery_slip(db: Session, shipment_id: int) -> dict:
-    """送货单打印数据。
+    """送货单打印数据（对齐《送货单.xlsx》模板）。
 
     若该出库单挂在合并送货单上，返回整张合并单；否则单行。
-    交货数量=本次发货；未交数量=发后内部未发完。
+    本次送货数量=本单发货；累计送货数=确认已发合计；备注保留装箱核算。
     """
     shipment = db.query(Shipment).filter(Shipment.id == int(shipment_id)).first()
     if not shipment:
@@ -2100,6 +2899,7 @@ def build_delivery_slip(db: Session, shipment_id: int) -> dict:
     goods_name = shipment.product_goods_name or (order.product_goods_name if order else "") or ""
     if not spec:
         spec = goods_name
+    remark = _pack_note_for_shipment(db, shipment)
     return {
         "id": shipment.id,
         "slip_id": None,
@@ -2110,12 +2910,13 @@ def build_delivery_slip(db: Session, shipment_id: int) -> dict:
         or "",
         "warehouse": "成品仓",
         "logistics": shipment.logistics or "",
-        "address": "",
+        "address": COMPANY_ADDRESS,
         "operator": shipment.operator or "",
-        "remark": shipment.remark or "",
+        "remark": remark,
         "box_count": int(shipment.box_count or 0),
         "print_title": "送货单",
         "company_name": COMPANY_NAME,
+        "company_address": COMPANY_ADDRESS,
         "lines": [
             {
                 "seq": 1,
@@ -2128,8 +2929,10 @@ def build_delivery_slip(db: Session, shipment_id: int) -> dict:
                 "unit": unit,
                 "order_qty": qtys["order_qty"],
                 "delivery_qty": int(shipment.qty or 0),
+                # 累计送货：已确认 + 待审（含本单），与现场「已发出」口径一致
+                "shipped_qty": int(qtys["shipped_qty"]) + int(qtys["awaiting_qty"]),
                 "undelivered_qty": undelivered,
-                "remark": shipment.remark or "",
+                "remark": remark,
                 "shipment_id": shipment.id,
             }
         ],
@@ -2164,6 +2967,7 @@ def build_delivery_slip_for_slip(db: Session, slip_id: int) -> dict:
         )
         if not spec:
             spec = goods_name
+        remark = _pack_note_for_shipment(db, shipment) or (slip.remark or "")
         lines.append(
             {
                 "seq": idx,
@@ -2176,8 +2980,9 @@ def build_delivery_slip_for_slip(db: Session, slip_id: int) -> dict:
                 "unit": "PCS",
                 "order_qty": qtys["order_qty"],
                 "delivery_qty": int(shipment.qty or 0),
+                "shipped_qty": int(qtys["shipped_qty"]) + int(qtys["awaiting_qty"]),
                 "undelivered_qty": int(qtys["unshipped_qty"]),
-                "remark": shipment.remark or slip.remark or "",
+                "remark": remark,
                 "shipment_id": shipment.id,
             }
         )
@@ -2189,12 +2994,13 @@ def build_delivery_slip_for_slip(db: Session, slip_id: int) -> dict:
         "customer_name": slip.customer_name or "",
         "warehouse": "成品仓",
         "logistics": slip.logistics or "",
-        "address": "",
+        "address": COMPANY_ADDRESS,
         "operator": slip.operator or "",
         "remark": slip.remark or "",
         "box_count": sum(int(s.box_count or 0) for s in shipments),
         "print_title": "送货单",
         "company_name": COMPANY_NAME,
+        "company_address": COMPANY_ADDRESS,
         "lines": lines,
         "summary": {
             "line_count": len(lines),
@@ -2264,7 +3070,8 @@ def _labels_from_shipments(
             labels.append({**base, "qty": int(shipment.qty or 0), "unit": "PCS"})
             continue
         for box in ship_boxes:
-            url = box_trace_url(box.box_no)
+            # 二维码内容=箱号本身，扫枪直接得到 JL-…；追溯页另用 box_trace_url
+            qr_text = (box.box_no or "").strip()
             labels.append(
                 {
                     **base,
@@ -2273,13 +3080,105 @@ def _labels_from_shipments(
                     "box_no": box.box_no,
                     "box_index": int(box.box_index or 0),
                     "box_count": int(box.box_count or 0),
-                    "qr_box_png": _qr_png_data_url(url),
-                    "box_qr_text": url,
+                    "qr_box_png": _qr_png_data_url(qr_text),
+                    "box_qr_text": qr_text,
+                    "trace_url": box_trace_url(box.box_no),
                     "barcode_text": box.box_no,
-                    "qr_barcode_png": _qr_png_data_url(url),
+                    "qr_barcode_png": _qr_png_data_url(qr_text),
                 }
             )
     return labels
+
+
+def _fmt_label_date(raw: str = "", fallback_dt: Optional[datetime] = None) -> str:
+    """内箱标签日期：YYYY/M/D。"""
+    s = (raw or "").strip()
+    m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m:
+        return f"{int(m.group(1))}/{int(m.group(2))}/{int(m.group(3))}"
+    if fallback_dt:
+        return f"{fallback_dt.year}/{fallback_dt.month}/{fallback_dt.day}"
+    now = datetime.now()
+    return f"{now.year}/{now.month}/{now.day}"
+
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_CODE_LIKE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,31}$")
+
+
+def _normalize_customer_code(raw: str = "") -> str:
+    """仅保留非中文客户代码（如 A061 / A037）；ems:A061 → A061。"""
+    s = (raw or "").strip()
+    if not s or _CJK_RE.search(s):
+        return ""
+    if ":" in s:
+        s = s.split(":", 1)[-1].strip()
+    s = s.strip()
+    if not s or _CJK_RE.search(s):
+        return ""
+    if _CODE_LIKE_RE.match(s):
+        return s.upper()
+    return ""
+
+
+def _box_label_customer_code(db: Session, box: ShipmentBox, order: Optional[SrmOrder]) -> str:
+    """客户代码：工程码 / ems:Axxx / 销售单 customer_code；绝不回落中文名。"""
+    candidates: list[str] = []
+    if order:
+        candidates.append((order.customer_id or "").strip())
+        try:
+            from config import get_engineering_customer_by_srm_id
+
+            eng = get_engineering_customer_by_srm_id((order.customer_id or "").strip())
+            if eng:
+                candidates.append((eng.get("internal_code") or "").strip())
+                candidates.append((eng.get("customer_id") or "").strip())
+        except Exception:
+            pass
+    key = (box.line_key or "").strip()
+    if key.startswith("ems_so|"):
+        try:
+            from models import ErpSalesOrder
+
+            parts = key.split("|")
+            so_id = int(parts[1]) if len(parts) > 1 else 0
+            if so_id > 0:
+                so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == so_id).first()
+                if so:
+                    candidates.append((getattr(so, "customer_code", None) or "").strip())
+        except Exception:
+            pass
+    pn = (box.purchase_no or (order.purchase_no if order else "") or "").strip()
+    if pn:
+        try:
+            from models import ErpSalesOrder
+
+            so = (
+                db.query(ErpSalesOrder)
+                .filter(ErpSalesOrder.so_no == pn)
+                .order_by(ErpSalesOrder.id.desc())
+                .first()
+            )
+            if so:
+                candidates.append((getattr(so, "customer_code", None) or "").strip())
+        except Exception:
+            pass
+    for raw in candidates:
+        code = _normalize_customer_code(raw)
+        if code:
+            return code
+    return ""
+
+
+def _box_label_spec(order: Optional[SrmOrder], goods_no: str, goods_name: str) -> str:
+    """产品规格：优先 product_spec，否则机型+品名。"""
+    spec = (order.product_spec or "").strip() if order else ""
+    if spec:
+        return spec
+    parts = [p for p in (goods_no, goods_name) if p]
+    if len(parts) >= 2 and parts[0] != parts[1]:
+        return f"{parts[0]}, {parts[1]}"
+    return parts[0] if parts else ""
 
 
 def build_product_label_for_box(db: Session, box_no: str) -> dict:
@@ -2287,16 +3186,16 @@ def build_product_label_for_box(db: Session, box_no: str) -> dict:
     box = db.query(ShipmentBox).filter(ShipmentBox.box_no == no).first()
     if not box:
         raise ValueError("箱号不存在")
-    if getattr(box, "label_printed_at", None):
-        raise ValueError("该箱二维码已打印，不能再打")
+    already = bool(getattr(box, "label_printed_at", None))
     order = db.query(SrmOrder).filter(SrmOrder.line_key == box.line_key).first()
     goods_no = (box.product_goods_no or (order.product_goods_no if order else "") or "").strip()
     goods_name = (
         box.product_goods_name or (order.product_goods_name if order else "") or ""
     ).strip()
-    spec = (order.product_spec or "").strip() if order else ""
-    if not spec:
-        spec = goods_name
+    spec = _box_label_spec(order, goods_no, goods_name)
+    customer_code = _box_label_customer_code(db, box, order)
+    remark = (order.remark or "").strip() if order else ""
+    label_date = _fmt_label_date(box.ship_date or "", box.created_at)
     slip_no = ""
     if box.slip_id:
         sl = db.query(ShipmentSlip).filter(ShipmentSlip.id == box.slip_id).first()
@@ -2304,13 +3203,14 @@ def build_product_label_for_box(db: Session, box_no: str) -> dict:
     if not slip_no and box.shipment_id:
         sh = db.query(Shipment).filter(Shipment.id == box.shipment_id).first()
         slip_no = (sh.shipment_no if sh else "") or ""
-    url = box_trace_url(box.box_no)
-    qr = _qr_png_data_url(url)
+    qr_text = (box.box_no or "").strip()
+    qr = _qr_png_data_url(qr_text)
     label = {
-        "title": "产品标签",
+        "title": "出货标签",
         "goods_no": goods_no,
         "goods_name": goods_name,
         "spec": spec,
+        "product_spec": spec,
         "version": "",
         "bom": "",
         "approval_no": "",
@@ -2320,14 +3220,19 @@ def build_product_label_for_box(db: Session, box_no: str) -> dict:
         "purchase_no": box.purchase_no or "",
         "iqc": "",
         "ship_date": box.ship_date or "",
+        "label_date": label_date,
         "customer_name": box.customer_name or "",
+        "customer_code": customer_code,
+        "customer_id": (order.customer_id if order else "") or "",
+        "remark": remark,
         "qty": int(box.qty or 0),
         "unit": "PCS",
         "box_no": box.box_no,
         "box_index": int(box.box_index or 0),
         "box_count": int(box.box_count or 0),
         "qr_box_png": qr,
-        "box_qr_text": url,
+        "box_qr_text": qr_text,
+        "trace_url": box_trace_url(box.box_no),
         "barcode_text": box.box_no,
         "qr_barcode_png": qr,
         "qr_slip_png": _qr_png_data_url(slip_no or box.box_no),
@@ -2339,17 +3244,377 @@ def build_product_label_for_box(db: Session, box_no: str) -> dict:
         "slip_no": slip_no or box.box_no,
         "label_count": 1,
         "labels": [label],
-        "already_printed": False,
+        "already_printed": already,
+        "reprint_allowed": True,
+        "label_api_rev": "reprint-ok-20261110",
     }
 
 
+def _label_fmt_customer_code(*cands: object) -> str:
+    """与 ship_label.html fmtCustomerCode 一致：不要中文客户名。"""
+    for raw in cands:
+        s = ("" if raw is None else str(raw)).strip()
+        if not s:
+            continue
+        if re.search(r"[\u4e00-\u9fff]", s):
+            continue
+        if ":" in s:
+            s = s.split(":")[-1].strip()
+        if not s or re.search(r"[\u4e00-\u9fff]", s):
+            continue
+        if re.match(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,31}$", s):
+            return s.upper()
+    return ""
+
+
+def _label_fmt_qty(qty: object, unit: object = "PCS") -> str:
+    n = "" if qty is None else str(qty).strip()
+    if not n:
+        return ""
+    if re.search(r"\bPCS\b", n, re.I):
+        return n
+    u = (str(unit or "PCS").strip() or "PCS")
+    return f"{n} {u}"
+
+
+def _label_fmt_date(*cands: object) -> str:
+    """与 ship_label.html fmtDate 一致：YYYY/M/D。"""
+    today = datetime.now().strftime("%Y/%-m/%-d") if os.name != "nt" else (
+        f"{datetime.now().year}/{datetime.now().month}/{datetime.now().day}"
+    )
+    for raw in cands:
+        s = ("" if raw is None else str(raw)).strip()
+        if not s or s == "—":
+            continue
+        m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+        if m:
+            return f"{int(m.group(1))}/{int(m.group(2))}/{int(m.group(3))}"
+    return today
+
+
+def build_box_label_html(label: dict, box_no: str = "") -> str:
+    """与 static/ship_label.html 同一套 mm 版式（数据填好，可直接 Chrome 打印）。"""
+    import html as html_lib
+
+    def esc(v: object) -> str:
+        return html_lib.escape("" if v is None else str(v))
+
+    supplier = (label.get("supplier") or COMPANY_NAME or "").strip() or COMPANY_NAME
+    bn = (label.get("box_no") or box_no or "").strip()
+    customer = _label_fmt_customer_code(label.get("customer_code"), label.get("customer_id"))
+    purchase = (label.get("purchase_no") or "").strip()
+    goods = (label.get("goods_no") or label.get("product_goods_no") or "").strip()
+    spec = (
+        label.get("spec") or label.get("product_spec") or label.get("goods_name") or ""
+    ).strip()
+    qty = _label_fmt_qty(label.get("qty"), label.get("unit") or "PCS")
+    date_s = _label_fmt_date(label.get("label_date"), label.get("ship_date"), label.get("created_at"))
+    qr = (label.get("qr_box_png") or label.get("qr_barcode_png") or "").strip()
+    qr_tag = f'<img class="qr" src="{esc(qr)}" alt="qr" />' if qr else ""
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"/>
+<title>出货标签 80×80</title>
+<style>
+*{{box-sizing:border-box}}
+html,body{{
+  margin:0;padding:0;width:80mm;height:80mm;overflow:hidden;background:#fff;color:#111;
+  font-family:"SimHei","Heiti SC","Microsoft YaHei","PingFang SC",sans-serif;
+  font-weight:700;
+  -webkit-print-color-adjust:exact;print-color-adjust:exact;
+}}
+.label{{
+  width:80mm;height:80mm;background:#fff;border:1.1px solid #111;
+  display:grid;grid-template-columns:7.5mm 1fr;overflow:hidden;
+}}
+.side{{
+  writing-mode:vertical-rl;text-orientation:upright;letter-spacing:.3em;
+  font-size:12pt;font-weight:900;display:flex;align-items:center;justify-content:center;
+  border-right:1.1px solid #111;background:#fff;
+}}
+.main{{display:flex;flex-direction:column;min-width:0;min-height:0}}
+.head{{display:flex;align-items:stretch;border-bottom:1.1px solid #111;min-height:22mm}}
+.co{{
+  flex:1;display:flex;align-items:center;justify-content:center;
+  padding:1.2mm .8mm;font-size:12pt;font-weight:900;letter-spacing:0;
+  text-align:center;line-height:1.1;white-space:nowrap;overflow:hidden;
+}}
+.qr-cell{{
+  width:22mm;border-left:1.1px solid #111;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;padding:1mm .8mm .6mm;flex-shrink:0;
+}}
+.qr{{width:16.5mm;height:16.5mm;object-fit:contain}}
+.qr-text{{
+  margin-top:.4mm;font-size:5.5pt;font-weight:700;line-height:1.05;
+  text-align:center;word-break:break-all;max-width:20mm;
+}}
+table.grid{{width:100%;border-collapse:collapse;table-layout:fixed;flex:1}}
+table.grid td{{
+  border-bottom:1.1px solid #111;border-right:1.1px solid #111;
+  padding:.8mm 1.2mm;vertical-align:middle;font-size:9.5pt;font-weight:700;line-height:1.2;
+}}
+table.grid tr:last-child td{{border-bottom:0}}
+table.grid td:last-child{{border-right:0}}
+.k{{width:17mm;text-align:center;font-weight:900;white-space:nowrap;background:#fff}}
+.v{{word-break:break-word;overflow:hidden;font-weight:700}}
+.v.spec{{font-size:8.5pt;line-height:1.15;max-height:12mm}}
+.v.remark{{min-height:6mm}}
+@page{{size:80mm 80mm;margin:0}}
+@media print{{
+  html,body{{margin:0!important;padding:0!important;width:80mm;height:80mm;background:#fff!important}}
+  .label{{margin:0;page-break-inside:avoid}}
+}}
+</style></head><body>
+<div class="label">
+  <div class="side">出货标签</div>
+  <div class="main">
+    <div class="head">
+      <div class="co">{esc(supplier)}</div>
+      <div class="qr-cell">{qr_tag}<div class="qr-text">{esc(bn)}</div></div>
+    </div>
+    <table class="grid">
+      <tr><td class="k">客户代码</td><td class="v">{esc(customer or "—")}</td></tr>
+      <tr><td class="k">采购订单</td><td class="v">{esc(purchase or "—")}</td></tr>
+      <tr><td class="k">产品料号</td><td class="v">{esc(goods or "—")}</td></tr>
+      <tr><td class="k">产品规格</td><td class="v spec">{esc(spec or "—")}</td></tr>
+      <tr><td class="k">数量</td><td class="v">{esc(qty or "—")}</td></tr>
+      <tr><td class="k">日期</td><td class="v">{esc(date_s)}</td></tr>
+      <tr><td class="k">备注</td><td class="v remark"></td></tr>
+    </table>
+  </div>
+</div>
+</body></html>"""
+
+
+def _render_box_label_html_file(label: dict, box_no: str, out_html: Path) -> None:
+    out_html.write_text(build_box_label_html(label, box_no), encoding="utf-8")
+
+
+def _render_box_label_png_via_chrome(label: dict, box_no: str) -> bytes | None:
+    """用 Chrome 无头截图，保证与网页模板一致。"""
+    import subprocess
+    import tempfile
+
+    chrome_candidates = [
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
+        / "Google/Chrome/Application/chrome.exe",
+    ]
+    chrome = next((p for p in chrome_candidates if p.is_file()), None)
+    if not chrome:
+        return None
+    tmpdir = Path(tempfile.mkdtemp(prefix="ems_label_"))
+    html_path = tmpdir / "label.html"
+    png_path = tmpdir / "label.png"
+    try:
+        _render_box_label_html_file(label, box_no, html_path)
+        uri = html_path.resolve().as_uri()
+        # 80mm≈303 CSS px @96dpi；2x 缩放得到清晰位图再嵌入 80×80 PDF
+        cmd = [
+            str(chrome),
+            "--headless=new",
+            "--disable-gpu",
+            "--hide-scrollbars",
+            "--force-device-scale-factor=2",
+            "--window-size=304,304",
+            f"--screenshot={png_path}",
+            uri,
+        ]
+        subprocess.run(cmd, capture_output=True, timeout=25, check=False)
+        if png_path.is_file() and png_path.stat().st_size > 500:
+            return png_path.read_bytes()
+    except Exception:
+        return None
+    finally:
+        try:
+            for p in tmpdir.glob("*"):
+                p.unlink(missing_ok=True)
+            tmpdir.rmdir()
+        except Exception:
+            pass
+    return None
+
+
+def _render_box_label_png_pil(label: dict, box_no: str = "") -> bytes:
+    """PIL 回退：版式按 ship_label.html 80×80 比例（640px）。"""
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    # 8px/mm → 80mm=640
+    w = h = 640
+    side_w = 60          # 7.5mm
+    head_h = 176         # 22mm
+    qr_cell_w = 176      # 22mm
+    qr_size = 132        # 16.5mm
+    key_w = 136          # 17mm
+    border = 3
+
+    img = Image.new("RGB", (w, h), "white")
+    draw = ImageDraw.Draw(img)
+    try:
+        font_co = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 34)
+        font_side = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 34)
+        font_k = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 27)
+        font_v = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 27)
+        font_spec = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 24)
+        font_qr = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 15)
+    except Exception:
+        font_co = font_side = font_k = font_v = font_spec = font_qr = ImageFont.load_default()
+
+    draw.rectangle((0, 0, w - 1, h - 1), outline="black", width=border)
+    draw.line((side_w, 0, side_w, h - 1), fill="black", width=border)
+
+    # 左侧竖排「出货标签」
+    side_text = "出货标签"
+    total_h = 0
+    heights = []
+    for ch in side_text:
+        bbox = draw.textbbox((0, 0), ch, font=font_side)
+        ch_h = bbox[3] - bbox[1]
+        heights.append(ch_h)
+        total_h += ch_h + 8
+    total_h -= 8
+    sy = max(border + 8, (h - total_h) // 2)
+    for i, ch in enumerate(side_text):
+        bbox = draw.textbbox((0, 0), ch, font=font_side)
+        ch_w = bbox[2] - bbox[0]
+        draw.text(((side_w - ch_w) // 2, sy), ch, fill="black", font=font_side)
+        sy += heights[i] + 8
+
+    # 头部分隔
+    draw.line((side_w, head_h, w - 1, head_h), fill="black", width=border)
+    qr_left = w - qr_cell_w
+    draw.line((qr_left, 0, qr_left, head_h), fill="black", width=border)
+
+    supplier = (label.get("supplier") or COMPANY_NAME or "").strip() or COMPANY_NAME
+    # 公司名居中于二维码左侧区域
+    co_box = (side_w, 0, qr_left, head_h)
+    bbox = draw.textbbox((0, 0), supplier, font=font_co)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    cx = co_box[0] + (co_box[2] - co_box[0] - tw) // 2
+    cy = co_box[1] + (co_box[3] - co_box[1] - th) // 2
+    draw.text((cx, cy), supplier, fill="black", font=font_co)
+
+    qr_b64 = (label.get("qr_box_png") or label.get("qr_barcode_png") or "").strip()
+    if qr_b64.startswith("data:image"):
+        try:
+            import base64
+
+            raw = qr_b64.split(",", 1)[1]
+            qr_img = Image.open(BytesIO(base64.b64decode(raw))).convert("RGB").resize((qr_size, qr_size))
+            qx = qr_left + (qr_cell_w - qr_size) // 2
+            qy = 10
+            img.paste(qr_img, (qx, qy))
+        except Exception:
+            pass
+    bn = (label.get("box_no") or box_no or "").strip()
+    bbox = draw.textbbox((0, 0), bn, font=font_qr)
+    tw = bbox[2] - bbox[0]
+    draw.text((qr_left + (qr_cell_w - tw) // 2, 10 + qr_size + 4), bn, fill="black", font=font_qr)
+
+    customer = _label_fmt_customer_code(label.get("customer_code"), label.get("customer_id"))
+    rows = [
+        ("客户代码", customer or "—", font_v),
+        ("采购订单", (label.get("purchase_no") or "").strip() or "—", font_v),
+        ("产品料号", (label.get("goods_no") or label.get("product_goods_no") or "").strip() or "—", font_v),
+        (
+            "产品规格",
+            (label.get("spec") or label.get("product_spec") or label.get("goods_name") or "").strip() or "—",
+            font_spec,
+        ),
+        ("数量", _label_fmt_qty(label.get("qty"), label.get("unit") or "PCS") or "—", font_v),
+        (
+            "日期",
+            _label_fmt_date(label.get("label_date"), label.get("ship_date"), label.get("created_at")),
+            font_v,
+        ),
+        ("备注", "", font_v),
+    ]
+    y0 = head_h
+    body_h = h - head_h
+    row_h = body_h // len(rows)
+    for i, (title, val, fnt) in enumerate(rows):
+        y = y0 + i * row_h
+        y2 = h - 1 if i == len(rows) - 1 else y + row_h
+        if i > 0:
+            draw.line((side_w, y, w - 1, y), fill="black", width=border)
+        draw.line((side_w + key_w, y, side_w + key_w, y2), fill="black", width=border)
+
+        kb = draw.textbbox((0, 0), title, font=font_k)
+        kw, kh = kb[2] - kb[0], kb[3] - kb[1]
+        draw.text(
+            (side_w + (key_w - kw) // 2, y + (row_h - kh) // 2),
+            title,
+            fill="black",
+            font=font_k,
+        )
+
+        text = val or ""
+        vx = side_w + key_w + 10
+        max_w = w - vx - 8
+        if title == "产品规格" and text:
+            # 简易换行
+            lines = []
+            cur = ""
+            for ch in text:
+                trial = cur + ch
+                if draw.textbbox((0, 0), trial, font=fnt)[2] > max_w and cur:
+                    lines.append(cur)
+                    cur = ch
+                else:
+                    cur = trial
+            if cur:
+                lines.append(cur)
+            lines = lines[:3]
+            line_h = draw.textbbox((0, 0), "高", font=fnt)[3] + 2
+            ty = y + max(4, (row_h - line_h * len(lines)) // 2)
+            for ln in lines:
+                draw.text((vx, ty), ln, fill="black", font=fnt)
+                ty += line_h
+        elif text:
+            vb = draw.textbbox((0, 0), text, font=fnt)
+            vh = vb[3] - vb[1]
+            draw.text((vx, y + (row_h - vh) // 2), text, fill="black", font=fnt)
+
+    out = BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
+def render_box_label_png_bytes(label: dict, box_no: str = "") -> bytes:
+    """内箱标签 PNG：优先 Chrome 截网页模板，失败则用同版式 PIL。"""
+    png = _render_box_label_png_via_chrome(label, box_no)
+    if png:
+        return png
+    return _render_box_label_png_pil(label, box_no)
+
+
+def render_box_label_pdf_bytes(label: dict, box_no: str = "") -> bytes:
+    """精确 80×80mm PDF（零边距铺满），供助手按调好的网页模板出纸。"""
+    from io import BytesIO
+
+    import fitz  # PyMuPDF
+
+    png = render_box_label_png_bytes(label, box_no)
+    # 1 inch = 72 pt；80mm = 80/25.4*72
+    side = 80.0 / 25.4 * 72.0
+    doc = fitz.open()
+    page = doc.new_page(width=side, height=side)
+    page.insert_image(page.rect, stream=png, keep_proportion=False)
+    out = BytesIO()
+    doc.save(out, deflate=True)
+    doc.close()
+    return out.getvalue()
+
+
 def mark_box_label_printed(db: Session, box_no: str, operator: str = "") -> dict:
+    """记录打印时间；允许重复打印，每次覆盖最新打印人/时间。"""
     no = (box_no or "").strip()
     box = db.query(ShipmentBox).filter(ShipmentBox.box_no == no).first()
     if not box:
         raise ValueError("箱号不存在")
-    if getattr(box, "label_printed_at", None):
-        raise ValueError("该箱二维码已打印，不能再打")
     box.label_printed_at = datetime.utcnow()
     box.label_printed_by = (operator or "").strip() or None
     db.flush()
@@ -2757,11 +4022,120 @@ def get_shipment_record_barcodes(
     }
 
 
-def get_box_trace(db: Session, box_no: str) -> dict:
-    no = (box_no or "").strip()
+def resolve_pack_order_category(
+    db: Session,
+    *,
+    purchase_no: str = "",
+    line_key: str = "",
+) -> str:
+    """装箱订单类型：board=PCBA / finished=成品（与入库页 category 对齐）。"""
+    from models import ErpSalesOrder
+    from sales_service import normalize_so_category
+
+    lk = (line_key or "").strip()
+    if lk.startswith("ems_so|"):
+        parts = lk.split("|")
+        if len(parts) >= 2 and str(parts[1]).isdigit():
+            so = db.get(ErpSalesOrder, int(parts[1]))
+            if so is not None:
+                return normalize_so_category(getattr(so, "order_category", None), default="board")
+    pn = (purchase_no or "").strip()
+    if pn:
+        so = (
+            db.query(ErpSalesOrder)
+            .filter(or_(ErpSalesOrder.so_no == pn, ErpSalesOrder.external_po_no == pn))
+            .order_by(ErpSalesOrder.id.desc())
+            .first()
+        )
+        if so is not None:
+            return normalize_so_category(getattr(so, "order_category", None), default="board")
+    return "board"
+
+
+def batch_pack_order_categories(
+    db: Session,
+    orders: list,
+) -> dict[str, str]:
+    """line_key → board|finished|…；订单进度「包装/整机包装」列分流用。"""
+    from models import ErpSalesOrder
+    from sales_service import normalize_so_category
+
+    out: dict[str, str] = {}
+    if not orders:
+        return out
+    so_ids: set[int] = set()
+    pns: set[str] = set()
+    for o in orders:
+        lk = (getattr(o, "line_key", None) or "").strip()
+        if lk.startswith("ems_so|"):
+            parts = lk.split("|")
+            if len(parts) >= 2 and str(parts[1]).isdigit():
+                so_ids.add(int(parts[1]))
+        pn = (getattr(o, "purchase_no", None) or "").strip()
+        if pn:
+            pns.add(pn)
+    by_id: dict[int, str] = {}
+    if so_ids:
+        for so in db.query(ErpSalesOrder).filter(ErpSalesOrder.id.in_(list(so_ids))).all():
+            by_id[int(so.id)] = normalize_so_category(
+                getattr(so, "order_category", None), default="board"
+            )
+    by_pn: dict[str, str] = {}
+    if pns:
+        rows = (
+            db.query(ErpSalesOrder)
+            .filter(
+                or_(
+                    ErpSalesOrder.so_no.in_(list(pns)),
+                    ErpSalesOrder.external_po_no.in_(list(pns)),
+                )
+            )
+            .order_by(ErpSalesOrder.id.desc())
+            .all()
+        )
+        for so in rows:
+            cat = normalize_so_category(getattr(so, "order_category", None), default="board")
+            for key in ((so.so_no or "").strip(), (so.external_po_no or "").strip()):
+                if key and key not in by_pn:
+                    by_pn[key] = cat
+    for o in orders:
+        lk = (getattr(o, "line_key", None) or "").strip()
+        cat = "board"
+        if lk.startswith("ems_so|"):
+            parts = lk.split("|")
+            if len(parts) >= 2 and str(parts[1]).isdigit():
+                cat = by_id.get(int(parts[1])) or "board"
+        if cat == "board":
+            pn = (getattr(o, "purchase_no", None) or "").strip()
+            if pn and pn in by_pn:
+                cat = by_pn[pn]
+        if lk:
+            out[lk] = cat
+    return out
+
+
+def pack_category_matches(cat: str | None, want: str | None) -> bool:
+    from production_service import _match_fg_category
+
+    return _match_fg_category(cat, want)
+
+
+def assert_pack_category(cat: str | None, want: str | None) -> None:
+    """入库页按类型查箱：PCBA/成品互斥。"""
+    w = (want or "").strip().lower()
+    if not w or pack_category_matches(cat, w):
+        return
+    c = (cat or "board").strip().lower()
+    if c in ("finished", "self_purchase"):
+        raise ValueError("此箱属成品/整机订单，请到「整机包装」或「整机成品仓」查询")
+    raise ValueError("此箱属PCBA订单，请到「PCBA包装」或「PCBA半成品仓」查询")
+
+
+def get_box_trace(db: Session, box_no: str, *, category: str = "") -> dict:
+    no = _normalize_box_query(box_no)
     if not no:
         raise ValueError("请提供箱号")
-    box = db.query(ShipmentBox).filter(ShipmentBox.box_no == no).first()
+    box = _find_shipment_box(db, no)
     if not box:
         raise ValueError("箱号不存在")
     shipment = db.query(Shipment).filter(Shipment.id == box.shipment_id).first()
@@ -2781,24 +4155,56 @@ def get_box_trace(db: Session, box_no: str) -> dict:
         status_label = "已发货"
     else:
         status_label = status or "—"
+    box_st = (box.status or "").strip()
+    pack_label = _BOX_STATUS_LABELS.get(box_st, box_st or "—")
+    if shipment:
+        show_status = status_label
+    else:
+        show_status = pack_label
+    order = db.query(SrmOrder).filter(SrmOrder.line_key == box.line_key).first()
+    goods_no = (box.product_goods_no or (order.product_goods_no if order else "") or "").strip()
+    goods_name = (
+        box.product_goods_name or (order.product_goods_name if order else "") or ""
+    ).strip()
+    spec = _box_label_spec(order, goods_no, goods_name)
+    customer_code = _box_label_customer_code(db, box, order)
+    ship_date = box.ship_date or (shipment.ship_date if shipment else "") or ""
+    qr_text = (box.box_no or "").strip()
+    order_category = resolve_pack_order_category(
+        db, purchase_no=box.purchase_no or "", line_key=box.line_key or ""
+    )
+    assert_pack_category(order_category, category)
     return {
         "box_no": box.box_no,
         "box_index": int(box.box_index or 0),
         "box_count": int(box.box_count or 0),
-        "qty": int(box.qty or 0),
+        "qty": int(box.qty or len(scans) or 0),
+        "qty_target": int(box.qty_target or 0),
         "barcode_count": len(scans),
-        "ship_date": box.ship_date or (shipment.ship_date if shipment else "") or "",
+        "pack_status": box_st,
+        "pack_status_label": pack_label,
+        "ship_date": ship_date,
+        "label_date": _fmt_label_date(ship_date, box.created_at),
         "purchase_no": box.purchase_no or "",
-        "goods_no": box.product_goods_no or "",
-        "goods_name": box.product_goods_name or "",
+        "goods_no": goods_no,
+        "goods_name": goods_name,
+        "spec": spec,
+        "product_spec": spec,
         "customer_name": box.customer_name or "",
+        "customer_code": customer_code,
+        "customer_id": (order.customer_id if order else "") or "",
+        "remark": (order.remark or "").strip() if order else "",
+        "supplier": COMPANY_NAME,
+        "qr_box_png": _qr_png_data_url(qr_text) if qr_text else "",
+        "line_key": box.line_key or "",
+        "order_category": order_category,
         "slip_no": (slip.slip_no if slip else None)
         or (shipment.shipment_no if shipment else "")
         or "",
         "shipment_no": (shipment.shipment_no if shipment else "") or "",
         "operator": (shipment.operator if shipment else "") or "",
         "approval_status": status,
-        "status_label": status_label,
+        "status_label": show_status,
         "approved_at": _fmt_dt(getattr(shipment, "approved_at", None) if shipment else None),
         "created_at": _fmt_dt(box.created_at),
         "barcodes": [
@@ -2813,7 +4219,7 @@ def get_box_trace(db: Session, box_no: str) -> dict:
     }
 
 
-def get_box_trace_by_barcode(db: Session, barcode: str) -> dict:
+def get_box_trace_by_barcode(db: Session, barcode: str, *, category: str = "") -> dict:
     code = (barcode or "").strip()
     if not code:
         raise ValueError("请提供板码")
@@ -2825,6 +4231,6 @@ def get_box_trace_by_barcode(db: Session, barcode: str) -> dict:
     box = db.query(ShipmentBox).filter(ShipmentBox.id == scan.box_id).first()
     if not box:
         raise ValueError("该编码已入库，但尚未装入发货箱")
-    data = get_box_trace(db, box.box_no)
+    data = get_box_trace(db, box.box_no, category=category)
     data["matched_barcode"] = scan.barcode or code
     return data

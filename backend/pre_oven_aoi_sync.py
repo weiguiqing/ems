@@ -1,4 +1,4 @@
-﻿"""炉前 AOI：从 mes_data 共享盘抓取 CSV，按镭雕挂采购单。
+"""炉前 AOI：从 mes_data 共享盘抓取 CSV，按镭雕挂采购单。
 
 独立表 pre_oven_aoi_board_results，只读展示，不写入 aoi_board_results，
 不影响 SMT-AOI 扫码卡控 / board_gate / 包装扫码。
@@ -230,6 +230,8 @@ _PRE_OVEN_PART_ZH: dict[str, str] = {
     "missing": "缺件",
     "wrongpart|missing": "错件/缺件",
     "wrongpartormissing": "错件/缺件",
+    "wrongdirection": "错向",
+    "wrongdir": "错向",
     "polarity": "极性反",
     "reverse": "极性反",
     "skew": "偏移",
@@ -261,6 +263,11 @@ _PRE_OVEN_TYPE_ZH: dict[str, str] = {
     "fourcorner_terminal": "四角端子",
     "other": "其它",
     "pp_capa": "贴片电容",
+    "h_capa": "卧式电容",
+    "e_capa": "电解电容",
+    "e_capa_black": "黑色电解电容",
+    "coil_red_point": "红点电感",
+    "bridge_pile": "桥堆",
     "qr_code": "二维码",
     "mark": "Mark点",
 }
@@ -281,9 +288,11 @@ _REFDES_SUFFIX_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
 
 
 def _defect_token_zh(token: str) -> str:
-    key = (token or "").strip().lower().replace("or", "|")
-    if not key:
+    raw = (token or "").strip()
+    if not raw:
         return ""
+    # 仅把独立 OR 当分隔，避免 WrongDirection 被 replace("or") 拆坏
+    key = re.sub(r"(?i)\bor\b", "|", raw).lower().strip()
     if key in _PRE_OVEN_PART_ZH:
         return _PRE_OVEN_PART_ZH[key]
     bits = [b.strip() for b in re.split(r"[|/]", key) if b.strip()]
@@ -291,7 +300,7 @@ def _defect_token_zh(token: str) -> str:
         mapped = [_defect_token_zh(b) for b in bits]
         if all(m for m in mapped):
             return "/".join(dict.fromkeys(mapped))
-    return _PRE_OVEN_PART_ZH.get(key, token.strip())
+    return _PRE_OVEN_PART_ZH.get(key, raw)
 
 
 def _part_type_zh(part_type: str) -> str:
@@ -379,6 +388,40 @@ def format_pre_oven_ref(
     return raw.upper()
 
 
+def format_pre_oven_defect_items(
+    raw: Optional[str],
+    *,
+    model_code: str = "",
+    suffix_map: Optional[dict[str, str]] = None,
+    db: Optional[Session] = None,
+) -> list[dict[str, str]]:
+    """炉前不良 → [{refdes, part_type, phenomenon}, ...]。"""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    sm = suffix_map
+    if sm is None and db is not None and (model_code or "").strip():
+        sm = build_pre_oven_refdes_suffix_map(db, model_code)
+    items: list[dict[str, str]] = []
+    for ref, typ, defect in _parse_fail_segments(text):
+        items.append(
+            {
+                "refdes": format_pre_oven_ref(ref, typ, suffix_map=sm),
+                "part_type": _part_type_zh(typ) or (typ or "").strip(),
+                "phenomenon": _defect_token_zh(defect) or (defect or "").strip(),
+            }
+        )
+    if items:
+        return items
+    # 无法按机台原码解析时，按分段原样展示
+    for seg in re.split(r"[;；]", text):
+        seg = seg.strip()
+        if not seg:
+            continue
+        items.append({"refdes": "", "part_type": "", "phenomenon": seg})
+    return items
+
+
 def format_pre_oven_fail_summary(
     raw: Optional[str],
     *,
@@ -387,35 +430,24 @@ def format_pre_oven_fail_summary(
     db: Optional[Session] = None,
 ) -> str:
     """机器摘要转中文，如 106:other wrongPart|Missing → U106（其它）错件/缺件。"""
-    text = (raw or "").strip()
-    if not text:
+    items = format_pre_oven_defect_items(
+        raw, model_code=model_code, suffix_map=suffix_map, db=db
+    )
+    if not items:
         return ""
-    sm = suffix_map
-    if sm is None and db is not None and (model_code or "").strip():
-        sm = build_pre_oven_refdes_suffix_map(db, model_code)
     out: list[str] = []
-    for seg in text.split(";"):
-        seg = seg.strip()
-        if not seg:
-            continue
-        m = re.match(r"^(\d+):(\S+)\s+(.+)$", seg)
-        if m:
-            ref, typ, defect = m.group(1), m.group(2), m.group(3)
-            typ_zh = _part_type_zh(typ)
-            defect_zh = _defect_token_zh(defect)
-            ref_disp = format_pre_oven_ref(ref, typ, suffix_map=sm)
-            if typ_zh:
-                out.append(f"{ref_disp}（{typ_zh}）{defect_zh}")
-            else:
-                out.append(f"{ref_disp} {defect_zh}")
-            continue
-        m2 = re.match(r"^(\d+):(.+)$", seg)
-        if m2:
-            ref, defect = m2.group(1), m2.group(2)
-            ref_disp = format_pre_oven_ref(ref, "", suffix_map=sm)
-            out.append(f"{ref_disp} {_defect_token_zh(defect)}")
-            continue
-        out.append(seg)
+    for it in items:
+        ref = (it.get("refdes") or "").strip()
+        typ = (it.get("part_type") or "").strip()
+        ph = (it.get("phenomenon") or "").strip()
+        if ref and typ and ph:
+            out.append(f"{ref}（{typ}）{ph}")
+        elif ref and ph:
+            out.append(f"{ref} {ph}")
+        elif ph:
+            out.append(ph)
+        elif ref:
+            out.append(ref)
     return "；".join(out)
 
 
@@ -572,6 +604,12 @@ def _upsert_board(
             row.model_code = batch.model_code
     elif not row.model_code and parsed.get("model_code_guess"):
         row.model_code = parsed.get("model_code_guess")
+    try:
+        from order_barcode_lookup import enrich_row_sales_line
+
+        enrich_row_sales_line(db, row, code)
+    except Exception:
+        pass
     row.synced_at = datetime.utcnow()
     return True
 
@@ -886,7 +924,8 @@ def boards_for_pre_oven_purchase(
             false_positive_n += 1
         else:
             real_fail_n += 1
-    fail_n = real_fail_n
+    # 订单抽屉：FAIL 展示机台 NG 总数（真不良+误报）；卡控仍用 pre_oven_fail_kind
+    fail_n = real_fail_n + false_positive_n
 
     items: list[dict] = []
     items_truncated = False
@@ -916,9 +955,10 @@ def boards_for_pre_oven_purchase(
         filtered_rows: list[tuple[Any, str]] = []
         for r in rows:
             kind = pre_oven_fail_kind(result=r.result, fail_summary=r.fail_summary)
-            if result_filter in ("FAIL", "FALL", "NG") and kind != "real_fail":
-                continue
+            # FAIL 明细含真不良与误报；仅 FALSE_POSITIVE 时只留误报
             if result_filter == "FALSE_POSITIVE" and kind != "false_positive":
+                continue
+            if result_filter == "REAL_FAIL" and kind != "real_fail":
                 continue
             filtered_rows.append((r, kind))
         refdes_cache: dict[str, dict[str, str]] = {}
@@ -934,7 +974,9 @@ def boards_for_pre_oven_purchase(
         items = [
             {
                 "barcode": r.barcode,
+                "prod_no": r.purchase_no,
                 "model_code": r.model_code,
+                "program_name": r.product_name,
                 "laser_date": r.laser_date,
                 "seq": r.seq,
                 "side": r.side,
@@ -943,11 +985,23 @@ def boards_for_pre_oven_purchase(
                     if (r.result or "").upper() in ("FALL", "NG")
                     else (r.result or "")
                 ),
+                "ori_result": None,
                 "machine": r.machine,
+                "site_no": None,
                 "tested_at": r.tested_at.isoformat() if r.tested_at else None,
                 "source_file": r.source_file,
                 "fail_summary": r.fail_summary,
                 "fail_reason": format_pre_oven_fail_summary(
+                    r.fail_summary,
+                    model_code=r.model_code or mc,
+                    suffix_map=_suffix_map_for(r.model_code),
+                ),
+                "defect_pairs": format_pre_oven_fail_summary(
+                    r.fail_summary,
+                    model_code=r.model_code or mc,
+                    suffix_map=_suffix_map_for(r.model_code),
+                ),
+                "defect_items": format_pre_oven_defect_items(
                     r.fail_summary,
                     model_code=r.model_code or mc,
                     suffix_map=_suffix_map_for(r.model_code),
@@ -964,6 +1018,7 @@ def boards_for_pre_oven_purchase(
         "total": total_n,
         "pass_count": pass_n,
         "fail_count": fail_n,
+        "real_fail_count": real_fail_n,
         "false_positive_count": false_positive_n,
         "unknown_count": max(0, total_n - pass_n - real_fail_n - false_positive_n),
         "items_limit": limit,

@@ -6,6 +6,42 @@ export type AppTab = {
   title: string
 }
 
+/** 这些业务 query 必须进页签 identity，否则同 path 会互相覆盖 */
+const TAB_QUERY_KEYS: Record<string, string[]> = {
+  '/production/fg-receipt': ['category'],
+  '/warehouse/finished-goods': ['category'],
+  '/warehouse/line-side': ['bin', 'tab'],
+  '/sales/orders/board': [],
+  // 工序扫码：点回页签必须还原 station + 单号，否则会被当成直开踢回订单进度
+  // 同料多行：line_key/qty 必须进页签 identity，否则 234/729 会互相覆盖
+  '/production/stations': [
+    'station',
+    'so_id',
+    'q',
+    'purchase_no',
+    'model',
+    'line_key',
+    'qty',
+    'batch_pur_qty',
+  ],
+}
+
+export function tabIdentity(rawPath: string): string {
+  const full = (rawPath || '').trim() || '/home'
+  const qIdx = full.indexOf('?')
+  const pathname = (qIdx >= 0 ? full.slice(0, qIdx) : full).split('#')[0] || '/home'
+  const search = qIdx >= 0 ? full.slice(qIdx + 1) : ''
+  const keys = TAB_QUERY_KEYS[pathname]
+  if (!keys || !keys.length) return pathname
+  const params = new URLSearchParams(search)
+  const parts: string[] = []
+  for (const k of keys) {
+    const v = (params.get(k) || '').trim()
+    if (v) parts.push(`${k}=${encodeURIComponent(v)}`)
+  }
+  return parts.length ? `${pathname}?${parts.join('&')}` : pathname
+}
+
 export const useTabsStore = defineStore('tabs', () => {
   const tabs = ref<AppTab[]>([{ path: '/home', title: '首页' }])
   const activePath = ref('/home')
@@ -13,7 +49,7 @@ export const useTabsStore = defineStore('tabs', () => {
   const list = computed(() => tabs.value)
 
   function openTab(path: string, title: string) {
-    const p = path.split('?')[0]
+    const p = tabIdentity(path)
     if (!tabs.value.some((t) => t.path === p)) {
       tabs.value.push({ path: p, title: title || p })
     } else {
@@ -24,7 +60,7 @@ export const useTabsStore = defineStore('tabs', () => {
   }
 
   function closeTab(path: string) {
-    const p = path.split('?')[0]
+    const p = tabIdentity(path)
     if (p === '/home') return
     const idx = tabs.value.findIndex((t) => t.path === p)
     if (idx < 0) return
@@ -38,7 +74,7 @@ export const useTabsStore = defineStore('tabs', () => {
   }
 
   function closeOthers(path: string) {
-    const p = path.split('?')[0]
+    const p = tabIdentity(path)
     tabs.value = tabs.value.filter((t) => t.path === '/home' || t.path === p)
     activePath.value = p
   }

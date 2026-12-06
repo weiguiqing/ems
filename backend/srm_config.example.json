@@ -599,5 +599,19 @@
     "auto_sync_enabled": false,
     "sync_interval_minutes": 60,
     "max_workers": 8
+  },
+  "kuguanwang_sales": {
+    "auto_sync_enabled": true,
+    "sync_daily_hour": 7,
+    "sync_daily_minute": 0,
+    "min_doc_date": "2026-11-23",
+    "page_size": 50,
+    "with_details": true
+  },
+  "kuguanwang_bom": {
+    "auto_sync_enabled": true,
+    "with_details": true,
+    "page_size": 100,
+    "max_pages": 0
   }
 }

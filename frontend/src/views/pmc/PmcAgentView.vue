@@ -16,7 +16,8 @@
             clearable
             placeholder="单号/客户"
             style="width: 180px"
-            @keyup.enter="load"
+            @keyup.enter="onSearch"
+            @clear="onClearSearch"
           />
           <el-select v-model="status" clearable placeholder="状态" style="width: 130px" @change="load">
             <el-option label="全部（确认后）" value="" />
@@ -25,9 +26,13 @@
             <el-option label="执行中" value="executing" />
             <el-option label="部分出货" value="partial_shipped" />
           </el-select>
-          <el-button type="primary" :loading="loading" @click="load">刷新看板</el-button>
+          <el-button type="primary" :loading="loading" @click="onSearch">查询</el-button>
+          <el-button :loading="loading" @click="load">刷新看板</el-button>
           <el-button type="warning" plain :loading="batching" :disabled="!runnableCount" @click="onBatch">
             推进本页可执行（{{ runnableCount }}）
+          </el-button>
+          <el-button type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
           </el-button>
         </div>
       </div>
@@ -48,7 +53,7 @@
             stripe
             size="small"
             row-key="_key"
-            max-height="calc(100vh - 260px)"
+            height="100%"
             class="pmc-board-table"
           >
             <el-table-column label="优先级" width="80" align="center" fixed="left">
@@ -59,7 +64,7 @@
               </template>
             </el-table-column>
             <el-table-column type="index" label="序号" width="56" :index="(i: number) => i + 1" fixed="left" />
-            <el-table-column label="操作" width="220" fixed="left">
+            <el-table-column v-if="canOps" label="操作" width="220" fixed="left">
               <template #default="{ row }">
                 <el-button
                   v-if="row.item.stop_kind === 'executable'"
@@ -93,11 +98,11 @@
             </el-table-column>
 
             <el-table-column
-              v-for="col in SO_COLS"
+              v-for="col in visibleCols"
               :key="col.key"
               :label="col.label"
-              :width="col.width"
-              :min-width="col.minWidth"
+              v-bind="colSizeProps(col.key, col.width || col.minWidth || 100)"
+              :fixed="colFixed(col.key)"
               :align="col.align || 'left'"
               show-overflow-tooltip
             >
@@ -122,19 +127,36 @@
         </div>
       </div>
     </div>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="SO_LAYOUT_LABELS"
+      :default-order="SO_DEFAULT_ORDER"
+      :default-widths="SO_DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
-import { syncAgentBoardQ } from '@/composables/useAgentBoardQuery'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { fetchPmcBoard, pmcAgentRun, type PmcBoard, type PmcBoardItem, type PmcRunResult } from '@/api/pmcAgent'
 import type { SalesOrder, SalesOrderLine } from '@/api/sales'
 import { useTabsStore } from '@/stores/tabs'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+const { canOps } = usePagePerms('plan-pmc-schedule')
+
 
 type FlatRow = {
   _key: string
@@ -151,7 +173,7 @@ type ColDef = {
   align?: 'left' | 'center' | 'right'
 }
 
-/** 与销售订单列表 SO_COL_DEFS 对齐 */
+/** 与销售订单列表 SO_COL_DEFS 对齐；列序/显隐/宽度跟账号保存 */
 const SO_COLS: ColDef[] = [
   { key: 'so_no', label: 'PCBA订单号', width: 150 },
   { key: 'customer_name', label: '客户名称', minWidth: 130 },
@@ -177,6 +199,32 @@ const SO_COLS: ColDef[] = [
   { key: 'status', label: '状态', width: 90 },
   { key: 'flow', label: '流程进度', width: 120 },
 ]
+const colMeta = Object.fromEntries(SO_COLS.map((c) => [c.key, c])) as Record<string, ColDef>
+const SO_DEFAULT_ORDER = SO_COLS.map((c) => c.key)
+const SO_DEFAULT_WIDTHS = Object.fromEntries(
+  SO_COLS.map((c) => [c.key, c.width || c.minWidth || 100]),
+) as Record<string, number>
+const SO_LAYOUT_LABELS = SO_COLS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'pmc.agent',
+  defaultOrder: [...SO_DEFAULT_ORDER],
+  defaultWidths: { ...SO_DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const STATUS_LABEL: Record<string, string> = {
   draft: '草稿',
@@ -199,7 +247,11 @@ const routeSoId = computed(() => {
 const loading = ref(false)
 const acting = ref<number | null>(null)
 const batching = ref(false)
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id'],
+    seedFromSoId: true,
+  })
 const status = ref(String(route.query.status || ''))
 const board = ref<PmcBoard | null>(null)
 
@@ -375,10 +427,22 @@ function goFlow(soId: number) {
   router.push(path)
 }
 
-async function load() {
-  loading.value = true
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
-    await syncAgentBoardQ(route, q)
     board.value = await fetchPmcBoard({
       q: q.value || undefined,
       status: status.value || undefined,
@@ -387,14 +451,16 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
 watch(
   () => [route.query.q, route.query.so_id, route.query.status],
-  ([, , st]) => {
-    if (st != null) status.value = String(st)
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
+    if (route.query.status != null) status.value = String(route.query.status)
     void load()
   },
 )

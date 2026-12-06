@@ -2,15 +2,24 @@
   <el-dialog v-model="visible" :title="dialogTitle" width="920px" destroy-on-close @open="onOpen">
     <el-form label-width="72px" size="small">
       <el-form-item label="客户" required>
-        <el-select v-model="customerId" filterable placeholder="选择客户" style="width: 220px">
-          <el-option v-for="c in customers" :key="c.id" :label="c.name" :value="c.id" />
+        <el-select
+          v-model="customerId"
+          filterable
+          :filter-method="filterCustomer"
+          placeholder="客户码/名称（如 139）"
+          style="width: 280px"
+          @visible-change="onCustomerDropdown"
+        >
+          <el-option
+            v-for="c in customerOptions"
+            :key="c.id"
+            :label="warehouseCustomerLabel(c)"
+            :value="c.id"
+          />
         </el-select>
       </el-form-item>
       <el-form-item label="单据号" required>
         <el-input v-model="docNo" placeholder="手工填写单据号" style="width: 180px" maxlength="64" />
-      </el-form-item>
-      <el-form-item label="送货人" required>
-        <el-input v-model="giver" placeholder="谁送来的" style="width: 180px" />
       </el-form-item>
       <el-form-item label="接收人" required>
         <el-input v-model="receiver" placeholder="仓管签收人" style="width: 180px" />
@@ -32,7 +41,7 @@
       </el-upload>
       <el-button size="small" link type="primary" :loading="tplLoading" @click="onDownloadTemplate">下载导入模板</el-button>
       <el-button size="small" @click="addRow">手动添加一行</el-button>
-      <span class="cell-muted">表头需含「物料编码」「数量」。可含「入库号」「条码号」；品名、规格按料号自动带出</span>
+      <span class="cell-muted">表头需含「物料编码」「数量」。可含「入库号」「条码号」；品名、规格按料号自动带出；单次最多 10000 行</span>
     </div>
 
     <div v-if="importInfo" class="import-info">{{ importInfo }}</div>
@@ -113,7 +122,6 @@ const tplLoading = ref(false)
 const customerId = ref('')
 const docNo = ref('')
 const batchRemark = ref('')
-const giver = ref('')
 const receiver = ref('')
 const importInfo = ref('')
 const customers = ref<WarehouseCustomer[]>([])
@@ -165,7 +173,6 @@ async function onOpen() {
   customerId.value = props.defaultCustomerId || customers.value[0]?.id || ''
   docNo.value = ''
   batchRemark.value = ''
-  giver.value = ''
   receiver.value = auth.user?.display_name || auth.user?.username || ''
   importInfo.value = ''
   rows.value = props.startWithRow ? [emptyRow()] : []
@@ -178,6 +185,7 @@ async function onFileChange(uploadFile: UploadFile) {
   importInfo.value = ''
   try {
     const res = await parseInboundExcel(raw)
+    // 品名/规格已由后端 parse-excel 批量带出，勿再逐行并发查档案（会打挂网关）
     rows.value = res.items.map((item) => ({
       material_code: item.material_code,
       qty: item.qty,
@@ -188,7 +196,6 @@ async function onFileChange(uploadFile: UploadFile) {
       min_pack_no: item.min_pack_no || '',
     }))
     syncDocNoFromRows()
-    await Promise.all(rows.value.map((row) => applyMaterialProfile(row, customerId.value)))
     const errCount = res.errors?.length || 0
     importInfo.value = `已从 Excel 解析 ${res.parsed_count} 行${res.header_row ? `（表头在第 ${res.header_row} 行）` : ''}${errCount ? `，${errCount} 行数量无效已跳过` : ''}`
     ElMessage.success(`已导入 ${res.parsed_count} 行`)
@@ -218,10 +225,6 @@ async function onSubmit() {
     ElMessage.error('表内入库号不一致，请统一为同一单据号')
     return
   }
-  if (!giver.value.trim()) {
-    ElMessage.error('请填写送货人')
-    return
-  }
   if (!receiver.value.trim()) {
     ElMessage.error('请填写接收人')
     return
@@ -241,12 +244,16 @@ async function onSubmit() {
     ElMessage.error('请先导入 Excel 或填写至少一行有效来料')
     return
   }
+  if (items.length > 10000) {
+    ElMessage.error('单次最多提交 10000 行，请拆分后导入')
+    return
+  }
   saving.value = true
   try {
     const res = await batchInbound(customerId.value, items, {
       ref_no: receiptNo,
       remark: batchRemark.value.trim(),
-      giver: giver.value.trim(),
+      giver: '',
       receiver: receiver.value.trim(),
     })
     const errs = res.errors || []

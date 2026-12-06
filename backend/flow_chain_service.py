@@ -36,7 +36,7 @@ from planning_service import (
     set_production_plan_status,
     set_purchase_plan_status,
 )
-from production_service import create_mo_from_plan
+from production_service import _posted_fg_qty, create_mo_from_plan
 from purchase_service import create_po_from_plan
 from sales_service import (
     SO_STATUS_LABELS,
@@ -57,6 +57,7 @@ from shipping_service import (
 from so_eng_process_service import (
     confirm_so_eng_process,
     so_eng_process_payload,
+    so_line_process_summaries,
     so_needs_eng_process,
 )
 
@@ -87,6 +88,23 @@ def _so_seed_q(so: ErpSalesOrder) -> str:
     return quote((getattr(so, "external_po_no", None) or so.so_no or "").strip())
 
 
+def _mo_fg_complete(db: Session, mo: ProductionOrder) -> bool:
+    """成品入库完成：状态 fg_done/closed，或已过账入库合计 ≥ 加工数量。"""
+    st = (mo.status or "").strip()
+    if st in ("fg_done", "closed"):
+        return True
+    order_qty = float(mo.qty or 0)
+    if order_qty <= 1e-6:
+        return float(_posted_fg_qty(db, int(mo.id)) or 0) > 1e-6
+    return float(_posted_fg_qty(db, int(mo.id)) or 0) + 1e-6 >= order_qty
+
+
+def _mos_fg_complete(db: Session, mo_rows: list) -> bool:
+    if not mo_rows:
+        return False
+    return all(_mo_fg_complete(db, m) for m in mo_rows if m.status != "void")
+
+
 def _so_nav(path: str, so: ErpSalesOrder, so_q: str = "") -> str:
     nav = f"{path}?so_id={so.id}"
     q = so_q or _so_seed_q(so)
@@ -105,7 +123,7 @@ def _so_orders_bind_path(so: ErpSalesOrder) -> str:
 
 
 def _actions_inbound_pre_kit(db: Session, so: ErpSalesOrder, so_q: str = "") -> list[dict] | None:
-    """对齐 456 旧链路：齐套锁帐 → PMC 生产计划 →（返回 None 后由上层下推加工单）。
+    """对齐 456 旧链路：齐套锁帐 → PMC 排产计划 →（返回 None 后由上层下推加工单）。
 
     入库汇合不强制挡后续；不再把主链拽去「预生产计划」。
     已有关联加工单时视为已越过本闸。
@@ -120,7 +138,7 @@ def _actions_inbound_pre_kit(db: Session, so: ErpSalesOrder, so_q: str = "") -> 
     if has_mo:
         return None
 
-    # 1) 先齐套锁帐（进入生产计划的硬前置，与 456 / assert_so_kit_locked_ready_for_plan 一致）
+    # 1) 先齐套锁帐（进入排产计划的硬前置，与 456 / assert_so_kit_locked_ready_for_plan 一致）
     if not active_lock_for_so(db, int(so.id)):
         return [
             _action(
@@ -130,27 +148,26 @@ def _actions_inbound_pre_kit(db: Session, so: ErpSalesOrder, so_q: str = "") -> 
             )
         ]
 
-    # 2) 再进 PMC 生产计划（按销售单分批建计划）
+    # 2) 进生产指挥台（挂线/日排/下达；后台隐式建审排产计划）
     plans = _plans_for_so(db, int(so.id)).get("production") or []
     if not plans:
         return [
             _action(
                 "hint_production_plan",
-                "去生产计划",
-                navigate=_so_nav("/planning/production-plan", so, so_q),
+                "去生产指挥台",
+                navigate=_so_nav("/planning/pmc-schedule", so, so_q),
             )
         ]
     draft_plans = [p for p in plans if p.status == "draft"]
     if draft_plans:
-        p0 = draft_plans[0]
         return [
             _action(
                 "hint_production_plan",
-                "确认生产计划",
-                navigate=_so_nav("/planning/production-plan", so, so_q) + f"&id={p0.id}",
+                "去指挥台确认下达",
+                navigate=_so_nav("/planning/pmc-schedule", so, so_q),
             )
         ]
-    # 已有确认/下达的生产计划：交由上层 mo_from_so / push_production 下推加工单
+    # 已有确认/下达的排产计划：交由上层 mo_from_so / push_production 下推加工单
     return None
 
 
@@ -418,20 +435,40 @@ def _iso_dt(val) -> str:
         return str(val)
 
 
-def _so_confirm_detail(so: ErpSalesOrder) -> dict[str, Any]:
+def _so_submit_actor(so: ErpSalesOrder) -> tuple[str, str]:
+    """录单节点：优先商务提交财务痕迹，其次工程确认，再回退创建人。"""
+    by = (getattr(so, "finance_submitted_by", None) or "").strip()
+    at = _iso_dt(getattr(so, "finance_submitted_at", None))
+    if by or at:
+        return by, at
     by = (getattr(so, "so_confirmed_by", None) or "").strip()
     at = _iso_dt(getattr(so, "so_confirmed_at", None))
+    if by or at:
+        return by, at
+    by = (getattr(so, "created_by", None) or "").strip()
+    at = _iso_dt(getattr(so, "created_at", None))
+    st = (so.status or "").strip()
+    # 已离开草稿但无提交痕迹：至少展示创建人/创建时间，避免横杠
+    if st and st not in ("draft", "void") and (by or at):
+        return by, at
+    return by, at
+
+
+def _so_confirm_detail(so: ErpSalesOrder) -> dict[str, Any]:
+    by, at = _so_submit_actor(so)
     return {
         "confirmed_by": by,
         "confirmed_at": at,
         "created_by": (getattr(so, "created_by", None) or "").strip(),
+        "remark": (getattr(so, "remark", None) or "").strip(),
+        "finance_submitted_by": (getattr(so, "finance_submitted_by", None) or "").strip(),
+        "finance_submitted_at": _iso_dt(getattr(so, "finance_submitted_at", None)),
     }
 
 
 def _so_confirm_hint(so: ErpSalesOrder, *, bom_bound: bool, any_bom: bool) -> str:
     parts = [f"BOM={'齐全' if bom_bound else ('部分' if any_bom else '未绑')}"]
-    by = (getattr(so, "so_confirmed_by", None) or "").strip()
-    at = _iso_dt(getattr(so, "so_confirmed_at", None))
+    by, at = _so_submit_actor(so)
     st = (so.status or "").strip()
     if st == "draft":
         parts.append("录单后提交财务审核")
@@ -442,7 +479,7 @@ def _so_confirm_hint(so: ErpSalesOrder, *, bom_bound: bool, any_bom: bool) -> st
     elif by or at:
         who = by or "（未记名）"
         when = at.replace("T", " ")[:19] if at else ""
-        parts.append(f"确认人 {who}" + (f" · {when}" if when else ""))
+        parts.append(f"提交人 {who}" + (f" · {when}" if when else ""))
     return "；".join(parts)
 
 
@@ -499,14 +536,22 @@ def _ar_for_deliveries(db: Session, deliveries: list[DeliveryNote]) -> list:
     deli_ids = [d.id for d in deliveries]
     rows = (
         db.query(ArReceivableStub)
-        .filter(ArReceivableStub.source_type.in_(("delivery_note", "delivery")), ArReceivableStub.source_id.in_(deli_ids))
+        .filter(
+            ArReceivableStub.source_type.in_(("delivery_note", "delivery")),
+            ArReceivableStub.source_id.in_(deli_ids),
+            ArReceivableStub.status != "void",
+        )
         .all()
     )
     if rows:
         return rows
     nos = [d.delivery_no for d in deliveries if d.delivery_no]
     if nos:
-        return db.query(ArReceivableStub).filter(ArReceivableStub.source_no.in_(nos)).all()
+        return (
+            db.query(ArReceivableStub)
+            .filter(ArReceivableStub.source_no.in_(nos), ArReceivableStub.status != "void")
+            .all()
+        )
     return []
 
 
@@ -651,11 +696,11 @@ def _build_fine_steps(
         if at:
             eng_hint += f" · {at.replace('T', ' ')[:19]}"
     elif has_downstream or past_eng_gate:
-        eng_st, eng_hint = "skipped", "已越过本步，仍可更改生产工艺（MRS）"
+        eng_st, eng_hint = "skipped", "已越过本步，仍可更改生产工艺（与全链路工序产出一致）"
     elif so.status == "pending_eng":
-        eng_st, eng_hint = "active", "请工程核对生产工艺（MRS 过站工序）"
+        eng_st, eng_hint = "active", "请工程核对生产工艺（与全链路工序产出一致）"
     else:
-        eng_st, eng_hint = "active", "请工程核对生产工艺（MRS 过站工序）"
+        eng_st, eng_hint = "active", "请工程核对生产工艺（与全链路工序产出一致）"
     eng_payload = so_eng_process_payload(so)
     steps.append(
         _step(
@@ -672,7 +717,7 @@ def _build_fine_steps(
         )
     )
 
-    # 主链不走 MRP（对齐 456）：工程完成后 → 齐套锁帐 → PMC 生产计划 → 加工单 → 领料过站…
+    # 主链不走 MRP（对齐 456）：工程完成后 → 齐套锁帐 → PMC 排产计划 → 加工单 → 领料过站…
     eng_done_for_chain = bool(getattr(so, "eng_process_confirmed", False)) or so.status in (
         "confirmed",
         "planning",
@@ -697,7 +742,7 @@ def _build_fine_steps(
     show_inbound_chain = eng_done_for_chain or bool(mo_rows) or bool(pre_rows) or bool(lock_row)
     if show_inbound_chain:
         any_issued_early = any(float(getattr(m, "issued_sets", 0) or 0) > 0 for m in mo_rows)
-        # 对齐 456：主链展示「齐套 → PMC 生产计划 → 加工单」；预生产仅作旁路痕迹，不占主闸
+        # 对齐 456：主链展示「齐套 → PMC 排产计划 → 加工单」；预生产仅作旁路痕迹，不占主闸
         kit_docs = (
             [{"kind": "mc_kitting", "id": lock_row.id, "no": lock_row.lock_no, "status": lock_row.status}]
             if lock_row
@@ -708,7 +753,7 @@ def _build_fine_steps(
         elif any_issued_early:
             kit_st, kit_hint = "done", "已领料（旁路：建议仍补齐套锁帐）"
         elif eng_done_for_chain or mo_rows:
-            kit_st, kit_hint = "active", "齐套运算后锁帐占库（再进生产计划）"
+            kit_st, kit_hint = "active", "齐套运算后锁帐占库（再进生产指挥台）"
         else:
             kit_st, kit_hint = "pending", "工程完成后 → 物料齐套锁帐"
         steps.append(
@@ -719,38 +764,57 @@ def _build_fine_steps(
         plan_docs = [
             {"kind": "production_plan", "id": r.id, "no": r.plan_no, "status": r.status} for r in prod_plans
         ]
-        if prod_plans and all(r.status in ("confirmed", "released") for r in prod_plans):
-            plan_st, plan_hint = "done", f"生产计划 {len(prod_plans)} 张（可下达加工单）"
+        # 无加工单且仍有采购跟催时，指挥台让路给缺料采购，避免时间线与按钮打架
+        purchase_blocking = False
+        if not mo_rows and po_rows:
+            try:
+                purchase_blocking = bool(_actions_purchase_followup(db, so, po_rows, _so_seed_q(so)))
+            except Exception:
+                purchase_blocking = False
+        if purchase_blocking:
+            plan_st, plan_hint = "pending", "先完成缺料采购到货/送检/入库，再进指挥台"
+        elif prod_plans and all(r.status in ("confirmed", "released") for r in prod_plans):
+            plan_st, plan_hint = "done", f"计划 {len(prod_plans)} 张（可在指挥台下达）"
         elif prod_plans:
-            plan_st, plan_hint = "active", "确认/审核生产计划后下达加工单"
+            plan_st, plan_hint = "active", "到生产指挥台挂线后下达（自动审计划）"
         elif mo_rows:
             plan_st, plan_hint = "done", "已越过（已有加工单）"
         elif lock_row:
-            plan_st, plan_hint = "active", "齐套已锁帐，可到 PMC 生产计划分批建单"
+            plan_st, plan_hint = "active", "齐套已锁帐，可到生产指挥台挂线下达"
         else:
-            plan_st, plan_hint = "pending", "齐套锁帐后 → PMC 生产计划"
+            plan_st, plan_hint = "pending", "齐套锁帐后 → 生产指挥台"
         steps.append(
-            _step("production_plan", "生产计划", status=plan_st, docs=plan_docs, hint=plan_hint)
+            _step("production_plan", "生产指挥台", status=plan_st, docs=plan_docs, hint=plan_hint)
         )
 
-        # 生产计划确认/下达后下推加工单（不经 MRP；与 456 一致）
+        # 排产计划确认/下达后下推加工单（不经 MRP；与 456 一致）
         mo_docs = [{"kind": "production_order", "id": r.id, "no": r.mo_no, "status": r.status} for r in mo_rows]
         if mo_rows:
             mo_st, mo_hint = "done", f"已有加工单 {len(mo_rows)} 张"
         elif prod_plans and any(r.status in ("confirmed", "released") for r in prod_plans):
-            mo_st, mo_hint = "active", "生产计划已审核，可下达加工单"
+            mo_st, mo_hint = "active", "计划已就绪，可在指挥台或此处下达加工单"
         elif lock_row or any_issued_early:
-            mo_st, mo_hint = "pending", "先完成生产计划，再下达加工单"
+            mo_st, mo_hint = "pending", "先到生产指挥台挂线下达"
         else:
-            mo_st, mo_hint = "pending", "齐套 → 生产计划 → 下达加工单"
+            mo_st, mo_hint = "pending", "齐套 → 生产指挥台 → 下达加工单"
         steps.append(_step("production_order", "下推加工单", status=mo_st, docs=mo_docs, hint=mo_hint))
 
     # 生产执行：有加工单就显示领料/过站/成品入库
     if mo_rows:
+        from board_progress import _mo_pick_satisfied, progress_for_mo
+
         open_mos = [m for m in mo_rows if m.status not in ("fg_done", "closed", "void")]
-        need_pick = bool(open_mos) and all(float(getattr(m, "issued_sets", 0) or 0) <= 0 for m in open_mos)
-        any_issued = any(float(getattr(m, "issued_sets", 0) or 0) > 0 for m in mo_rows)
-        fg_done = bool(mo_rows) and all(float(getattr(m, "fg_qty", 0) or 0) > 0 for m in mo_rows)
+        pick_ok_flags = []
+        for m in open_mos:
+            try:
+                ok, _ = _mo_pick_satisfied(db, m)
+            except Exception:
+                ok = float(getattr(m, "issued_sets", 0) or 0) > 1e-6
+            pick_ok_flags.append(bool(ok))
+        need_pick = bool(open_mos) and any(not x for x in pick_ok_flags)
+        any_pick_ok = any(pick_ok_flags) if pick_ok_flags else False
+        any_issued = any(float(getattr(m, "issued_sets", 0) or 0) > 0 for m in mo_rows) or any_pick_ok
+        fg_done = _mos_fg_complete(db, [m for m in mo_rows if m.status != "void"])
         if not mo_rows:
             pick_st = "pending"
         elif need_pick:
@@ -761,25 +825,32 @@ def _build_fine_steps(
             pick_st = "pending"
         steps.append(_step("material_issue", "生产领料", status=pick_st, docs=pick_docs))
 
-        from board_progress import progress_for_mo
-
         gaps = []
         for mo in mo_rows:
             if mo.status in ("void", "fg_done", "closed"):
                 continue
-            if float(mo.issued_sets or 0) <= 0:
+            try:
+                mat_ok, _ = _mo_pick_satisfied(db, mo)
+            except Exception:
+                mat_ok = float(mo.issued_sets or 0) > 1e-6
+            if not mat_ok:
                 continue
             info = progress_for_mo(db, mo)
-            if info["stuck_label"]:
-                gaps.append(f"{mo.mo_no}卡在{info['stuck_label']}")
+            lab = (info.get("stuck_label") or "").strip()
+            if lab and lab not in ("可入库",) and "入库" not in lab:
+                gaps.append(f"{mo.mo_no}卡在{lab}")
         if not mo_rows:
             station_st, station_hint = "pending", "下推加工单并领料后过站"
-        elif not any_issued:
+        elif need_pick and not any_issued:
             station_st, station_hint = "pending", "先生产领料，再工序过站"
         elif gaps:
             station_st, station_hint = "active", "；".join(gaps[:3])
-        else:
+        elif fg_done:
+            station_st, station_hint = "done", "工序已完成"
+        elif any_issued:
             station_st, station_hint = "done", "最后一道已合格，可以成品入库"
+        else:
+            station_st, station_hint = "pending", "先生产领料，再工序过站"
         steps.append(
             _step(
                 "process_station",
@@ -793,8 +864,10 @@ def _build_fine_steps(
             fg_st = "pending"
         elif fg_done:
             fg_st = "done"
-        elif any_issued:
+        elif any_issued and not gaps:
             fg_st = "active"
+        elif any_issued:
+            fg_st = "pending"
         else:
             fg_st = "pending"
         steps.append(_step("fg_receipt", "成品入库", status=fg_st, docs=fg_docs))
@@ -810,9 +883,9 @@ def _build_fine_steps(
         else:
             issue_st = "active"
     elif ship_status in ("active", "done") or mo_rows or has_any_plan:
-        # 可进入出库阶段
+        # 可进入出库阶段：成品入满（过账合计）才开放
         can_issue = False
-        if mo_rows and all(float(getattr(m, "fg_qty", 0) or 0) > 0 for m in mo_rows):
+        if mo_rows and _mos_fg_complete(db, [m for m in mo_rows if m.status != "void"]):
             can_issue = True
         if has_any_plan and not plans["production"] and not mo_rows:
             can_issue = True
@@ -973,7 +1046,7 @@ def get_flow_chain(db: Session, so_id: int, *, mutate: bool = False) -> dict:
         ship_status = "done"
     elif not issues:
         production_open = bool(plans["production"] or mo_rows)
-        fg_ready = bool(mo_rows) and all(float(getattr(m, "fg_qty", 0) or 0) > 0 for m in mo_rows)
+        fg_ready = _mos_fg_complete(db, [m for m in mo_rows if m.status != "void"]) if mo_rows else False
         if production_open and not fg_ready:
             ship_status = "pending"
         elif so.status in ("planning", "executing", "partial_shipped") or mo_rows or fg_ready:
@@ -1261,6 +1334,8 @@ def get_flow_chain(db: Session, so_id: int, *, mutate: bool = False) -> dict:
         "external_po_no": (getattr(so, "external_po_no", None) or "") or "",
         "order_category": (getattr(so, "order_category", None) or "board") or "board",
         "customer_name": so.customer_name,
+        # 机型工艺流程图查找用（仅展示，不参与扫码闸门）
+        "customer_code": (getattr(so, "customer_code", None) or "").strip(),
         "status": view_status,
         "status_name": SO_STATUS_LABELS.get(view_status, getattr(so, "status_name", "") or view_status),
         "qty": qty,
@@ -1271,7 +1346,13 @@ def get_flow_chain(db: Session, so_id: int, *, mutate: bool = False) -> dict:
         "pmc_hint": pmc_hint,
         "has_synced_mo": bool(mo_rows),
         "so_confirm": _so_confirm_detail(so),
-        "eng_process": so_eng_process_payload(so),
+        "eng_process": {
+            **so_eng_process_payload(so),
+            "multi_line": len(lines) > 1,
+            # 多料号：顶层 steps 仅作确认快照预览，过站/卡控/工位入口以 lines[].process_steps 为准
+            "station_truth": "per_line" if len(lines) > 1 else "so_or_line",
+            "lines": so_line_process_summaries(lines),
+        },
     }
 
 
@@ -1323,7 +1404,7 @@ def _compute_next_actions(
     lite: bool = False,
 ) -> list[dict]:
     """主链（不走 MRP）：商务录单提交 → 财务审核 → 工程核对BOM → 工程核对生产工艺
-    → 齐套锁帐 → PMC 生产计划 → 下达加工单 → 领料 → 工序过站 → 成品入库
+    → 齐套锁帐 → PMC 排产计划 → 下达加工单 → 领料 → 工序过站 → 成品入库
     → 销售出库 → 发货确认 → 应收对账。
 
     lite=True：看板批量用，跳过 progress_for_mo 机台扫描（已领料统一提示入库）。
@@ -1349,8 +1430,8 @@ def _compute_next_actions(
         return [
             _action(
                 "confirm_so",
-                "去业务订单核对BOM/生产工艺",
-                navigate=f"/sales/orders/board?so_id={so.id}&eng_confirm=1",
+                "去工程订单核对 BOM/生产工艺",
+                navigate=f"/engineering/order-confirm?so_id={so.id}",
             )
         ]
     if so.status == "void":
@@ -1375,8 +1456,8 @@ def _compute_next_actions(
         return [
             _action(
                 "hint_bind_bom",
-                "请在业务订单核对 BOM明细/坐标/Gerber",
-                navigate=f"/sales/orders/board?so_id={so.id}&eng_confirm=1",
+                "请在工程订单核对 BOM明细/坐标/Gerber",
+                navigate=f"/engineering/order-confirm?so_id={so.id}",
             )
         ]
 
@@ -1390,8 +1471,8 @@ def _compute_next_actions(
         return [
             _action(
                 "confirm_eng_process",
-                "去业务订单核对生产工艺",
-                navigate=f"/sales/orders/board?so_id={so.id}&eng_confirm=1",
+                "去工程订单核对生产工艺",
+                navigate=f"/engineering/order-confirm?so_id={so.id}",
             )
         ]
 
@@ -1410,67 +1491,104 @@ def _compute_next_actions(
                 )
             ]
 
-    # 主链（无 MRP，对齐 456）：齐套锁帐 → PMC 生产计划 → 下推加工单；汇合不强制
+    # 主链（无 MRP，对齐 456）：缺料采购跟催 → 齐套锁帐 → 指挥台 → 加工单
     if active and not mo_rows:
+        try:
+            purch = _actions_purchase_followup(db, so, po_rows, so_q)
+            if purch:
+                return purch
+        except Exception:
+            pass
+        try:
+            ww_acts = _actions_outsource_followup(db, so, ww_rows, so_q)
+            if ww_acts:
+                return ww_acts
+        except Exception:
+            pass
         try:
             kit_acts = _actions_inbound_pre_kit(db, so, so_q)
             if kit_acts:
                 return kit_acts
         except Exception:
             pass
-        # 齐套 + 生产计划已就绪：按计划/订单下推加工单
-        return [_action("mo_from_so", "下达加工单（生产计划）")]
+        # 齐套 + 排产计划已就绪：按计划/订单下推加工单
+        return [_action("mo_from_so", "下达加工单（指挥台/计划）")]
 
-    # 已有关联加工单：生产侧入库/卡点；催领料提示已去掉（点进去常绕回本页）
+    # 已有关联加工单：领料 → 工序卡点 → 可入库 →（入满后）出库
     if mo_rows and active:
+        from board_progress import _mo_fg_path, _mo_pick_path, _mo_pick_satisfied, progress_for_mo
+
         open_mos = [m for m in mo_rows if m.status not in ("fg_done", "closed", "void")]
-        fg_done = all(float(getattr(m, "fg_qty", 0) or 0) > 0 for m in mo_rows) if mo_rows else False
+        fg_done = _mos_fg_complete(db, [m for m in mo_rows if m.status != "void"])
         if open_mos and not fg_done:
-            any_issued = any(float(getattr(m, "issued_sets", 0) or 0) > 0 for m in open_mos)
-            if any_issued:
-                # 编排看板也要机台卡点（lite 不再跳过，避免误报「去入库」）
-                from board_progress import progress_for_mo
-
-                info = None
+            # 0) 仍有可领且采购跟催未完：先补料到货，再领（部分领后缺料回插）
+            try:
+                need_more_pick = False
                 for m in open_mos:
-                    if float(getattr(m, "issued_sets", 0) or 0) <= 0:
-                        continue
                     try:
-                        cand = progress_for_mo(db, m)
+                        ok, _ = _mo_pick_satisfied(db, m)
                     except Exception:
-                        cand = {}
-                    if cand.get("stuck_label"):
-                        info = cand
+                        ok = True
+                    if not ok:
+                        need_more_pick = True
                         break
-                if info and info.get("stuck_label") not in ("可入库",) and "入库" not in (
-                    info.get("stuck_label") or ""
-                ):
-                    return [
-                        _action(
-                            "hint_station",
-                            f"卡在{info['stuck_label']}",
-                            navigate=info["path"] or "/production/floor",
-                        )
-                    ]
-            from board_progress import _mo_fg_path
-
+                if need_more_pick:
+                    purch = _actions_purchase_followup(db, so, po_rows, so_q)
+                    if purch:
+                        return purch
+            except Exception:
+                pass
+            # 1) 待领料优先
+            for m in open_mos:
+                try:
+                    mat_ok, _ = _mo_pick_satisfied(db, m)
+                except Exception:
+                    mat_ok = float(getattr(m, "issued_sets", 0) or 0) > 1e-6
+                if mat_ok:
+                    continue
+                return [
+                    _action(
+                        "hint_mo_pick",
+                        f"去生产领料（{m.mo_no}）",
+                        navigate=_mo_pick_path(m, db) or f"/warehouse/material?so_id={so.id}",
+                    )
+                ]
+            # 2) 工序卡点（非可入库）
+            info = None
+            for m in open_mos:
+                try:
+                    cand = progress_for_mo(db, m)
+                except Exception:
+                    cand = {}
+                lab = (cand.get("stuck_label") or "").strip()
+                if lab and lab not in ("可入库",) and "入库" not in lab:
+                    info = cand
+                    break
+            if info:
+                return [
+                    _action(
+                        "hint_station",
+                        f"卡在{info['stuck_label']}",
+                        navigate=info.get("path") or "/production/stations",
+                    )
+                ]
+            # 3) 可入库
             m0 = open_mos[0]
-            fg_nav = _mo_fg_path(m0, db)
             return [
                 _action(
                     "hint_mo_fg",
-                    "去生产入库（已领料）" if any_issued else "去生产入库",
-                    navigate=fg_nav,
+                    "去生产入库",
+                    navigate=_mo_fg_path(m0, db),
                 )
             ]
 
     if not issues:
-        # 仅在有加工单且成品已入库、或明确无生产计划需求时，才进入销售出库
+        # 仅在有加工单且成品入满、或明确无排产计划需求时，才进入销售出库
         issue_nav = f"/shipping/issues?so_id={so.id}&create=1"
         if so_q:
             issue_nav += f"&q={so_q}"
         if active and (mo_rows or has_plan):
-            if mo_rows and all(float(getattr(m, "fg_qty", 0) or 0) > 0 for m in mo_rows):
+            if mo_rows and _mos_fg_complete(db, [m for m in mo_rows if m.status != "void"]):
                 return [_action("issue_from_so", "下推销售出库单", navigate=issue_nav)]
             if has_plan and not plans["production"] and not mo_rows:
                 return [_action("issue_from_so", "下推销售出库单", navigate=issue_nav)]
@@ -1494,8 +1612,10 @@ def _compute_next_actions(
         ]
 
     posted = [i for i in issues if i.status == "posted"]
-    if posted and not deliveries:
-        p0 = posted[0]
+    delivered_issue_ids = {int(d.issue_id) for d in deliveries if getattr(d, "issue_id", None)}
+    posted_open = next((i for i in posted if int(i.id) not in delivered_issue_ids), None)
+    if posted_open:
+        p0 = posted_open
         issue_nav = f"/shipping/issues?id={p0.id}&so_id={so.id}"
         if so_q:
             issue_nav += f"&q={so_q}"
@@ -1546,16 +1666,25 @@ def _compute_next_actions(
             )
         ]
 
-    # 发货已确认：财务收款核销 / 对账关账
-    if deliveries and any(d.status == "confirmed" for d in deliveries):
-        if so.status != "closed":
-            return [
-                _action(
-                    "hint_finance_recon",
-                    "去财务对账关账",
-                    navigate=_finance_recon_nav(so, so_q),
-                )
-            ]
+    # 部分发货：数量未齐且成品已入满 → 继续下推销售出库（勿直接跳财务）
+    if active and not ship_complete:
+        issue_nav = f"/shipping/issues?so_id={so.id}&create=1"
+        if so_q:
+            issue_nav += f"&q={so_q}"
+        fg_ready = bool(mo_rows) and _mos_fg_complete(db, [m for m in mo_rows if m.status != "void"])
+        purch_only = (not mo_rows) and has_plan and not plans["production"]
+        if fg_ready or purch_only:
+            return [_action("issue_from_so", "下推销售出库单（未出齐）", navigate=issue_nav)]
+
+    # 发货已确认且数量已齐（或上游 ship_complete 已拦）：财务对账关账
+    if deliveries and any(d.status == "confirmed" for d in deliveries) and so.status != "closed":
+        return [
+            _action(
+                "hint_finance_recon",
+                "去财务对账关账",
+                navigate=_finance_recon_nav(so, so_q),
+            )
+        ]
 
     return []
 
@@ -1766,12 +1895,12 @@ def push_flow_step(
         was_confirmed = bool(getattr(so, "eng_process_confirmed", False))
         confirm_so_eng_process(db, so_id, process_steps or {}, user=user)
         if was_confirmed:
-            result["message"] = "生产工艺已更改，现场过站按新 MRS 路线卡控（未勾选的 W 站将跳过）"
+            result["message"] = "生产工艺已更改，现场过站按各料号工序卡控"
         else:
-            result["message"] = "工程已完成生产工艺核对（MRS），可 PMC 跑 MRP"
+            result["message"] = "工程已完成各料号生产工艺核对，可 PMC 跑 MRP"
 
     elif step == "mrp":
-        raise ValueError("主链不走 MRP。请按：齐套锁帐 → PMC 生产计划 → 下达加工单 → 领料过站")
+        raise ValueError("主链不走 MRP。请按：齐套锁帐 → PMC 排产计划 → 下达加工单 → 领料过站")
 
     elif step == "mo_from_so":
         from planning_service import create_production_from_so, set_production_plan_status
@@ -1844,7 +1973,7 @@ def push_flow_step(
         plans = _plans_for_so(db, so_id)
         pid = plan_id or (plans["production"][0].id if plans["production"] else 0)
         if not pid:
-            raise ValueError("无生产计划可下推")
+            raise ValueError("无排产计划可下推")
         mos = create_mo_from_plan(db, pid, user=user)
         n_issue = sum(len(getattr(m, "_synced_issue_docs", None) or []) for m in mos)
         extra = f"，已同步发料计划 {n_issue} 张" if n_issue else ""

@@ -15,7 +15,7 @@ from models import BomModel, ModelProcessRoute
 
 PROCESS_STEP_DEFS = [
     {"key": "laser_label", "label": "镭雕和手工贴码（可选）"},
-    {"key": "prep", "label": "预加工"},
+    {"key": "prep", "label": "成型"},
     {"key": "smt", "label": "SMT-AOI"},
     {"key": "pre_oven_aoi", "label": "炉前AOI"},
     {"key": "insert", "label": "插件"},
@@ -38,6 +38,7 @@ _BOOL_STEP_KEYS = (
     "smt",
     "pre_oven_aoi",
     "insert",
+    "post_oven",
     "post_solder",
     "post_oven_label",
     "test",
@@ -55,6 +56,7 @@ def default_steps() -> dict:
         "smt": False,
         "pre_oven_aoi": False,
         "insert": False,
+        "post_oven": False,
         "post_solder": False,
         "post_oven_label": False,
         "test": False,
@@ -150,7 +152,7 @@ def build_route_display(steps: dict) -> str:
     if steps.get("laser_label"):
         parts.append("镭雕/贴码")
     if steps.get("prep"):
-        parts.append("预加工")
+        parts.append("成型")
     if steps.get("smt"):
         parts.append("SMT-AOI")
     if steps.get("pre_oven_aoi"):
@@ -294,63 +296,84 @@ def resolve_scan_gate_steps(
     so_no: str = "",
 ) -> dict[str, object]:
     """
-    扫码用工序勾选。优先用销售订单 MRS 工程工序（反推旧 boolean 供兼容闸门）；
-    否则用机型工序对照；都没有 → 最严（SMT-AOI + ICT 都卡）。
+    扫码/待做用工序勾选 —— 只认工程「机型工艺流程图」。
+
+    已维护：按流程图站序卡控（勾选=卡、不勾=跳过）。
+    未维护：不回落订单工艺 / 加工单 route_steps / 旧工序对照 / 最严默认，
+    返回空勾选（顺序闸门不拦，保证能扫）。
     """
-    from models import ErpSalesOrder
-    from so_eng_process_service import (
-        _any_step_on,
-        legacy_bool_from_mrs,
-        parse_so_mrs_route,
-        parse_so_process_steps,
-    )
+    from model_process_flow_service import get_saved_flow, resolve_flow_mrs_route
+    from so_eng_process_service import legacy_bool_from_mrs
 
     ic = (internal_code or "").strip().upper() or _customer_internal_code(customer_id)
-    so_row = None
-    if so_id:
-        so_row = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(so_id)).first()
-    elif (so_no or "").strip():
-        so_row = (
-            db.query(ErpSalesOrder)
-            .filter(ErpSalesOrder.so_no == (so_no or "").strip())
-            .first()
-        )
-    if so_row and (getattr(so_row, "eng_process_json", None) or "").strip():
-        mrs = parse_so_mrs_route(so_row)
-        so_steps = legacy_bool_from_mrs(mrs) if mrs else parse_so_process_steps(so_row)
-        if bool(getattr(so_row, "eng_process_confirmed", False)) or _any_step_on(so_steps):
-            return {
-                "steps": so_steps,
-                "source": "sales_order",
-                "route_display": build_route_display(so_steps),
-                "mrs_route": mrs,
-                "model_code": (model_code or "").strip(),
-                "internal_code": ic,
-                "so_id": int(so_row.id),
-                "so_no": so_row.so_no or "",
-            }
+    mc = (model_code or "").strip()
+    so_id_out = int(so_id) if so_id else None
+    so_no_out = (so_no or "").strip()
+    if (not ic or not so_id_out) and so_no_out:
+        try:
+            from models import ErpSalesOrder
 
-    route = find_route_by_model(db, model_code, internal_code=ic) if (model_code or "").strip() else None
-    if not route and (model_code or "").strip() and ic:
-        # 内部代码不对时再按机型全局找一次
-        route = find_route_by_model(db, model_code, internal_code="")
-    if not route or not (route.get("route_display") or "").strip():
-        steps = dict(STRICT_SCAN_GATE_STEPS)
-        steps["conformal"] = dict(STRICT_SCAN_GATE_STEPS["conformal"])
-        return {
-            "steps": steps,
-            "source": "strict_default",
-            "route_display": build_route_display(steps),
-            "model_code": (model_code or "").strip(),
-            "internal_code": ic,
-        }
-    steps = route.get("steps") or default_steps()
+            so_row = (
+                db.query(ErpSalesOrder)
+                .filter(ErpSalesOrder.so_no == so_no_out)
+                .order_by(ErpSalesOrder.id.desc())
+                .first()
+            )
+            if so_row is not None:
+                so_id_out = int(so_row.id)
+                so_no_out = so_row.so_no or so_no_out
+                if not ic:
+                    ic = (getattr(so_row, "customer_code", None) or "").strip().upper() or ic
+                if not customer_id:
+                    customer_id = (getattr(so_row, "customer_id", None) or "") or customer_id
+        except Exception:
+            pass
+
+    empty_steps = default_steps()
+    base = {
+        "steps": empty_steps,
+        "source": "model_process_flow_missing",
+        "route_display": "",
+        "mrs_route": None,
+        "model_code": mc,
+        "internal_code": ic,
+        "so_id": so_id_out,
+        "so_no": so_no_out,
+    }
+    if not mc:
+        return base
+
+    flow = get_saved_flow(
+        db,
+        model_code=mc,
+        internal_code=ic,
+        customer_id=customer_id,
+        so_no=so_no_out,
+        so_id=so_id_out,
+    )
+    mrs = resolve_flow_mrs_route(
+        db,
+        model_code=mc,
+        internal_code=ic,
+        customer_id=customer_id,
+        so_no=so_no_out,
+        so_id=so_id_out,
+    )
+    if not flow or not mrs:
+        return base
+
+    so_steps = legacy_bool_from_mrs(mrs)
     return {
-        "steps": steps,
-        "source": "process_route",
-        "route_display": route.get("route_display") or build_route_display(steps),
-        "model_code": route.get("model_code") or (model_code or "").strip(),
-        "internal_code": route.get("internal_code") or ic,
+        "steps": so_steps,
+        "source": "model_process_flow",
+        "route_display": flow.get("route_display") or build_route_display(so_steps),
+        "mrs_route": mrs,
+        "modes": flow.get("modes") or {},
+        "model_code": flow.get("model_code") or mc,
+        "internal_code": flow.get("internal_code") or ic,
+        "so_id": so_id_out,
+        "so_no": so_no_out,
+        "flow_id": flow.get("id"),
     }
 
 

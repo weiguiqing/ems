@@ -1,0 +1,14 @@
+{
+  "ems_base": "http://192.168.110.236:8888",
+  "gate_key": "ate-gate-jlc-2026-push",
+  "machine_id": "ATE-CHANGE-ME",
+  "customer": "CHANGE-ME",
+  "watch_dir": "D:\\ATE_REPORTS",
+  "path_contains": [],
+  "only_today": true,
+  "max_upload_per_round": 80,
+  "interval_sec": 20,
+  "suffixes": [".csv", ".txt", ".xlsx", ".xlsm", ".xls"],
+  "state_file": "D:\\ate_agent_state.json",
+  "log_file": "D:\\ate_agent.log"
+}

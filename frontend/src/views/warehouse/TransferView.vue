@@ -9,30 +9,54 @@
           </p>
         </div>
         <div style="display: flex; gap: 8px">
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
           <el-button @click="load">刷新</el-button>
-          <el-button type="primary" @click="openEdit">新建</el-button>
+          <el-button v-if="canAdd" type="primary" @click="openEdit">新建</el-button>
         </div>
       </div>
       <div class="erp-page-body">
         <el-table v-loading="loading" :data="rows" border stripe size="small">
-          <el-table-column prop="doc_no" label="单号" width="150" />
-          <el-table-column prop="kind" label="类型" width="90" />
-          <el-table-column prop="from_owner" label="来源" width="110" />
-          <el-table-column prop="to_owner" label="目标" width="110" />
-          <el-table-column prop="status" label="状态" width="90" />
-          <el-table-column label="行摘要" min-width="160">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') }}
+              <span v-if="col.key === 'lines_summary'">
+                {{ (row.lines || []).map((l) => `${l.material_code}×${l.qty}`).join('；') }}
+              </span>
+              <span v-else>{{ col.prop ? row[col.prop as keyof Transfer] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="120" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="140" fixed="right">
             <template #default="{ row }">
-              <el-button v-if="row.status === 'draft'" link type="success" @click="onPost(row)">过账</el-button>
+              <el-button v-if="canAudit && row.status === 'draft'" link type="success" @click="onPost(row)">过账</el-button>
+              <el-button v-if="(row.status === 'posted') && canUnaudit" link type="danger" @click="onReverse(row)">反审</el-button>
             </template>
           </el-table-column>
         </el-table>
       </div>
     </div>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
+
     <el-dialog v-model="open" :title="isOut ? '新建库存出库' : '新建调拨'" width="640px" destroy-on-close>
       <el-form label-width="88px">
         <el-form-item label="来源归属"><el-input v-model="form.from_owner" /></el-form-item>
@@ -49,18 +73,67 @@
       </el-form>
       <template #footer>
         <el-button @click="open = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onSave">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onSave">保存</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, reactive, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute } from 'vue-router'
-import { ElMessage } from 'element-plus'
-import { createTransfer, fetchTransfers, postTransfer, type Transfer } from '@/api/warehouseAux'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+import { createTransfer, fetchTransfers, postTransfer, reverseTransfer, type Transfer } from '@/api/warehouseAux'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('stock-stocktake')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'doc_no', label: '单号', prop: 'doc_no', width: 150 },
+  { key: 'kind', label: '类型', prop: 'kind', width: 90 },
+  { key: 'from_owner', label: '来源', prop: 'from_owner', width: 110 },
+  { key: 'to_owner', label: '目标', prop: 'to_owner', width: 110 },
+  { key: 'status', label: '状态', prop: 'status', width: 90 },
+  { key: 'lines_summary', label: '行摘要', width: 160, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'warehouse.transfer',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+  flexKeys: ['doc_no', 'lines_summary'],
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const isOut = computed(() => route.meta.transferKind === 'out')
@@ -73,14 +146,15 @@ const form = reactive({
   to_owner: 'customer-A',
   lines: [{ material_code: '', qty: 1 }] })
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     rows.value = (await fetchTransfers(isOut.value ? 'out' : 'transfer')).items || []
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -116,6 +190,25 @@ async function onPost(row: Transfer) {
     await load()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')
+  }
+}
+
+async function onReverse(row: Transfer) {
+  try {
+    await ElMessageBox.confirm(`反审 ${row.doc_no}？将回滚结存。`, '反审', {
+      type: 'warning',
+      confirmButtonText: '确认反审',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  try {
+    await reverseTransfer(row.id)
+    ElMessage.success('已反审，单据回草稿')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
   }
 }
 

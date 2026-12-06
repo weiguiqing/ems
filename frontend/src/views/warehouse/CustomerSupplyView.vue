@@ -15,9 +15,14 @@
             clearable
             placeholder="核实单 / SO / 客户"
             style="width: 200px"
-            @keyup.enter="load"
+            @keyup.enter="onSearch"
+            @clear="onClearSearch"
           />
-          <el-button type="primary" :loading="loading" @click="load">刷新</el-button>
+          <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+            列设置
+          </el-button>
+          <el-button type="primary" :loading="loading" @click="onSearch">查询</el-button>
+          <el-button :loading="loading" @click="load">刷新</el-button>
           <el-button
             v-if="routeSoId"
             type="warning"
@@ -26,7 +31,7 @@
           >
             一键按单建核实
           </el-button>
-          <el-button type="success" @click="openCreate">新建核实</el-button>
+          <el-button v-if="canAdd" type="success" @click="openCreate">新建核实</el-button>
         </div>
       </div>
       <div class="erp-page-body">
@@ -55,25 +60,32 @@
           highlight-current-row
           :row-class-name="rowClassName"
         >
-          <el-table-column prop="cs_no" label="核实单号" width="150" />
-          <el-table-column prop="so_no" label="销售单" width="140" />
-          <el-table-column prop="customer_name" label="客户" width="140" show-overflow-tooltip />
-          <el-table-column prop="customer_code" label="货主" width="110" />
-          <el-table-column prop="status" label="状态" width="90" />
-          <el-table-column label="明细" width="120">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            v-bind="colSizeProps(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <span class="line-count">{{ (row.lines || []).length }} 行</span>
-              <el-button
-                link
-                type="primary"
-                :disabled="!(row.lines || []).length"
-                @click="openLines(row)"
-              >
-                展开
-              </el-button>
+              <template v-if="col.key === 'lines'">
+                <span class="line-count">{{ (row.lines || []).length }} 行</span>
+                <el-button
+                  link
+                  type="primary"
+                  :disabled="!(row.lines || []).length"
+                  @click="openLines(row)"
+                >
+                  展开
+                </el-button>
+              </template>
+              <span v-else>{{ col.prop ? row[col.prop as keyof CustomerSupplyOrder] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="360" fixed="right">
+          <el-table-column v-if="canOps" label="操作" width="360" fixed="right">
             <template #default="{ row }">
               <el-button
                 v-if="row.status === 'draft'"
@@ -94,7 +106,16 @@
                 入仓
               </el-button>
               <el-button
-                v-if="row.status === 'confirmed' || row.status === 'judged'"
+                v-if="(row.status === 'closed') && canUnaudit"
+                link
+                type="warning"
+                :loading="acting === `${row.id}:unpost`"
+                @click="onReversePass(row)"
+              >
+                反审齐料
+              </el-button>
+              <el-button
+                v-if="(row.status === 'confirmed' || row.status === 'judged') && canAdd"
                 link
                 type="warning"
                 @click="openJudge(row)"
@@ -115,6 +136,18 @@
         </el-table>
       </div>
     </div>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
 
     <el-dialog v-model="createOpen" title="新建订单物料核实" width="720px" destroy-on-close>
       <el-form label-width="100px" size="small">
@@ -217,13 +250,14 @@
       </el-table>
       <template #footer>
         <el-button @click="judgeOpen = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="onJudge">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onJudge">保存</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -235,12 +269,62 @@ import {
   postCustomerSupplyPass,
   previewCustomerSupplyFromSo,
   returnCustomerSupply,
+  reverseCustomerSupplyPass,
   setCustomerSupplyStatus,
   type CustomerSupplyOrder,
 } from '@/api/customerSupply'
 import { fetchSalesOrder } from '@/api/sales'
 import FlowBacklink from '@/components/FlowBacklink.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('stock-customer-supply')
+
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'cs_no', label: '核实单号', prop: 'cs_no', width: 150 },
+  { key: 'so_no', label: '销售单', prop: 'so_no', width: 140 },
+  { key: 'customer_name', label: '客户', prop: 'customer_name', width: 140, tooltip: true },
+  { key: 'customer_code', label: '货主', prop: 'customer_code', width: 110 },
+  { key: 'status', label: '状态', prop: 'status', width: 90 },
+  { key: 'lines', label: '明细', width: 120 },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'warehouse.customer-supply',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -248,7 +332,11 @@ const loading = ref(false)
 const saving = ref(false)
 const creatingFromSo = ref(false)
 const acting = ref('')
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id', 'id', 'create'],
+    seedFromSoId: true,
+  })
 const rows = ref<CustomerSupplyOrder[]>([])
 const createOpen = ref(false)
 const autoOpened = ref(false)
@@ -331,8 +419,21 @@ async function offerFocusHandoff(row: CustomerSupplyOrder) {
   }
 }
 
-async function load() {
-  loading.value = true
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const res = await fetchCustomerSupplies({
       q: q.value || undefined,
@@ -351,7 +452,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -393,7 +494,7 @@ async function onCreateFromSo() {
 
 async function openCreate() {
   createForm.so_id = routeSoId.value || null
-  createForm.so_no = String(route.query.q || '')
+  createForm.so_no = q.value.trim()
   createForm.customer_code = ''
   createForm.customer_name = ''
   createForm.remark = ''
@@ -603,6 +704,19 @@ async function onPost(row: CustomerSupplyOrder) {
   }
 }
 
+async function onReversePass(row: CustomerSupplyOrder) {
+  acting.value = `${row.id}:unpost`
+  try {
+    await reverseCustomerSupplyPass(row.id)
+    ElMessage.success('齐料核实已反审')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
+  } finally {
+    acting.value = ''
+  }
+}
+
 async function onReturn(row: CustomerSupplyOrder) {
   acting.value = `${row.id}:return`
   try {
@@ -628,8 +742,9 @@ async function onReturn(row: CustomerSupplyOrder) {
 
 watch(
   () => [route.query.so_id, route.query.id, route.query.q, route.query.create],
-  () => {
-    q.value = String(route.query.q || '')
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
     focusOffered.value = 0
     autoOpened.value = false
     void load()

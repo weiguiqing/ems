@@ -7,11 +7,13 @@ from sqlalchemy.orm import Session
 
 from models import ProcessScanRecord, SrmOrder
 from pcba_barcode import is_enjiu_barcode, parse_pcba_barcode
+from plant_station import PLANT_STATION_LABELS
 
 STATION_PREP = "prep"
 STATION_SMT = "smt"
 STATION_PLUGIN = "plugin"
 STATION_PRE_OVEN = "pre_oven"
+STATION_POST_OVEN = "post_oven"
 STATION_POST_SOLDER = "post_solder"
 STATION_ICT = "ict"
 STATION_BURN = "burn"
@@ -20,19 +22,8 @@ STATION_COATING = "coating"
 STATION_ASSY = "assy"
 STATION_ASSY_FCT = "assy_fct"
 
-STATION_LABELS = {
-    STATION_PREP: "预加工",
-    STATION_SMT: "SMT-AOI",
-    STATION_PLUGIN: "插件",
-    STATION_PRE_OVEN: "炉前AOI",
-    STATION_POST_SOLDER: "后焊",
-    STATION_ICT: "ICT",
-    STATION_BURN: "烧录",
-    STATION_ATE: "ATE",
-    STATION_COATING: "三防",
-    STATION_ASSY: "组装",
-    STATION_ASSY_FCT: "整机测试",
-}
+# 站名唯一来源：plant_station.PLANT_STATION_LABELS（勿在此再抄一份中文）
+STATION_LABELS = dict(PLANT_STATION_LABELS)
 
 VALID_STATIONS = set(STATION_LABELS)
 
@@ -142,7 +133,7 @@ def check_pre_oven_aoi_pass(db: Session, barcode: str) -> dict[str, Any]:
         return {
             "ok": False,
             "reason": "no_pre_oven_aoi",
-            "message": "未测炉前AOI",
+            "message": "未测插件AOI",
             "pre_oven_aoi_result": None,
         }
     if is_fail(row.result):
@@ -163,7 +154,7 @@ def check_pre_oven_aoi_pass(db: Session, barcode: str) -> dict[str, Any]:
         return {
             "ok": False,
             "reason": "pre_oven_aoi_fail",
-            "message": "炉前AOI不良",
+            "message": "插件AOI不良",
             "pre_oven_aoi_result": row.result,
             "pre_oven_confirm_required": True,
             "pre_oven_fail_reason": format_pre_oven_fail_summary(row.fail_summary),
@@ -173,7 +164,7 @@ def check_pre_oven_aoi_pass(db: Session, barcode: str) -> dict[str, Any]:
         return {
             "ok": False,
             "reason": "no_pre_oven_aoi",
-            "message": "未测炉前AOI",
+            "message": "未测插件AOI",
             "pre_oven_aoi_result": row.result,
         }
     return {
@@ -185,18 +176,75 @@ def check_pre_oven_aoi_pass(db: Session, barcode: str) -> dict[str, Any]:
 
 
 def has_station(db: Session, barcode: str, station: str) -> bool:
+    """是否已过该工序：本厂码 + 历史 W/旧别名（过渡双读）。"""
+    from plant_station import station_read_aliases
+
+    code = (barcode or "").strip()
+    aliases = station_read_aliases(station)
+    if not code or not aliases:
+        return False
     return (
         db.query(ProcessScanRecord.id)
-        .filter(ProcessScanRecord.barcode == barcode, ProcessScanRecord.station == station)
+        .filter(ProcessScanRecord.barcode == code, ProcessScanRecord.station.in_(aliases))
         .first()
         is not None
     )
 
 
+def check_post_oven_pass(db: Session, barcode: str) -> dict[str, Any]:
+    """炉后AOI 是否已过：本厂站 / 机台明细 / 历史「后焊←炉后机台」双读。"""
+    from models import PostOvenAoiBoardResult
+    from sqlalchemy import or_
+
+    code = norm_barcode(barcode) or (barcode or "").strip()
+    if not code:
+        return {"ok": False, "reason": "empty", "message": "未测炉后AOI"}
+    if has_station(db, code, STATION_POST_OVEN):
+        return {"ok": True, "reason": "manual_or_plant_scan", "message": ""}
+    # 历史：机台炉后曾记入后焊
+    legacy = (
+        db.query(ProcessScanRecord.id)
+        .filter(
+            ProcessScanRecord.barcode == code,
+            ProcessScanRecord.station.in_((STATION_POST_SOLDER, "W14", "W44")),
+            or_(
+                ProcessScanRecord.operator.like("post-oven-aoi:%"),
+                ProcessScanRecord.operator.like("post-oven:%"),
+            ),
+        )
+        .first()
+    )
+    if legacy:
+        return {"ok": True, "reason": "legacy_post_solder_machine", "message": ""}
+    row = (
+        db.query(PostOvenAoiBoardResult)
+        .filter(PostOvenAoiBoardResult.barcode == code)
+        .order_by(PostOvenAoiBoardResult.id.desc())
+        .first()
+    )
+    if row and is_pass(getattr(row, "result", None)):
+        return {"ok": True, "reason": "device_pass", "message": "", "post_oven_aoi_result": row.result}
+    if row and is_fail(getattr(row, "result", None)):
+        return {
+            "ok": False,
+            "reason": "device_fail",
+            "message": "炉后AOI不良",
+            "post_oven_aoi_result": row.result,
+        }
+    return {"ok": False, "reason": "no_post_oven", "message": "未测炉后AOI"}
+
+
 def existing_scan(db: Session, barcode: str, station: str) -> Optional[ProcessScanRecord]:
+    from plant_station import station_read_aliases
+
+    code = (barcode or "").strip()
+    aliases = station_read_aliases(station)
+    if not code or not aliases:
+        return None
     return (
         db.query(ProcessScanRecord)
-        .filter(ProcessScanRecord.barcode == barcode, ProcessScanRecord.station == station)
+        .filter(ProcessScanRecord.barcode == code, ProcessScanRecord.station.in_(aliases))
+        .order_by(ProcessScanRecord.id.desc())
         .first()
     )
 
@@ -210,6 +258,14 @@ def check_aoi_pass(db: Session, barcode: str) -> dict[str, Any]:
     if not aoi:
         return {"ok": False, "reason": "no_aoi", "message": "未测AOI", "aoi_result": None}
     if is_fail(aoi.result):
+        remark = (getattr(aoi, "aoi_remark", None) or "")
+        if "REPAIR_CLEARED" in remark:
+            return {
+                "ok": False,
+                "reason": "aoi_retest_required",
+                "message": "已出维修，请复测SMT AOI",
+                "aoi_result": aoi.result,
+            }
         return {
             "ok": False,
             "reason": "aoi_fail",
@@ -351,6 +407,21 @@ def _conformal_enabled(steps: dict[str, Any] | None) -> bool:
     return bool(conf)
 
 
+def _so_id_from_line_key(line_key: str = "") -> int | None:
+    """ems_so|{so_id}|{line} → so_id。"""
+    raw = (line_key or "").strip()
+    if not raw.startswith("ems_so|"):
+        return None
+    parts = raw.split("|")
+    if len(parts) < 2:
+        return None
+    try:
+        n = int(parts[1])
+        return n if n > 0 else None
+    except ValueError:
+        return None
+
+
 def check_packing_gate(
     db: Session,
     barcode: str,
@@ -358,11 +429,14 @@ def check_packing_gate(
     model_code: str = "",
     customer_id: str = "",
     purchase_no: str = "",
+    line_key: str = "",
+    so_id: int | None = None,
 ) -> dict[str, Any]:
     """
     包装入库卡控：
     1) 选中订单行 vs 条码机型/镭雕订单（明确冲突才拦，防串单）
-    2) 按机型工序对照决定是否验三防（未配置=最严仍验）
+    2) 工程工序已含「包装」勾选清单时：未勾选包装则不许扫
+    3) 按本单/机型工序对照决定是否验三防（有三防才验；未开则不拦）
     插件/后焊/AOI/ICT 由上游工序自行卡控，入库不再重复查。
     """
     code = norm_barcode(barcode)
@@ -398,12 +472,66 @@ def check_packing_gate(
         customer_id=customer_id,
         purchase_no=purchase_no,
     )
-    need_coating = True
-    if mc:
+    # 默认不验三防；以销售单工程工序 / 机型工序对照为准
+    need_coating = False
+    sid = so_id if so_id and int(so_id) > 0 else _so_id_from_line_key(line_key)
+    so_no = (purchase_no or "").strip()
+
+    # 工程已按新清单确认过：未勾「包装(W28)」则现场不能包装扫码（旧单无 catalog_pack 不拦）
+    try:
+        from models import ErpSalesOrder
+        from mrs_route_exec import enabled_steps, normalize_station_code
+        from so_eng_process_service import parse_so_mrs_route_for_material
+
+        so_row = None
+        if sid:
+            so_row = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(sid)).first()
+        elif so_no:
+            so_row = db.query(ErpSalesOrder).filter(ErpSalesOrder.so_no == so_no).first()
+        if so_row and bool(getattr(so_row, "eng_process_confirmed", False)):
+            # 按料号行工序判断是否勾包装，不用整单并集
+            mrs = parse_so_mrs_route_for_material(db, so_row, (mc or model_code or "").strip())
+            flags = (mrs or {}).get("special_flags") if isinstance(mrs, dict) else {}
+            if isinstance(flags, dict) and flags.get("catalog_pack"):
+                # 新单 route_no 已落本厂码 packing；旧单可能仍是 W28。不能只认 W28。
+                from plant_station import to_plant_station
+
+                on_plant = set()
+                for s in enabled_steps(mrs):
+                    raw = str(s.get("route_no") or "").strip()
+                    if not raw:
+                        continue
+                    plant = to_plant_station(raw) or normalize_station_code(raw).lower()
+                    if plant:
+                        on_plant.add(plant)
+                    nu = normalize_station_code(raw).upper()
+                    if nu:
+                        on_plant.add(nu)
+                if "packing" not in on_plant and "W28" not in on_plant:
+                    return {
+                        "ok": False,
+                        "reason": "pack_not_in_route",
+                        "message": "本料号未勾选「包装」工序，不能包装扫码",
+                        "barcode": code,
+                    }
+    except Exception:
+        pass
+
+    if mc or sid or so_no:
         from process_route_service import resolve_scan_gate_steps
 
-        gate = resolve_scan_gate_steps(db, model_code=mc, customer_id=cid)
-        need_coating = _conformal_enabled(gate.get("steps") or {})
+        gate = resolve_scan_gate_steps(
+            db,
+            model_code=mc,
+            customer_id=cid,
+            so_id=sid,
+            so_no=so_no if not sid else "",
+        )
+        # 仅当销售单工程工序 / 机型工序对照「明确勾了三防」才卡。
+        # strict_default 里 conformal 默认 True 是给 SMT 等上游扫码用的最严兜底，
+        # 包装入库不能把「没配工序」当成「要做三防」，否则品名带三防、工程未勾也会误拦。
+        if gate.get("source") in ("sales_order", "process_route"):
+            need_coating = _conformal_enabled(gate.get("steps") or {})
 
     if need_coating and not has_station(db, code, STATION_COATING):
         return {"ok": False, "reason": "no_coating", "message": "未过三防工序", "barcode": code}

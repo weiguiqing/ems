@@ -7,9 +7,11 @@ export function isEngPushUser(_user?: { username?: string | null; role?: string 
   return false
 }
 
-/** 发货审批（已下线成品发货过渡页，保留函数避免旧引用报错） */
-export function isShipApprover(_user?: { username?: string | null; role?: string | null } | null): boolean {
-  return false
+/** 发货审批人：与 backend system_auth.is_ship_approver_username 对齐 */
+export function isShipApprover(user?: { username?: string | null; role?: string | null } | null): boolean {
+  const name = (user?.username || '').trim().toLowerCase()
+  if (!name) return false
+  return name === 'admin' || name === 'wgq' || name === 'dx001' || name === 'dx002' || name.endsWith('approve')
 }
 
 export function isShipLabelPopupUser(

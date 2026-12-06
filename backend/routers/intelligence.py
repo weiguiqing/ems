@@ -35,11 +35,12 @@ class MoIntelBatchIn(BaseModel):
 
 @router.get("/todos")
 def api_todos(
-    limit: int = Query(40, ge=1, le=100),
+    limit: int = Query(20, ge=1, le=100),
+    light: bool = Query(True, description="首页轻量：缩小扫描、跳过齐套重算"),
     db: Session = Depends(get_db),
     _: AuthPrincipal = Depends(require_system_auth),
 ):
-    return list_smart_todos(db, limit=limit)
+    return list_smart_todos(db, limit=limit, light=light)
 
 
 @router.post("/sales-orders/batch")

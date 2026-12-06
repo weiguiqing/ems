@@ -43,12 +43,12 @@
             <el-table-column prop="next_step_label" label="当前步骤" min-width="130" show-overflow-tooltip />
           </el-table>
           <el-pagination
-            v-model:current-page="page"
+            :current-page="page"
             :page-size="pageSize"
             :total="total"
             layout="total, prev, next"
             small
-            @current-change="loadList"
+            @current-change="onPageChange"
           />
         </aside>
         <section class="flow-mod-detail">
@@ -61,21 +61,21 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import { nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { fetchFlowOrders, type FlowOrderRow } from '@/api/flow'
 import { salesOrdersBindPath } from '@/api/sales'
 import SoFlowPanel from '@/components/sales/SoFlowPanel.vue'
 import { useEmsDataSync } from '@/composables/useEmsDataSync'
+import { usePersistedPager } from '@/composables/usePersistedPager'
 
 const route = useRoute()
 const router = useRouter()
 
 const keyword = ref('')
 const status = ref('')
-const page = ref(1)
-const pageSize = 50
+const { page, pageSize, applyCurrentPage } = usePersistedPager({ key: 'sales.flow', defaultPageSize: 50 })
 const total = ref(0)
 const rows = ref<FlowOrderRow[]>([])
 const listLoading = ref(false)
@@ -90,7 +90,7 @@ async function loadList() {
       q: keyword.value,
       status: status.value,
       page: page.value,
-      page_size: pageSize,
+      page_size: pageSize.value,
     })
     rows.value = res.items || []
     total.value = res.total || 0
@@ -103,6 +103,11 @@ async function loadList() {
 
 function onSearch() {
   page.value = 1
+  void loadList()
+}
+
+function onPageChange(p: number) {
+  if (!applyCurrentPage(p)) return
   void loadList()
 }
 
@@ -150,7 +155,9 @@ watch(
 )
 
 useEmsDataSync(
-  () => {
+  (detail) => {
+    const force = !!detail.force || detail.source === 'tab-refresh'
+    if (!force) return
     if (soId.value) void reloadPanel(false)
     void loadList()
   },
@@ -162,21 +169,15 @@ onMounted(async () => {
   await applyRouteSo()
 })
 
-let skipAct = true
-onActivated(() => {
-  if (skipAct) {
-    skipAct = false
-    return
-  }
-  void refreshAll()
-})
+// keep-alive 切回保留界面，不自动重拉；需更新时点页签「刷新」
 </script>
 
 <style scoped>
 .flow-mod-card {
   display: flex;
   flex-direction: column;
-  min-height: calc(100vh - 88px);
+  height: 100%;
+  min-height: 0;
 }
 .flow-mod-body {
   display: grid;

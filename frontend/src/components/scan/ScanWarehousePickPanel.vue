@@ -47,9 +47,20 @@
     <template v-if="pick && pick.pick_id">
       <div class="sub-row">
         <h3 class="sub">{{ autoOpened ? '①' : '②' }} 扫物料批次码或料号（防错料）</h3>
-        <el-button size="small" :disabled="!(pick.lines || []).length" @click="exportPickLines">
-          导出明细
-        </el-button>
+        <div class="sub-actions">
+          <el-button
+            type="warning"
+            size="small"
+            :loading="oneClickLoading"
+            :disabled="!pick.pick_id"
+            @click="openOneClick"
+          >
+            一键调拨
+          </el-button>
+          <el-button size="small" :disabled="!(pick.lines || []).length" @click="exportPickLines">
+            导出明细
+          </el-button>
+        </div>
       </div>
       <el-alert
         v-if="allowOver"
@@ -104,7 +115,7 @@
             <span v-else class="muted">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="88" align="center" fixed="right">
+        <el-table-column v-if="canOps" label="操作" width="88" align="center" fixed="right">
           <template #default="{ row }">
             <el-button
               v-if="Number(row.picked_qty) > 0"
@@ -138,15 +149,122 @@
       </el-form>
     </template>
     <el-alert v-if="msg" :type="msgType" :title="msg" show-icon :closable="false" style="margin-top: 12px" />
+
+    <el-dialog
+      v-model="oneClickOpen"
+      :title="oneClickTitle"
+      width="960px"
+      destroy-on-close
+      append-to-body
+    >
+      <template v-if="oneClickPreview">
+        <el-alert
+          v-if="oneClickPreview.issue_complete || oneClickPreview.summary.issue_complete"
+          type="warning"
+          :closable="false"
+          show-icon
+          title="本加工单物料已发齐（应领已满），无需再调拨。请关闭本单或反审后处理重复草稿。"
+          style="margin-bottom: 10px"
+        />
+        <el-descriptions :column="3" size="small" border style="margin-bottom: 10px">
+          <el-descriptions-item label="发料单">{{ oneClickPreview.doc_no }}</el-descriptions-item>
+          <el-descriptions-item label="工艺段">{{ oneClickPreview.mount_group_label || groupLabel }}</el-descriptions-item>
+          <el-descriptions-item label="目标线边仓">
+            {{ oneClickPreview.line_wh_name || pick?.line_wh_name || '线边仓' }}
+          </el-descriptions-item>
+          <el-descriptions-item label="销售单">{{ oneClickPreview.source_so_no || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="客户">{{ oneClickPreview.customer_name || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="成品">{{ oneClickPreview.pcba_code || '—' }}</el-descriptions-item>
+        </el-descriptions>
+        <div class="one-click-sum">
+          <span>行数 {{ oneClickPreview.summary.line_count }}</span>
+          <span>计划合计 {{ oneClickPreview.summary.plan_qty }}</span>
+          <span>建议调拨 {{ oneClickTransferTotal }}</span>
+          <span v-if="oneClickPreview.summary.remain_blocked_count" class="warn">
+            已发齐 {{ oneClickPreview.summary.remain_blocked_count }} 行
+          </span>
+          <span v-if="oneClickPreview.summary.short_count" class="warn">
+            可发不足 {{ oneClickPreview.summary.short_count }} 行
+          </span>
+          <span v-if="oneClickPreview.allow_over" class="muted">SMT 可改大于计划（仍不得超过还能领与可发）</span>
+          <span v-else class="muted">可发=本单锁+未锁；结存含他单占用，默认按可发调</span>
+        </div>
+        <el-table :data="oneClickLines" border size="small" max-height="420">
+          <el-table-column type="index" label="序号" width="56" :index="(i: number) => i + 1" />
+          <el-table-column prop="material_code" label="料号" width="130" show-overflow-tooltip />
+          <el-table-column prop="material_name" label="名称" min-width="120" show-overflow-tooltip />
+          <el-table-column prop="spec" label="规格" min-width="100" show-overflow-tooltip />
+          <el-table-column prop="plan_qty" label="计划" width="80" align="right" />
+          <el-table-column prop="remain_qty" label="还能领" width="80" align="right">
+            <template #default="{ row }">
+              <span :class="{ warn: Number(row.remain_qty) <= 0 && Number(row.plan_qty) > 0 }">
+                {{ row.remain_qty ?? '—' }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="physical_qty" label="主仓结存" width="96" align="right">
+            <template #default="{ row }">
+              <span class="muted" :title="oneClickStockTip(row)">{{ row.physical_qty ?? row.stock_qty }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="stock_qty" label="可发" width="88" align="right">
+            <template #default="{ row }">
+              <span :class="{ warn: Number(row.gap_qty) > 0 }" :title="oneClickStockTip(row)">{{ row.stock_qty }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="gap_qty" label="缺口" width="72" align="right">
+            <template #default="{ row }">
+              <span v-if="Number(row.gap_qty) > 0" class="warn">{{ row.gap_qty }}</span>
+              <span v-else class="muted">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="调拨数" width="120" align="right">
+            <template #default="{ row }">
+              <el-input-number
+                v-model="row.transfer_qty"
+                :min="0"
+                :max="oneClickTransferMax(row)"
+                :disabled="Number(row.remain_qty ?? row.plan_qty) <= 0"
+                :step="1"
+                :precision="4"
+                controls-position="right"
+                size="small"
+                style="width: 108px"
+              />
+            </template>
+          </el-table-column>
+        </el-table>
+      </template>
+      <template #footer>
+        <el-button @click="exportOneClick" :disabled="!oneClickLines.length">导出明细</el-button>
+        <el-button @click="oneClickOpen = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="oneClickSubmitting"
+          :disabled="!oneClickTransferTotal || oneClickIssueComplete"
+          @click="confirmOneClick"
+        >
+          {{ oneClickIssueComplete ? '已发齐' : '确认调拨' }}
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import BarcodeScanInput from '@/components/scan/BarcodeScanInput.vue'
 import { scanPickByWo, scanPickComplete, scanPickLine, scanPickUnpick } from '@/api/scan'
+import {
+  fetchOneClickTransferPreview,
+  receiveMaterialDoc,
+  type OneClickTransferPreview,
+} from '@/api/production'
 import { downloadExcel } from '@/utils/exportExcel'
+const { canOps } = usePagePerms('scan-wh-pick')
+
 
 type PickLine = {
   line_id: number
@@ -213,6 +331,56 @@ const pick = ref<PickDoc | null>(null)
 const curLine = ref<PickLine | null>(null)
 const pickQty = ref(1)
 const autoOpened = ref(false)
+
+const oneClickOpen = ref(false)
+const oneClickLoading = ref(false)
+const oneClickSubmitting = ref(false)
+const oneClickPreview = ref<OneClickTransferPreview | null>(null)
+const oneClickLines = ref<OneClickTransferPreview['lines']>([])
+const oneClickIssueComplete = computed(
+  () =>
+    !!(
+      oneClickPreview.value?.issue_complete ||
+      oneClickPreview.value?.summary?.issue_complete
+    ),
+)
+function oneClickStockTip(row: {
+  physical_qty?: number
+  stock_qty?: number
+  locked_qty?: number
+  my_hold_qty?: number
+  unlocked_qty?: number
+}) {
+  const phys = Number(row.physical_qty ?? row.stock_qty ?? 0)
+  const issuable = Number(row.stock_qty ?? 0)
+  const locked = Number(row.locked_qty ?? 0)
+  const hold = Number(row.my_hold_qty ?? 0)
+  const unlocked = Number(row.unlocked_qty ?? Math.max(0, phys - locked))
+  return `主仓结存 ${phys} · 本单锁 ${hold} · 未锁 ${unlocked} · 他单占用 ${locked} · 可发 ${issuable}（非线边仓）`
+}
+
+function oneClickTransferMax(row: {
+  plan_qty?: number
+  remain_qty?: number | null
+  stock_qty?: number | null
+}) {
+  const remain = Number(row.remain_qty ?? row.plan_qty ?? 0)
+  const plan = Number(row.plan_qty || 0)
+  const stock = Number(row.stock_qty ?? 0)
+  const cap = oneClickPreview.value?.allow_over
+    ? Math.max(0, remain)
+    : Math.max(0, Math.min(plan, remain))
+  return Math.max(0, Math.min(cap, stock))
+}
+const oneClickTitle = computed(() => {
+  const p = oneClickPreview.value
+  if (!p) return '一键调拨明细'
+  const dest = p.line_wh_name || pick.value?.line_wh_name || '线边仓'
+  return `一键调拨 · ${p.doc_no} → ${dest}`
+})
+const oneClickTransferTotal = computed(() =>
+  Math.round(oneClickLines.value.reduce((s, ln) => s + Number(ln.transfer_qty || 0), 0) * 10000) / 10000,
+)
 
 const needGroups = computed(() => pick.value?.groups || [])
 const pickedAny = computed(() => (pick.value?.lines || []).some((l) => Number(l.picked_qty) > 0))
@@ -560,6 +728,108 @@ async function onComplete() {
   }
 }
 
+async function openOneClick() {
+  const docId = Number(pick.value?.pick_id || props.docId || 0)
+  if (!(docId > 0)) {
+    ElMessage.warning('未打开发料单，无法一键调拨')
+    return
+  }
+  oneClickLoading.value = true
+  try {
+    const data = await fetchOneClickTransferPreview(docId)
+    oneClickPreview.value = data
+    oneClickLines.value = (data.lines || []).map((ln) => ({
+      ...ln,
+      transfer_qty: Number(ln.suggest_qty ?? ln.transfer_qty ?? 0),
+    }))
+    oneClickOpen.value = true
+    if (data.issue_complete || data.summary?.issue_complete) {
+      ElMessage.warning('本加工单物料已发齐，不能再调拨')
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.message || '一键调拨预览失败')
+  } finally {
+    oneClickLoading.value = false
+  }
+}
+
+function exportOneClick() {
+  const p = oneClickPreview.value
+  const lines = oneClickLines.value
+  if (!p || !lines.length) {
+    ElMessage.warning('没有明细可导出')
+    return
+  }
+  downloadExcel(
+    `一键调拨_${p.doc_no}`,
+    ['序号', '销售单', '客户', '成品', '工艺段', '线边仓', '料号', '名称', '规格', '单位', '计划数', '还能领', '主仓结存', '可发', '缺口', '调拨数'],
+    lines.map((l, i) => [
+      i + 1,
+      p.source_so_no || '',
+      p.customer_name || '',
+      p.pcba_code || '',
+      p.mount_group_label || '',
+      p.line_wh_name || '',
+      l.material_code,
+      l.material_name,
+      l.spec || '',
+      l.unit || '',
+      l.plan_qty,
+      l.remain_qty ?? '',
+      l.physical_qty ?? l.stock_qty,
+      l.stock_qty,
+      l.gap_qty,
+      l.transfer_qty,
+    ]),
+  )
+}
+
+async function confirmOneClick() {
+  const p = oneClickPreview.value
+  if (!p) return
+  if (oneClickIssueComplete.value) {
+    ElMessage.warning('本加工单物料已发齐，不能再调拨')
+    return
+  }
+  const payload = oneClickLines.value
+    .map((ln) => ({
+      id: Number(ln.id),
+      received_qty: Math.max(0, Number(ln.transfer_qty || 0)),
+    }))
+    .filter((x) => x.id > 0)
+  const total = payload.reduce((s, x) => s + x.received_qty, 0)
+  if (total <= 0) {
+    ElMessage.warning('调拨数量合计为 0')
+    return
+  }
+  const dest = p.line_wh_name || pick.value?.line_wh_name || '线边仓'
+  try {
+    await ElMessageBox.confirm(
+      `确认按明细调拨发料单 ${p.doc_no}？\n合计调拨 ${oneClickTransferTotal.value} → ${dest}（主仓库存扣减、线边仓增加）。`,
+      '确认一键调拨',
+      { type: 'warning', confirmButtonText: '确认调拨', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  oneClickSubmitting.value = true
+  try {
+    const doc = await receiveMaterialDoc(p.doc_id, payload)
+    ElMessage.success(doc.line_wh_name ? `已调拨入${doc.line_wh_name}` : '已一键调拨入线边仓')
+    oneClickOpen.value = false
+    pick.value = null
+    curLine.value = null
+    emit('completed')
+  } catch (e: any) {
+    const errMsg = e?.message || '一键调拨失败'
+    msgType.value = 'error'
+    msg.value = errMsg
+    ElMessage.error(errMsg)
+  } finally {
+    oneClickSubmitting.value = false
+  }
+}
+
 onMounted(() => {
   if (props.autoOpen) void tryAutoOpen()
 })
@@ -573,9 +843,13 @@ watch(
 </script>
 
 <style scoped>
+.scan-pick-panel {
+  background: #fff;
+  color: #1e293b;
+}
 .hint {
   margin: 0 0 10px;
-  color: var(--erp-text-muted);
+  color: #475569;
   font-size: 13px;
 }
 .sub {
@@ -592,6 +866,24 @@ watch(
 .sub-row .sub {
   margin: 12px 0;
 }
+.sub-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.one-click-sum {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.one-click-sum .warn,
+.warn {
+  color: #dc2626;
+  font-weight: 600;
+}
 .wo-box {
   margin: 12px 0;
   display: flex;
@@ -605,7 +897,16 @@ watch(
   color: #b88230;
 }
 .muted {
-  color: #94a3b8;
+  color: #64748b;
+}
+:deep(.el-table) {
+  --el-table-header-bg-color: #f8fafc;
+  --el-table-tr-bg-color: #fff;
+  --el-table-text-color: #1e293b;
+  --el-table-header-text-color: #334155;
+}
+:deep(.el-table .cell) {
+  color: inherit;
 }
 .ls-cur {
   font-weight: 700;

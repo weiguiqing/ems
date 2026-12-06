@@ -120,7 +120,7 @@ def should_alert_need_mrp(
     shipped: float,
     has_mos: bool,
 ) -> bool:
-    """待跑 MRP：仅原生 sales，或库管王明确未出货；已出齐/部分出货的导入单不催。"""
+    """尚无加工单需跟催：仅原生 sales，或库管王明确未出货；已出齐/部分出货的导入单不催。"""
     if so.status not in ACTIVE_SO or has_mos:
         return False
     if float(ordered or 0) > 0 and float(shipped or 0) + 1e-6 >= float(ordered or 0):
@@ -208,9 +208,9 @@ def evaluate_sales_order(db: Session, so_id: int) -> dict[str, Any]:
         alerts.append(
             _alert(
                 "so_no_mo",
-                "待跑 MRP（尚无关联加工单）",
+                "待齐套/指挥台下达加工单",
                 level="warning",
-                hint="主链：跑 MRP → 确认三类计划 → 下推加工单 → 领料/入库（确认≠自动出单）",
+                hint="主链：齐套锁帐 → 生产指挥台 → 下达加工单 → 领料 → 过站 → 入库",
                 action_path=f"/sales/flow?so_id={so.id}",
                 action_label="打开订单流程",
             )
@@ -222,39 +222,46 @@ def evaluate_sales_order(db: Session, so_id: int) -> dict[str, Any]:
                 "so_no_lines",
                 "订单无明细行",
                 level="critical",
-                hint="请从库管王补明细后再跑 MRP",
+                hint="请补明细后再走齐套与指挥台下达",
                 action_path=f"{_so_list_path(so)}?highlight={so.id}",
                 action_label="打开订单",
             ),
         )
 
     open_mos_recent = [m for m in open_mos if mo_in_todo_window(m)]
-    if open_mos_recent and issue_n == 0 and all(float(m.issued_sets or 0) <= 0 for m in open_mos_recent):
+    from board_progress import _mo_pick_satisfied, progress_for_mo
+
+    pick_pending = []
+    for m in open_mos_recent:
+        try:
+            ok, _ = _mo_pick_satisfied(db, m)
+        except Exception:
+            ok = float(m.issued_sets or 0) > 1e-6
+        if not ok:
+            pick_pending.append(m)
+    if pick_pending:
         alerts.append(
             _alert(
                 "so_urge_pick",
-                f"有 {len(open_mos_recent)} 张加工单待领料",
+                f"有 {len(pick_pending)} 张加工单待领料",
                 level="warning",
-                hint="加工单已存在但未见确认领料",
-                action_path=f"/production/orders?so_id={so_id}",
-                action_label="去领料",
+                hint="应领未齐（含部分领后仍欠料），请发料或先补采购",
+                action_path=f"/warehouse/material?so_id={so_id}",
+                action_label="去发料",
             )
         )
 
-    if open_mos_recent and (issue_n > 0 or any(float(m.issued_sets or 0) > 0 for m in open_mos_recent)):
-        from board_progress import progress_for_mo
-
+    if open_mos_recent and not pick_pending:
         gap_mo = None
         gap = ""
         gap_path = ""
         for m in open_mos_recent:
-            if float(m.issued_sets or 0) <= 0:
-                continue
             info = progress_for_mo(db, m)
-            if info["stuck_label"]:
+            lab = str(info.get("stuck_label") or "").strip()
+            if lab and lab not in ("可入库",) and "入库" not in lab:
                 gap_mo = m
-                gap = info["stuck_label"]
-                gap_path = info["path"]
+                gap = lab
+                gap_path = info.get("path") or ""
                 break
         if gap_mo:
             alerts.append(
@@ -273,7 +280,7 @@ def evaluate_sales_order(db: Session, so_id: int) -> dict[str, Any]:
                     "so_urge_fg",
                     "已领料尚未入库",
                     level="warning",
-                    hint="请跟进出货入库，避免在制积压",
+                    hint="工序已通或可入库，请跟进成品入库",
                     action_path=(
                         (
                             f"/production/fg-receipt?q={quote(open_mos_recent[0].mo_no or '')}"
@@ -451,8 +458,16 @@ def evaluate_sales_order(db: Session, so_id: int) -> dict[str, Any]:
     }
 
 
-def evaluate_sales_orders_batch(db: Session, so_ids: list[int]) -> dict[str, dict[str, Any]]:
-    """列表页批量智能：一次查库，跳过逐单工序卡点（避免 N 次 progress_for_mo）。"""
+def evaluate_sales_orders_batch(
+    db: Session,
+    so_ids: list[int],
+    *,
+    light: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """列表页批量智能：一次查库，跳过逐单工序卡点（避免 N 次 progress_for_mo）。
+
+    light=True：跳过齐套库存扫描，首页待办用。
+    """
     ids = [int(x) for x in so_ids if x]
     if not ids:
         return {}
@@ -499,7 +514,7 @@ def evaluate_sales_orders_batch(db: Session, so_ids: list[int]) -> dict[str, dic
             mid = int(r.mo_id or 0)
             fg_by_mo[mid] = fg_by_mo.get(mid, 0.0) + float(r.qty or 0)
 
-    kit_by_mo = _batch_mo_kit_metrics(db, mos) if mos else {}
+    kit_by_mo = {} if light else (_batch_mo_kit_metrics(db, mos) if mos else {})
 
     today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     out: dict[str, dict[str, Any]] = {}
@@ -559,9 +574,9 @@ def evaluate_sales_orders_batch(db: Session, so_ids: list[int]) -> dict[str, dic
             alerts.append(
                 _alert(
                     "so_no_mo",
-                    "待跑 MRP（尚无关联加工单）",
+                    "待齐套/指挥台下达加工单",
                     level="warning",
-                    hint="主链：跑 MRP → 确认三类计划 → 下推加工单 → 领料/入库",
+                    hint="主链：齐套锁帐 → 生产指挥台 → 下达加工单 → 领料 → 过站 → 入库",
                     action_path=f"/sales/flow?so_id={so.id}",
                     action_label="打开订单流程",
                 )
@@ -573,25 +588,60 @@ def evaluate_sales_orders_batch(db: Session, so_ids: list[int]) -> dict[str, dic
                     "so_no_lines",
                     "订单无明细行",
                     level="critical",
-                    hint="请从库管王补明细后再跑 MRP",
+                    hint="请补明细后再走齐套与指挥台下达",
                     action_path=f"{_so_list_path(so)}?highlight={so.id}",
                     action_label="打开订单",
                 ),
             )
         open_mos_recent = [m for m in open_mos if mo_in_todo_window(m)]
-        if open_mos_recent and issue_n == 0 and all(float(m.issued_sets or 0) <= 0 for m in open_mos_recent):
+        from board_progress import _mo_pick_satisfied, progress_for_mo
+
+        pick_pending = []
+        for m in open_mos_recent:
+            try:
+                ok, _ = _mo_pick_satisfied(db, m)
+            except Exception:
+                ok = float(m.issued_sets or 0) > 1e-6
+            if not ok:
+                pick_pending.append(m)
+        if pick_pending:
             alerts.append(
                 _alert(
                     "so_urge_pick",
-                    f"有 {len(open_mos_recent)} 张加工单待领料",
+                    f"有 {len(pick_pending)} 张加工单待领料",
                     level="warning",
-                    hint="加工单已存在但未见确认领料",
-                    action_path=f"/production/orders?so_id={sid}",
-                    action_label="去领料",
+                    hint="应领未齐（含部分领后仍欠料），请发料或先补采购",
+                    action_path=f"/warehouse/material?so_id={sid}",
+                    action_label="去发料",
                 )
             )
-        if open_mos_recent and (issue_n > 0 or any(float(m.issued_sets or 0) > 0 for m in open_mos_recent)):
-            if fg_qty + mo_fg <= 0:
+        if open_mos_recent and not pick_pending:
+            gap_mo = None
+            gap = ""
+            gap_path = ""
+            for m in open_mos_recent:
+                try:
+                    info = progress_for_mo(db, m)
+                except Exception:
+                    info = {}
+                lab = str(info.get("stuck_label") or "").strip()
+                if lab and lab not in ("可入库",) and "入库" not in lab:
+                    gap_mo = m
+                    gap = lab
+                    gap_path = str(info.get("path") or "")
+                    break
+            if gap_mo:
+                alerts.append(
+                    _alert(
+                        "so_station",
+                        f"卡在{gap}",
+                        level="warning",
+                        hint=f"{gap_mo.mo_no} 这一道还没扫完，不能入库",
+                        action_path=gap_path or "/production/stations?station=smt",
+                        action_label=f"去{gap}",
+                    )
+                )
+            elif fg_qty + mo_fg <= 0:
                 mo0 = open_mos_recent[0]
                 fg_path = (
                     f"/production/fg-receipt?q={quote(mo0.mo_no or '')}"
@@ -602,7 +652,7 @@ def evaluate_sales_orders_batch(db: Session, so_ids: list[int]) -> dict[str, dic
                         "so_urge_fg",
                         "已领料尚未入库",
                         level="warning",
-                        hint="请跟进出货入库，避免在制积压",
+                        hint="工序已通或可入库，请跟进成品入库",
                         action_path=fg_path,
                         action_label="生产入库",
                     )
@@ -839,10 +889,12 @@ def evaluate_production_orders_batch(
     *,
     include_station: bool = False,
     max_n: int = 200,
+    light: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """加工单智能批量：一次预取领料/入库/齐套；默认跳过工序机台扫（避免 N× progress_for_mo）。
 
     列表/首页传 include_station=False；单卡详情可用 True 或走 evaluate_production_order。
+    light=True：首页待办加速——跳过齐套库存扫、返工统计、逐单 pick_satisfied / 机台 maps。
     summary 含 ai_stuck_code / ai_kit_ratio / ai_kit_missing_count。
     """
     from sqlalchemy import func
@@ -865,27 +917,40 @@ def evaluate_production_orders_batch(
 
     mos = db.query(ProductionOrder).filter(ProductionOrder.id.in_(ids)).all()
     mo_by = {int(m.id): m for m in mos}
-    kit_by = _batch_mo_kit_metrics(db, mos)
-    rework_by = _batch_mo_rework_flags(db, ids)
+    kit_by: dict[int, dict[str, Any]] = {} if light else _batch_mo_kit_metrics(db, mos)
+    rework_by: dict[int, dict[str, Any]] = {} if light else _batch_mo_rework_flags(db, ids)
 
-    # 轻量工序卡点：一次拉设备/扫码计数；失败则跳过卡点，仍返回催领料/齐套/催入库
+    pick_ok_by: dict[int, bool] = {}
     count_maps = None
-    need_station = [
-        m
-        for m in mos
-        if float(m.issued_sets or 0) > 1e-6
-        and m.status in ACTIVE_MO
-        and float(m.fg_qty or 0) + 1e-6 < float(m.qty or 0)
-    ]
-    if need_station:
-        try:
-            from board_progress import load_device_count_maps
+    if light:
+        # 轻量：用已领套数近似「是否已开领」
+        for m in mos:
+            pick_ok_by[int(m.id)] = float(m.issued_sets or 0) > 1e-6
+    else:
+        from board_progress import _mo_pick_satisfied
 
-            pns = [(m.source_so_no or "").strip() for m in need_station if (m.source_so_no or "").strip()]
-            if pns:
-                count_maps = load_device_count_maps(db, list(set(pns)))
-        except Exception:
-            count_maps = None
+        for m in mos:
+            try:
+                ok, _ = _mo_pick_satisfied(db, m)
+            except Exception:
+                ok = float(m.issued_sets or 0) > 1e-6
+            pick_ok_by[int(m.id)] = bool(ok)
+        need_station = [
+            m
+            for m in mos
+            if pick_ok_by.get(int(m.id), False)
+            and m.status in ACTIVE_MO
+            and float(m.fg_qty or 0) + 1e-6 < float(m.qty or 0)
+        ]
+        if need_station:
+            try:
+                from board_progress import load_device_count_maps
+
+                pns = [(m.source_so_no or "").strip() for m in need_station if (m.source_so_no or "").strip()]
+                if pns:
+                    count_maps = load_device_count_maps(db, list(set(pns)))
+            except Exception:
+                count_maps = None
 
     issue_by_mo: dict[int, int] = {
         int(mo_id): int(cnt or 0)
@@ -927,16 +992,18 @@ def evaluate_production_orders_batch(
         )
         alerts: list[dict[str, Any]] = []
 
-        if mo.status in {"released", "issuing", "in_process"} and issue_n == 0 and issued <= 0:
+        if mo.status in {"released", "issuing", "in_process"} and not pick_ok_by.get(mid, False):
             if mo_in_todo_window(mo):
                 alerts.append(
                     _alert(
                         "mo_urge_pick",
-                        "催领料：尚未确认领料",
+                        "催领料：应领未齐" if issued > 0 else "催领料：尚未确认领料",
                         level="critical" if stale else "warning",
-                        hint="下达后请尽快按 BOM 领料",
-                        action_path=_mo_orders_path(mo),
-                        action_label="去领料",
+                        hint="下达后请按 BOM 发料（部分领后仍欠料也催）",
+                        action_path=_mo_orders_path(mo).replace("/production/orders", "/warehouse/material")
+                        if "/production/orders" in _mo_orders_path(mo)
+                        else "/warehouse/material",
+                        action_label="去发料",
                     )
                 )
 
@@ -981,19 +1048,24 @@ def evaluate_production_orders_batch(
                 )
             )
 
-        if mo.status in ACTIVE_MO and (issue_n > 0 or issued > 0) and qty > 0 and fg + 1e-6 < qty:
+        if (
+            mo.status in ACTIVE_MO
+            and pick_ok_by.get(mid, False)
+            and qty > 0
+            and fg + 1e-6 < qty
+        ):
             station_info: dict[str, Any] = {}
             # 列表批量：共享 count_maps；单卡 include_station=True 时无 maps 也扫工序
-            if issued > 0 and (count_maps is not None or include_station):
+            if count_maps is not None or include_station:
                 try:
                     from board_progress import progress_for_mo
 
                     station_info = progress_for_mo(db, mo, count_maps=count_maps) or {}
                 except Exception:
                     station_info = {}
-            stuck_lab = str(station_info.get("stuck_label") or "")
-            # 「领料」由催领料告警覆盖，此处只报真实工序卡点
-            if stuck_lab and stuck_lab != "领料":
+            stuck_lab = str(station_info.get("stuck_label") or "").strip()
+            # 「领料」由催领料告警覆盖；「可入库」走催入库；其余为真实工序卡点
+            if stuck_lab and stuck_lab not in ("领料", "可入库") and "入库" not in stuck_lab:
                 alerts.append(
                     _alert(
                         "mo_station",
@@ -1010,7 +1082,7 @@ def evaluate_production_orders_batch(
                         "mo_urge_fg",
                         f"催入库：已入 {fg:g}/{qty:g}",
                         level="warning",
-                        hint="已领料，注意工序过站与入库",
+                        hint="已领料且工序可入库，请跟进成品入库",
                         action_path=(
                             f"/production/fg-receipt?q={quote(mo.mo_no or '')}"
                             + (f"&so_id={int(mo.source_so_id)}" if mo.source_so_id else "")
@@ -1078,12 +1150,33 @@ def evaluate_production_order(db: Session, mo_id: int) -> dict[str, Any]:
     return row
 
 
-def list_smart_todos(db: Session, *, limit: int = 40) -> dict[str, Any]:
-    """首页待办：近窗内活跃 SO / MO 报警，按严重度排序（WP-B + Sprint-1 batch）。"""
+_TODO_CACHE: dict[str, Any] = {"at": 0.0, "payload": None}
+_TODO_CACHE_TTL_SEC = 45.0
+
+
+def list_smart_todos(db: Session, *, limit: int = 40, light: bool = True) -> dict[str, Any]:
+    """首页待办：近窗内活跃 SO / MO 报警，按严重度排序（WP-B + Sprint-1 batch）。
+
+    默认 light=True：缩小候选集、跳过齐套/机台重扫，并短缓存，避免首页 20s 超时。
+    """
+    import time
+
     limit = max(1, min(int(limit or 40), 100))
+    cache_key = f"l{int(bool(light))}:{limit}"
+    now = time.time()
+    cached = _TODO_CACHE.get("payload")
+    if (
+        cached
+        and _TODO_CACHE.get("key") == cache_key
+        and now - float(_TODO_CACHE.get("at") or 0) < _TODO_CACHE_TTL_SEC
+    ):
+        return cached
+
     todos: list[dict[str, Any]] = []
     cutoff = _todo_cutoff()
     cutoff_day = cutoff.strftime("%Y-%m-%d")
+    # 首页轻量：最多扫 48 条；完整模式仍可到 120（不再 200）
+    scan_n = 48 if light else 120
 
     mos = (
         db.query(ProductionOrder)
@@ -1092,7 +1185,7 @@ def list_smart_todos(db: Session, *, limit: int = 40) -> dict[str, Any]:
             ProductionOrder.updated_at >= cutoff,
         )
         .order_by(ProductionOrder.updated_at.desc())
-        .limit(200)
+        .limit(scan_n)
         .all()
     )
     mo_candidates = [m for m in mos if mo_in_todo_window(m)]
@@ -1100,7 +1193,8 @@ def list_smart_todos(db: Session, *, limit: int = 40) -> dict[str, Any]:
         db,
         [int(m.id) for m in mo_candidates],
         include_station=False,
-        max_n=200,
+        max_n=scan_n,
+        light=light,
     )
     for m in mo_candidates:
         intel = mo_intel.get(str(int(m.id)))
@@ -1133,11 +1227,11 @@ def list_smart_todos(db: Session, *, limit: int = 40) -> dict[str, Any]:
             ),
         )
         .order_by(ErpSalesOrder.delivery_date.desc(), ErpSalesOrder.id.desc())
-        .limit(200)
+        .limit(scan_n)
         .all()
     )
     so_ids = [int(s.id) for s in sos]
-    so_intel = evaluate_sales_orders_batch(db, so_ids)
+    so_intel = evaluate_sales_orders_batch(db, so_ids, light=light)
     lines_by: dict[int, list] = {}
     if so_ids:
         for ln in db.query(ErpSalesOrderLine).filter(ErpSalesOrderLine.so_id.in_(so_ids)).all():
@@ -1188,9 +1282,14 @@ def list_smart_todos(db: Session, *, limit: int = 40) -> dict[str, Any]:
     for t in uniq:
         counts[t["level"]] = counts.get(t["level"], 0) + 1
 
-    return {
+    payload = {
         "items": uniq,
         "total": len(uniq),
         "counts": counts,
         "lookback_days": TODO_LOOKBACK_DAYS,
+        "light": bool(light),
     }
+    _TODO_CACHE["at"] = now
+    _TODO_CACHE["key"] = cache_key
+    _TODO_CACHE["payload"] = payload
+    return payload

@@ -49,6 +49,70 @@ export type MoWorkLineBoard = {
   default_work_line_dip?: string
 }
 
+export type SmtBoardLine = {
+  line_no: string
+  line_name: string
+  display_name: string
+  index: number
+  output: number
+  ng: number
+  pass: number
+  yield_rate: number | null
+  mo_count: number
+  status: string
+  status_label: string
+  yield_alert?: boolean
+  top_model: string
+  top_purchase_no: string
+  plan?: number
+  attain_rate?: number | null
+  orders: Array<{
+    mo_no: string
+    purchase_no: string
+    model_code: string
+    model_name: string
+    qty: number
+    status: string
+  }>
+}
+
+export type SmtBoardData = {
+  date: string
+  shift: string
+  shift_label: string
+  generated_at: string
+  yield_target?: number
+  kpi: {
+    output: number
+    pass: number
+    ng: number
+    yield_rate: number | null
+    active_orders: number
+    running_lines?: number
+    day_output?: number
+    night_output?: number
+    unmapped_aoi?: number
+  }
+  lines: SmtBoardLine[]
+  day_shift_lines: SmtBoardLine[]
+  night_shift_lines: SmtBoardLine[]
+  charts: {
+    model_defect: Array<{ model: string; output: number; pass: number; ng: number; yield_rate: number | null }>
+    plan_vs_actual: Array<{ line: string; plan: number; actual: number }>
+    efficiency_trend: Array<{ hour: string; output: number; ng: number; yield_rate: number | null; target: number }>
+    defect_dist: Array<{ name: string; value: number }>
+    anomaly_rank: Array<{ rank: number; name: string; ng: number; label: string }>
+  }
+}
+
+export function fetchSmtBoard(params: { date?: string; shift?: string } = {}) {
+  const qs = new URLSearchParams()
+  if (params.date) qs.set('date', params.date)
+  if (params.shift) qs.set('shift', params.shift)
+  const s = qs.toString()
+  return apiFetch<SmtBoardData>(`/production/smt-board${s ? `?${s}` : ''}`)
+}
+
 export type MaterialDoc = {
   id: number
   doc_no: string
@@ -75,11 +139,28 @@ export type MaterialDoc = {
   line_wh_name?: string
   status: string
   status_label?: string
+  kind_label?: string
+  source?: string
+  ticket_id?: number | null
+  supplement_category?: string
+  supplement_category_label?: string
+  shop_segment?: string
   dept_received?: boolean
   dept_received_by?: string
   dept_received_at?: string | null
   next_path?: string
   next_label?: string
+  /** 列表轻载：明细行数（不带 lines 时） */
+  line_count?: number
+  /** 列表轻载：料号索引，供搜索 */
+  material_codes?: string[]
+  /** 生产指挥台节拍（仓库跟拍） */
+  pmc_beat_rank?: number
+  pmc_beat_label?: string
+  pmc_beat_planned?: boolean
+  pmc_beat_plan_today?: number
+  pmc_beat_line_no?: string
+  pmc_beat_sort_order?: number
   lines?: Array<{
     id?: number
     material_code: string
@@ -245,6 +326,9 @@ export type PlanPushLine = {
   pushed_qty: number
   remain_qty: number
   push_qty: number
+  can_push?: boolean
+  active_mo_id?: number | null
+  active_mo_no?: string
   work_line: string
   work_line_smt: string
   work_line_dip: string
@@ -428,12 +512,54 @@ export function createMaterialDoc(body: {
   return apiFetch<MaterialDoc>('/production/materials', { method: 'POST', body: JSON.stringify(body) })
 }
 
-export function fetchMaterialDocs(params: { kind?: string; mo_id?: number } = {}) {
+export function fetchMaterialDocs(
+  params: {
+    kind?: string
+    mo_id?: number
+    ensure?: boolean
+    with_lines?: boolean
+    /** true=含已入线边；false=只要未完成；省略则后端按是否带 mo_id 决定 */
+    include_confirmed?: boolean
+  } = {},
+) {
   const qs = new URLSearchParams()
   if (params.kind) qs.set('kind', params.kind)
   if (params.mo_id) qs.set('mo_id', String(params.mo_id))
+  if (params.ensure) qs.set('ensure', '1')
+  if (params.with_lines) qs.set('with_lines', '1')
+  if (params.include_confirmed === true) qs.set('include_confirmed', 'true')
+  if (params.include_confirmed === false) qs.set('include_confirmed', 'false')
   const s = qs.toString()
-  return apiFetch<{ items: MaterialDoc[] }>(`/production/materials${s ? `?${s}` : ''}`)
+  // 刷新补单可能扫全库工单：单独放宽超时，避免误报「网络」
+  return apiFetch<{ items: MaterialDoc[] }>(`/production/materials${s ? `?${s}` : ''}`, {
+    timeoutMs: params.ensure ? 60000 : 20000,
+  })
+}
+
+/** 全链路发料列：补单+审核，返回可扫码/可领用 doc */
+export function prepareChainPick(body: { mo_id?: number; mo_no?: string; mount_group: string }) {
+  return apiFetch<{
+    doc_id: number
+    doc_no?: string
+    status?: string
+    mount_group?: string
+    mo_id?: number
+    mo_no?: string
+    ready_for_dept?: boolean
+    auto_approved?: boolean
+  }>('/production/materials/prepare-chain-pick', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function fetchPendingDeptDoc(params: { mo_id: number; mount_group: string }) {
+  const qs = new URLSearchParams()
+  qs.set('mo_id', String(params.mo_id))
+  qs.set('mount_group', params.mount_group)
+  return apiFetch<{ doc_id: number; mo_id: number; mount_group: string }>(
+    `/production/materials/pending-dept?${qs.toString()}`,
+  )
 }
 
 export function confirmMaterialDoc(id: number) {
@@ -442,6 +568,63 @@ export function confirmMaterialDoc(id: number) {
 
 export function approveMaterialDoc(id: number) {
   return apiFetch<MaterialDoc>(`/production/materials/${id}/approve`, { method: 'POST' })
+}
+
+export type OneClickTransferPreview = {
+  doc_id: number
+  doc_no: string
+  status: string
+  kind: string
+  mo_id?: number
+  mo_no?: string
+  source_so_no?: string
+  customer_name?: string
+  pcba_code?: string
+  mount_group?: string
+  mount_group_label?: string
+  line_wh_code?: string
+  line_wh_name?: string
+  allow_over?: boolean
+  /** 本加工单 BOM 已发齐（还能领全 0），不应再调拨 */
+  issue_complete?: boolean
+  summary: {
+    line_count: number
+    plan_qty: number
+    stock_qty: number
+    suggest_qty: number
+    remain_qty?: number
+    short_count: number
+    zero_stock_count: number
+    remain_blocked_count?: number
+    transferable_count: number
+    issue_complete?: boolean
+  }
+  lines: Array<{
+    id: number
+    material_code: string
+    material_name: string
+    spec?: string
+    position?: string
+    unit?: string
+    plan_qty: number
+    stock_qty: number
+    physical_qty?: number
+    locked_qty?: number
+    my_hold_qty?: number
+    unlocked_qty?: number
+    required_qty?: number | null
+    issued_qty?: number | null
+    remain_qty?: number
+    suggest_qty: number
+    transfer_qty: number
+    gap_qty: number
+    stock_owner?: string
+  }>
+}
+
+/** 一键调拨预览：主库存 ∩ 还能领（应领−已领）建议调多少 */
+export function fetchOneClickTransferPreview(id: number) {
+  return apiFetch<OneClickTransferPreview>(`/production/materials/${id}/one-click-preview`)
 }
 
 export function receiveMaterialDoc(
@@ -495,6 +678,10 @@ export function judgeQa(id: number, pass_qty: number, fail_qty: number, remark?:
     method: 'POST',
     body: JSON.stringify({ pass_qty, fail_qty, remark: remark || '' }),
   })
+}
+
+export function reverseQa(id: number) {
+  return apiFetch<QaDoc>(`/production/qa/${id}/reverse`, { method: 'POST' })
 }
 
 export function createFgFromQa(qaId: number, direct_outbound = false) {
@@ -591,13 +778,17 @@ export function traceStations(q: string) {
   }>(`/production/stations/trace?q=${encodeURIComponent(q)}`)
 }
 
-export function fetchFgReady() {
+export function fetchFgReady(params: { category?: string } = {}) {
+  const q = new URLSearchParams()
+  if (params.category) q.set('category', params.category)
+  const qs = q.toString()
   return apiFetch<{
     items: Array<{
       mo_id: number
       mo_no: string
       source_so_id?: number | null
       so_no: string
+      order_category?: string
       material_code: string
       material_name: string
       order_qty: number
@@ -607,15 +798,18 @@ export function fetchFgReady() {
       posted_qty: number
       can_qty: number
     }>
-  }>('/production/fg-receipts/ready')
+  }>(`/production/fg-receipts/ready${qs ? `?${qs}` : ''}`)
 }
 
 export function createFgFromScan(moId: number) {
   return apiFetch<FgDoc>(`/production/fg-receipts/from-scan/${moId}`, { method: 'POST' })
 }
 
-export function fetchFgReceipts() {
-  return apiFetch<{ items: FgDoc[] }>('/production/fg-receipts')
+export function fetchFgReceipts(params: { category?: string } = {}) {
+  const q = new URLSearchParams()
+  if (params.category) q.set('category', params.category)
+  const qs = q.toString()
+  return apiFetch<{ items: FgDoc[] }>(`/production/fg-receipts${qs ? `?${qs}` : ''}`)
 }
 
 export function fetchFgReceipt(id: number) {
@@ -636,164 +830,4 @@ export function reverseFg(id: number) {
 
 export function fetchPmcBoard() {
   return apiFetch<{ items: Array<Record<string, unknown>> }>('/production/pmc-board')
-}
-
-export type BattlefieldPerson = {
-  employee_id: number
-  employee_no: string
-  name: string
-  role: string
-  on_leave: boolean
-  source?: string
-}
-
-export type BattlefieldRepair = {
-  id: number
-  barcode: string
-  fail_station: string
-  purchase_no: string
-  model_code: string
-  status: string
-  remark: string
-  opened_at: string
-}
-
-export type BattlefieldStop = {
-  id: number
-  work_date: string
-  shift: string
-  line_no: string
-  so_no: string
-  mo_no: string
-  reason: string
-  level: string
-  status: string
-  opened_by: string
-  released_by: string
-  opened_at: string
-  released_at: string
-  remark: string
-}
-
-export type BattlefieldOrder = {
-  mo_id: number
-  mo_no: string
-  so_id?: number | null
-  so_no: string
-  customer_code: string
-  material_code: string
-  material_name: string
-  qty: number
-  status: string
-  issued_sets: number
-  unit_price?: number
-  amount?: number
-}
-
-export type BattlefieldLine = {
-  line_no: string
-  line_name: string
-  process: string
-  process_label: string
-  status: 'normal' | 'warn' | 'stopped' | string
-  headcount_plan: number
-  headcount_present: number
-  headcount_leave: number
-  leader: BattlefieldPerson | null
-  people: BattlefieldPerson[]
-  orders: BattlefieldOrder[]
-  order_count: number
-  repair_open: number
-  repairs: BattlefieldRepair[]
-  aoi_fail: number
-  ict_fail: number
-  fail_total: number
-  stop: BattlefieldStop | null
-  remark: string
-  hourly_rate?: number
-  shift_hours?: number
-  labor_cost?: number
-  output_value?: number
-  profit?: number
-  price_missing?: number
-}
-
-export type BattlefieldBoard = {
-  work_date: string
-  shift: string
-  shift_label: string
-  fail_warn_threshold: number
-  economics_note?: string
-  summary: {
-    line_count: number
-    headcount_plan: number
-    headcount_present: number
-    headcount_leave: number
-    stop_count: number
-    warn_count: number
-    no_leader_count: number
-    labor_cost?: number
-    output_value?: number
-    profit?: number
-    price_missing?: number
-  }
-  columns: Array<{
-    process: string
-    process_label: string
-    lines: BattlefieldLine[]
-    labor_cost?: number
-    output_value?: number
-    profit?: number
-  }>
-  lines: BattlefieldLine[]
-  stops: BattlefieldStop[]
-}
-
-export function fetchBattlefield(params: { work_date?: string; shift?: string } = {}) {
-  const q = new URLSearchParams()
-  if (params.work_date) q.set('work_date', params.work_date)
-  if (params.shift) q.set('shift', params.shift)
-  const s = q.toString()
-  return apiFetch<BattlefieldBoard>(`/production/battlefield${s ? `?${s}` : ''}`)
-}
-
-export function saveBattlefieldRoster(body: {
-  work_date?: string
-  shift?: string
-  line_no: string
-  headcount_plan?: number
-  leader_employee_id?: number | null
-  member_ids?: number[]
-  remark?: string
-}) {
-  return apiFetch<BattlefieldBoard>('/production/battlefield/roster', {
-    method: 'PUT',
-    body: JSON.stringify(body),
-  })
-}
-
-export function seedBattlefieldRoster(body: { work_date?: string; shift?: string; line_no?: string }) {
-  return apiFetch<BattlefieldBoard>('/production/battlefield/roster/seed', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  })
-}
-
-export function openBattlefieldStop(body: {
-  work_date?: string
-  shift?: string
-  line_no: string
-  reason: string
-  so_no?: string
-  mo_no?: string
-  remark?: string
-}) {
-  return apiFetch<BattlefieldStop>('/production/battlefield/stops', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  })
-}
-
-export function releaseBattlefieldStop(stopId: number) {
-  return apiFetch<BattlefieldStop>(`/production/battlefield/stops/${stopId}/release`, { method: 'POST' })
 }

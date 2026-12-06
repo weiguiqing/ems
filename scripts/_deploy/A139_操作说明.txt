@@ -1,0 +1,14 @@
+A139 推送工具：为何一直显示 0？
+
+结论：不是推送失败。日志里 skipped / already_pushed = 以前已经推成功过的文件。
+EMS 服务器上今天已有 A139 缓存约 324 个文件（最新约 17:29），数据已进系统。
+成品「Before Burning Test」在订单里看「整测」，不是「ATE」。
+
+机台更新（不影响扫码，只换推送插件）：
+1. 关掉 ATE-EMS-Agent 黑窗口
+2. 解压 A139_ate_agent_*.zip，覆盖机台上原插件目录
+3. （可选）要强制再推今天：先跑 reset_today_state.bat
+4. 再开 run_agent.bat
+5. 看日志：new_upload>0 才是本轮新推；already_pushed 可忽略
+
+部署包：EMS\scripts\_deploy\A139_ate_agent_20261130_1759.zip

@@ -5,10 +5,14 @@
     :total="filtered.length"
     search-placeholder="QA单号/加工单/订单/料号/品名"
     @refresh="load"
-    @search="noop"
+    @search="onSearch"
+    @clear="onClearSearch"
   >
     <template #extra-actions>
       <span class="hint">待判定 {{ summary.pending }} · 已判定 {{ summary.judged }} · 合格可入 {{ summary.passReady }}</span>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
     </template>
 
     <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
@@ -73,35 +77,37 @@
       @row-dblclick="(row: QaDoc) => openDoc(row)"
     >
       <el-table-column type="index" label="#" width="48" />
-      <el-table-column prop="qa_no" label="QA单号" width="150" />
-      <el-table-column prop="mo_no" label="加工单" width="140" />
-      <el-table-column prop="source_so_no" label="销售订单" width="140" show-overflow-tooltip />
-      <el-table-column prop="material_code" label="成品编码" width="140" show-overflow-tooltip />
-      <el-table-column prop="material_name" label="品名" min-width="140" show-overflow-tooltip />
-      <el-table-column prop="qty" label="送检" width="80" align="right" />
-      <el-table-column prop="pass_qty" label="合格" width="80" align="right" />
-      <el-table-column prop="fail_qty" label="不合格" width="88" align="right" />
-      <el-table-column label="状态" width="88" align="center">
+      <el-table-column
+        v-for="col in visibleCols"
+        :key="col.key"
+        :prop="col.prop"
+        :label="col.label"
+        v-bind="colSizeProps(col.key, col.width)"
+        :fixed="colFixed(col.key)"
+        :align="col.align || 'left'"
+        :show-overflow-tooltip="col.tooltip"
+      >
         <template #default="{ row }">
-          <el-tag :type="statusTag(row)" size="small" effect="plain">
+          <el-tag v-if="col.key === 'status'" :type="statusTag(row)" size="small" effect="plain">
             {{ row.status_label || STATUS_LABEL[row.status] || row.status }}
           </el-tag>
+          <template v-else-if="col.key === 'result'">
+            <el-tag v-if="row.status === 'judged'" :type="resultTag(row)" size="small">
+              {{ row.result_label || RESULT_LABEL[row.result] || row.result }}
+            </el-tag>
+            <span v-else class="muted">—</span>
+          </template>
+          <span v-else>{{ col.prop ? row[col.prop as keyof QaDoc] : '' }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="结果" width="96" align="center">
-        <template #default="{ row }">
-          <el-tag v-if="row.status === 'judged'" :type="resultTag(row)" size="small">
-            {{ row.result_label || RESULT_LABEL[row.result] || row.result }}
-          </el-tag>
-          <span v-else class="muted">—</span>
-        </template>
-      </el-table-column>
-      <el-table-column prop="judged_by" label="判定人" width="100" show-overflow-tooltip />
-      <el-table-column label="操作" width="260" fixed="right">
+      <el-table-column v-if="canOps" label="操作" width="320" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" size="small" @click="openDoc(row)">打开</el-button>
           <el-button v-if="row.status === 'draft'" link type="warning" size="small" @click="openJudge(row)">
             判定
+          </el-button>
+          <el-button v-if="(row.status === 'judged') && canUnaudit" link type="danger" size="small" @click="onReverseJudge(row)">
+            反审判定
           </el-button>
           <el-button
             v-if="row.status === 'judged' && Number(row.pass_qty) > 0"
@@ -116,6 +122,18 @@
         </template>
       </el-table-column>
     </el-table>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
 
     <el-drawer
       v-model="drawerOpen"
@@ -262,14 +280,68 @@
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import FlowBacklink from '@/components/FlowBacklink.vue'
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
 import MoFusionDrawer from '@/components/production/MoFusionDrawer.vue'
-import { createFgFromQa, createQaFromMo, fetchQas, judgeQa, type QaDoc } from '@/api/production'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
+import { createFgFromQa, createQaFromMo, fetchQas, judgeQa, reverseQa, type QaDoc } from '@/api/production'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('qc-dashboard')
+
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'qa_no', label: 'QA单号', prop: 'qa_no', width: 150 },
+  { key: 'mo_no', label: '加工单', prop: 'mo_no', width: 140 },
+  { key: 'source_so_no', label: '销售订单', prop: 'source_so_no', width: 140, tooltip: true },
+  { key: 'material_code', label: '成品编码', prop: 'material_code', width: 140, tooltip: true },
+  { key: 'material_name', label: '品名', prop: 'material_name', width: 140, tooltip: true },
+  { key: 'qty', label: '送检', prop: 'qty', width: 80, align: 'right' },
+  { key: 'pass_qty', label: '合格', prop: 'pass_qty', width: 80, align: 'right' },
+  { key: 'fail_qty', label: '不合格', prop: 'fail_qty', width: 88, align: 'right' },
+  { key: 'status', label: '状态', width: 88, align: 'center' },
+  { key: 'result', label: '结果', width: 96, align: 'center' },
+  { key: 'judged_by', label: '判定人', prop: 'judged_by', width: 100, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'production.qa',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const router = useRouter()
 const route = useRoute()
@@ -293,7 +365,11 @@ const RESULT_LABEL: Record<string, string> = {
 const loading = ref(false)
 const saving = ref(false)
 const fgSaving = ref(false)
-const q = ref(String(route.query.q || ''))
+const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromInput } =
+  useSyncedSearchQuery({
+    clearKeys: ['so_id', 'id', 'mo_id', 'create'],
+    seedFromSoId: true,
+  })
 const statusTab = ref('')
 const rows = ref<QaDoc[]>([])
 const drawerOpen = ref(false)
@@ -370,7 +446,6 @@ const canJudge = computed(() => {
   return Number(passQty.value) > 0 || Number(failQty.value) > 0
 })
 
-function noop() {}
 function num(v: unknown) {
   const n = Number(v)
   return Number.isFinite(n) ? n : 0
@@ -450,15 +525,28 @@ function fillBalanceFail() {
   failQty.value = round4(Math.max(0, qty - Number(passQty.value || 0)))
 }
 
-async function load() {
-  loading.value = true
+async function onSearch() {
+  await syncRouteFromInput()
+  await load()
+}
+
+async function onClearSearch() {
+  q.value = ''
+  await syncRouteFromInput()
+  await load()
+}
+
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     rows.value = (await fetchQas()).items || []
     await focusFromQuery()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -525,6 +613,27 @@ async function onJudge() {
   }
 }
 
+async function onReverseJudge(row: QaDoc) {
+  try {
+    await ElMessageBox.confirm(
+      `反审判定 ${row.qa_no}？将回退加工单合格/不合格量。若已生成成品入库须先反审入库。`,
+      '反审判定',
+      { type: 'warning', confirmButtonText: '确认反审', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const updated = await reverseQa(row.id)
+    ElMessage.success('判定已反审')
+    await load()
+    const fresh = rows.value.find((r) => r.id === row.id) || updated
+    if (cur.value?.id === row.id) cur.value = fresh
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '反审失败')
+  }
+}
+
 async function onFg(row: QaDoc) {
   fgSaving.value = true
   try {
@@ -558,8 +667,9 @@ async function onFg(row: QaDoc) {
 
 watch(
   () => [route.query.id, route.query.q, route.query.so_id, route.query.mo_id, route.query.create],
-  ([, qq]) => {
-    if (qq != null) q.value = String(qq || '')
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
     void load()
   },
 )

@@ -1210,7 +1210,7 @@
   function buildRoutePreview(steps) {
     const parts = [];
     if (steps.laser_label) parts.push('镭雕/贴码');
-    if (steps.prep) parts.push('预加工');
+    if (steps.prep) parts.push('成型');
     if (steps.smt) parts.push('SMT-AOI');
     if (steps.pre_oven_aoi) parts.push('炉前AOI');
     if (steps.insert) parts.push('插件');

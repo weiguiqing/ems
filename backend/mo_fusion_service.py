@@ -153,7 +153,7 @@ def fusion_for_mo(db: Session, mo_id: int) -> dict[str, Any]:
                 "step": "做货",
                 "state": "current",
                 "text": f"卡在{stuck}",
-                "path": board.get("path") or "/production/floor",
+                "path": board.get("path") or "/production/stations",
             }
         )
     elif stuck == "可入库" or (issued > 1e-6 and fg + 1e-6 < qty and stuck not in ship_stuck):
@@ -357,6 +357,17 @@ def fusion_for_mo(db: Session, mo_id: int) -> dict[str, Any]:
 
 
 def enrich_stuck_slot(mo: ProductionOrder, label: str, path: str, *, station: str = "") -> dict[str, Any]:
+    # 下达时间：加工单创建时间（指挥台下达即建单）
+    created = getattr(mo, "created_at", None)
+    pmc_released_at = ""
+    if created is not None:
+        try:
+            if hasattr(created, "strftime"):
+                pmc_released_at = created.strftime("%Y-%m-%dT%H:%M:%S")
+            else:
+                pmc_released_at = str(created).replace(" ", "T")[:19]
+        except Exception:
+            pmc_released_at = str(created).replace(" ", "T")[:19]
     return {
         "label": label,
         "path": path,
@@ -366,4 +377,5 @@ def enrich_stuck_slot(mo: ProductionOrder, label: str, path: str, *, station: st
         "fg_qty": float(mo.fg_qty or 0),
         "mo_id": int(mo.id),
         "mo_no": mo.mo_no or "",
+        "pmc_released_at": pmc_released_at,
     }

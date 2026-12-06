@@ -19,6 +19,10 @@ export type Partner = {
   cert_business_url?: string
   cert_org_url?: string
   cert_tax_url?: string
+  /** 同客户最近一单税率；录单默认带出 */
+  default_tax_rate?: number | null
+  /** 后端脱敏：非全量账号看不到联系人/税号/三证等 */
+  detail_restricted?: boolean
 }
 
 export type Warehouse = {
@@ -106,7 +110,7 @@ export function fetchCustomer(id: number) {
   return apiFetch<Partner>(`/master/customers/${id}`)
 }
 
-/** 客户代码精确匹配，带出名称 */
+/** 客户代码匹配（支持 061→A061），带出名称与默认税率 */
 export function fetchCustomerByCode(code: string) {
   const q = new URLSearchParams({ code: code.trim() })
   return apiFetch<Partner>(`/master/customers/by-code?${q}`)
@@ -260,6 +264,12 @@ export type StockProductIssueRow = {
   confirmed_at?: string | null
 }
 
+/** 货品编号匹配（支持 14062498→B14062498），带出名称/规格/单位 */
+export function fetchStockProductByCode(code: string) {
+  const q = new URLSearchParams({ code: code.trim() })
+  return apiFetch<StockProduct>(`/master/stock-products/by-code?${q}`)
+}
+
 export function fetchStockProductIssues(code: string, limit = 100) {
   return apiFetch<{
     material_code: string
@@ -268,6 +278,37 @@ export function fetchStockProductIssues(code: string, limit = 100) {
     owners?: Array<{ owner: string; owner_label: string; qty: number }>
     items: StockProductIssueRow[]
   }>(`/master/stock-products/by-code/${encodeURIComponent(code)}/issues?limit=${limit}`)
+}
+
+export type StockProductLockRow = {
+  lock_id: number
+  lock_no: string
+  so_id?: number | null
+  so_no: string
+  mo_no: string
+  mo_nos?: string[]
+  owner: string
+  qty: number
+  process?: string
+  kit_status?: string
+  kit_status_label?: string
+  locked_by?: string
+  locked_at?: string
+  remark?: string
+}
+
+/** 料号当前锁料占用（销售单/加工单/锁料单） */
+export function fetchStockProductLocks(code: string) {
+  return apiFetch<{
+    material_code: string
+    stock_qty: number
+    locked_qty: number
+    hold_qty: number
+    orphan_locked_qty: number
+    hint?: string
+    total: number
+    items: StockProductLockRow[]
+  }>(`/master/stock-products/by-code/${encodeURIComponent(code)}/locks`)
 }
 
 export function saveStockProduct(body: Omit<StockProduct, 'id'> & { id?: number }) {

@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from models import ProductionSchedule
-from schemas import ScheduleImportOrderIn, ScheduleIn, ScheduleOut, ScheduleReorderIn
+from schemas import ScheduleDayQtyIn, ScheduleImportOrderIn, ScheduleIn, ScheduleOut, ScheduleReorderIn
 from scheduling_service import (
     MATERIAL_STATUS_LABELS,
     SCHEDULE_STATUS_LABELS,
@@ -15,6 +15,7 @@ from scheduling_service import (
     reorder_schedules,
     refresh_material_status,
     schedule_to_dict,
+    set_day_qty,
     update_schedule,
 )
 from system_auth import AuthPrincipal, require_system_auth
@@ -131,3 +132,26 @@ def refresh_all_kitting(
         row.material_status = refresh_material_status(db, row)
     db.commit()
     return {"message": f"已刷新 {len(rows)} 行备料状态"}
+
+
+@router.put("/{schedule_id}/day-qty", response_model=ScheduleOut)
+def edit_day_qty(
+    schedule_id: int,
+    body: ScheduleDayQtyIn,
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    """对齐 Excel：改某一日产量格。"""
+    _require_planner(principal)
+    try:
+        row = set_day_qty(
+            db,
+            schedule_id,
+            body.day,
+            body.qty,
+            principal.display_name or principal.username,
+        )
+        db.commit()
+        return _serialize(row, db)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

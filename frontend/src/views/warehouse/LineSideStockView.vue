@@ -10,8 +10,7 @@
         <el-radio-button value="stock">结存明细</el-radio-button>
         <el-radio-button value="receive">线边领料</el-radio-button>
       </el-radio-group>
-      <el-radio-group v-model="bin" size="small" style="margin-left: 12px" @change="onBinChange">
-        <el-radio-button value="">全部工序</el-radio-button>
+      <el-radio-group v-model="bin" size="small" class="ls-bin" @change="onBinChange">
         <el-radio-button v-for="b in bins" :key="b.code" :value="b.code">{{
           b.process_label || b.name
         }}</el-radio-button>
@@ -21,20 +20,17 @@
         clearable
         size="small"
         class="ls-search"
-        :placeholder="
-          mode === 'stock' ? '物料编码 / 名称 / 客户 / 订单 / 成品' : '单号 / 工单 / 料号 / 客户'
-        "
+        :placeholder="mode === 'stock' ? '料号 / 名称 / 成品' : '单号 / 工单 / 料号'"
         @keyup.enter="load"
         @clear="load"
       />
-      <el-button size="small" type="primary" plain @click="load">查询</el-button>
       <template v-if="mode === 'stock'">
         <el-input
           v-model="customerCode"
           clearable
           size="small"
           placeholder="客户码"
-          style="width: 120px"
+          style="width: 110px"
           @keyup.enter="load"
           @clear="load"
         />
@@ -43,27 +39,21 @@
           clearable
           size="small"
           placeholder="订单号"
-          style="width: 150px"
+          style="width: 140px"
           @keyup.enter="load"
           @clear="load"
         />
       </template>
-      <el-radio-group
-        v-else
-        v-model="recvFilter"
-        size="small"
-        @change="noop"
-      >
+      <el-radio-group v-else v-model="recvFilter" size="small" @change="noop">
         <el-radio-button value="pending">待领出</el-radio-button>
         <el-radio-button value="done">已领出</el-radio-button>
         <el-radio-button value="all">全部</el-radio-button>
       </el-radio-group>
+      <el-button size="small" type="primary" plain @click="load">查询</el-button>
     </template>
     <template #extra-actions>
-      <span v-if="mode === 'stock'" class="hint">按 SMT / DIP / 组装分仓，每个工序再按客户、订单分开管理结存。</span>
-      <span v-else class="hint">
-        仓库调入线边后点「确认领出」：按本单计划与实发取小扣线边。超发留线边；分批欠发只领本批已调入，剩余等下批调拨后再领。
-      </span>
+      <span v-if="mode === 'stock'" class="hint">{{ binLabel(bin) }} · {{ rows.length }} 行</span>
+      <span v-else class="hint">调入后点「确认领出」；超发留线边，欠发等下批</span>
       <template v-if="mode === 'stock'">
         <el-button size="small" :loading="exporting" :disabled="!rows.length" @click="exportCurrent">
           导出当前
@@ -84,7 +74,7 @@
       </template>
     </template>
 
-    <!-- 结存 -->
+    <!-- 结存：空态用表 empty-text，避免被 height:100% 挡住 -->
     <el-table
       v-if="mode === 'stock'"
       v-loading="loading"
@@ -94,6 +84,7 @@
       size="small"
       height="100%"
       :span-method="spanMethod"
+      empty-text="本仓暂无结存。发料入线边后按工序×客户×订单分仓显示。"
     >
       <el-table-column prop="process_label" label="工序" width="80" />
       <el-table-column prop="customer_code" label="客户" width="100" show-overflow-tooltip>
@@ -111,10 +102,6 @@
       <el-table-column prop="unit" label="单位" width="70" />
       <el-table-column prop="qty" label="结存" width="100" align="right" />
     </el-table>
-    <el-empty
-      v-if="mode === 'stock' && !loading && !rows.length"
-      description="线边仓暂无结存。发料计划审核后扫码发出，物料会调入对应工序×客户×订单线边仓。"
-    />
 
     <!-- 线边领料 -->
     <el-table
@@ -128,6 +115,7 @@
       highlight-current-row
       row-key="id"
       :expand-row-keys="expandedKeys"
+      empty-text="暂无待领出调拨单；仓库调入线边后会出现在这里"
       @expand-change="onExpandChange"
     >
       <el-table-column type="expand" width="46">
@@ -192,7 +180,7 @@
       <el-table-column label="领出时间" width="160">
         <template #default="{ row }">{{ fmtTime(row.dept_received_at) }}</template>
       </el-table-column>
-      <el-table-column label="操作" width="200" fixed="right">
+      <el-table-column v-if="canOps" label="操作" width="200" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" size="small" @click="toggleExpand(row)">明细</el-button>
           <el-button
@@ -218,18 +206,11 @@
         </template>
       </el-table-column>
     </el-table>
-    <el-empty
-      v-if="mode === 'receive' && !loading && !recvFiltered.length"
-      :description="
-        recvFilter === 'pending'
-          ? '暂无待领出的调拨单。仓库扫码调入线边后会出现在这里。'
-          : '没有符合条件的单据'
-      "
-    />
   </KgwListPage>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { TableColumnCtx } from 'element-plus'
@@ -247,6 +228,8 @@ import { fmtDateTimeLocal } from '@/utils/format'
 import { usePageReload } from '@/composables/usePageReload'
 import { usePerms } from '@/composables/usePerms'
 import { useRoute, useRouter } from 'vue-router'
+const { canOps } = usePagePerms('stock-lineside')
+
 
 type LineSideRow = {
   id: number
@@ -280,7 +263,8 @@ const loading = ref(false)
 const exporting = ref(false)
 const actingId = ref(0)
 const q = ref('')
-const bin = ref(normalizeBin(String(route.query.bin || '')))
+// 默认进 SMT 单仓；URL ?bin= 可指定 DIP/ASSY
+const bin = ref(normalizeBin(String(route.query.bin || '')) || 'LS-SMT')
 const customerCode = ref(String(route.query.customer_code || route.query.customer || ''))
 const soNo = ref(String(route.query.so_no || ''))
 const bins = ref<Array<{ code: string; name: string; process_label?: string }>>([
@@ -348,6 +332,7 @@ function normalizeBin(raw: string) {
   if (u === 'DIP' || u === 'LS-DIP') return 'LS-DIP'
   if (u === 'ASSY' || u === 'LS-ASSY' || u.includes('组装')) return 'LS-ASSY'
   if (['LS-SMT', 'LS-DIP', 'LS-ASSY'].includes(u)) return u
+  // 空/未知：由调用方回落默认 SMT，不再提供「全部工序」
   return ''
 }
 
@@ -508,7 +493,8 @@ async function onExportBin(cmd: string) {
 }
 
 const groupedRows = computed(() => {
-  const list = [...rows.value]
+  // 浅拷贝行对象再写 span，避免在 computed 里 mutate 源 rows
+  const list = rows.value.map((r) => ({ ...r, _procSpan: 1, _custSpan: 1, _soSpan: 1 }))
   let i = 0
   while (i < list.length) {
     const a = list[i]
@@ -586,7 +572,8 @@ async function loadStock() {
 }
 
 async function loadReceive() {
-  const res = await fetchMaterialDocs({})
+  // 线边领料需要已入线边（confirmed）单据
+  const res = await fetchMaterialDocs({ include_confirmed: true })
   recvDocs.value = (res.items || []).map((r) => ({
     ...r,
     dept_received: !!(r.dept_received || r.dept_received_at),
@@ -672,8 +659,9 @@ watch(
   () => {
     const tab = String(route.query.tab || '').toLowerCase()
     if (tab === 'receive' || route.query.doc_id) mode.value = 'receive'
+    else if (tab === 'stock') mode.value = 'stock'
     const fromGroup = groupToBin(String(route.query.group || ''))
-    bin.value = normalizeBin(String(route.query.bin || fromGroup || bin.value))
+    bin.value = normalizeBin(String(route.query.bin || fromGroup || '')) || 'LS-SMT'
     void load()
   },
 )
@@ -687,9 +675,12 @@ usePageReload(load)
   color: var(--el-text-color-secondary);
   margin-right: 8px;
 }
-.ls-search {
-  width: 360px;
+.ls-bin {
   margin-left: 12px;
+}
+.ls-search {
+  width: 220px;
+  margin-left: 8px;
 }
 .expand {
   padding: 8px 12px 12px 40px;

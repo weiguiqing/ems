@@ -343,8 +343,12 @@ def evaluate_kitting_line(
     excel_in_qty: Optional[float] = None,
     excel_demand_qty: Optional[float] = None,
 ) -> dict[str, object]:
+    """齐套判定只认系统 qty（own_stock）；excel_* 参数保留兼容，不参与结论。"""
     required = float(required or 0)
     own_stock = float(own_stock or 0)
+    # 显式丢弃：Excel 列仅对账展示，禁止参与欠数/状态
+    _ = excel_in_qty
+    _ = excel_demand_qty
     sub_stocks = [
         float(s.get("stock_qty", s.get("available_qty")) or 0)
         for s in (substitutes or [])
@@ -352,8 +356,6 @@ def evaluate_kitting_line(
     best_sub = max(sub_stocks) if sub_stocks else 0.0
 
     owe = max(-own_stock, 0.0)
-    if excel_in_qty is not None and excel_demand_qty is not None:
-        owe = max(float(excel_demand_qty) - float(excel_in_qty), 0.0)
 
     main_gap = max(required - own_stock, 0.0)
 

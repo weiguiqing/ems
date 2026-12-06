@@ -80,6 +80,7 @@ export async function exportInboundDetailBlob(
 
 export async function submitScan(lineKey: string, barcode: string, operator: string) {
   return apiFetch<ScanResult>('/packing/scan', {
+    timeoutMs: 45000,
     method: 'POST',
     body: JSON.stringify({ line_key: lineKey, barcode, operator }),
   })
@@ -94,6 +95,7 @@ export interface ShipInput {
   logistics?: string
   remark?: string
   operator?: string
+  ship_plan_id?: number
 }
 
 export async function confirmShipment(payload: ShipInput) {
@@ -125,6 +127,7 @@ export interface ShipMultiInput {
   logistics?: string
   remark?: string
   operator?: string
+  ship_plan_id?: number
   lines: ShipMultiLineInput[]
 }
 
@@ -291,10 +294,34 @@ export interface ShipApproveResult {
   total_qty: number
   approver: string
   message: string
+  slip_id?: number | null
+  slip_no?: string
 }
 
 export async function approveShipment(payload: ShipApproveInput) {
   return apiFetch<ShipApproveResult>('/packing/ship/approve', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function approveMergeShipments(shipmentIds: number[]) {
+  return apiFetch<ShipApproveResult>('/packing/ship/approve-merge', {
+    method: 'POST',
+    body: JSON.stringify({ shipment_ids: shipmentIds }),
+  })
+}
+
+export interface ShipApproveReverseResult {
+  reversed_count: number
+  shipment_ids: number[]
+  total_qty: number
+  operator: string
+  message: string
+}
+
+export async function reverseApproveShipment(payload: ShipApproveInput) {
+  return apiFetch<ShipApproveReverseResult>('/packing/ship/approve/reverse', {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -368,10 +395,62 @@ export async function fetchPackingOrder(lineKey: string) {
   return apiFetch<{
     line_key: string
     purchase_no: string
+    workorder_no?: string | null
     batch_pur_qty: number
     pending_ship_qty: number
     shipped_local_qty: number
+    product_goods_no?: string
+    product_goods_name?: string
+    customer_name?: string
   }>(`/packing/order/${encodeURIComponent(lineKey)}`)
+}
+
+export interface PackingSearchOrder {
+  line_key: string
+  purchase_no: string
+  workorder_no?: string | null
+  customer_name?: string | null
+  product_goods_no?: string | null
+  product_goods_name?: string | null
+  batch_pur_qty?: number
+  pending_ship_qty?: number
+}
+
+export async function searchPackingOrders(
+  keyword: string,
+  limit = 20,
+  category?: string,
+) {
+  const qs = new URLSearchParams()
+  if (keyword.trim()) qs.set('keyword', keyword.trim())
+  qs.set('limit', String(limit))
+  const cat = (category || '').trim()
+  if (cat) qs.set('category', cat)
+  return apiFetch<PackingSearchOrder[]>(`/packing/search?${qs.toString()}`)
+}
+
+export async function fetchBoxTrace(boxNo: string, category?: string) {
+  const qs = new URLSearchParams()
+  const cat = (category || '').trim()
+  if (cat) qs.set('category', cat)
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return apiFetch<{
+    box_no: string
+    qty: number
+    qty_target?: number
+    barcode_count: number
+    pack_status?: string
+    pack_status_label?: string
+    status_label?: string
+    purchase_no: string
+    goods_no: string
+    goods_name: string
+    customer_name?: string
+    ship_date?: string
+    created_at?: string
+    order_category?: string
+    barcodes: Array<{ barcode: string; scanned_at?: string; operator?: string; status?: string }>
+  }>(`/packing/box/${encodeURIComponent(boxNo)}${suffix}`)
 }
 
 export async function fetchPackBoxRecords(opts?: {
@@ -392,7 +471,11 @@ export async function fetchPackBoxRecords(opts?: {
   }>(`/packing/boxes?${qs.toString()}`)
 }
 
-export async function lookupPackBox(q: string) {
+export async function lookupPackBox(q: string, category?: string) {
+  const qs = new URLSearchParams()
+  qs.set('q', q)
+  const cat = (category || '').trim()
+  if (cat) qs.set('category', cat)
   return apiFetch<{
     box_no: string
     qty: number
@@ -403,7 +486,8 @@ export async function lookupPackBox(q: string) {
     goods_no: string
     goods_name: string
     matched_barcode: string
-  }>(`/packing/box-lookup?q=${encodeURIComponent(q)}`)
+    order_category?: string
+  }>(`/packing/box-lookup?${qs.toString()}`)
 }
 
 export async function fetchPackBoxCurrent(lineKey: string) {
@@ -416,6 +500,20 @@ export async function openPackBox(lineKey: string, qtyTarget: number) {
   return apiFetch<PackBoxInfo>('/packing/box/open', {
     method: 'POST',
     body: JSON.stringify({ line_key: lineKey, qty_target: qtyTarget }),
+  })
+}
+
+export async function setPackBoxQtyTarget(boxId: number, qtyTarget: number) {
+  return apiFetch<PackBoxInfo>('/packing/box/set-target', {
+    method: 'POST',
+    body: JSON.stringify({ box_id: boxId, qty_target: qtyTarget }),
+  })
+}
+
+export async function cancelEmptyPackBox(boxId: number) {
+  return apiFetch<{ id: number; box_no: string; qty: number }>('/packing/box/cancel-empty', {
+    method: 'POST',
+    body: JSON.stringify({ box_id: boxId }),
   })
 }
 
@@ -466,10 +564,218 @@ export function isBoxLabelPrinted(row?: { printed?: boolean; label_printed_at?: 
   return !!(row?.printed || row?.label_printed_at)
 }
 
+const BOX_LABEL_PRINT_V = '7'
+const BOX_LABEL_FRAME_ID = 'ems-box-label-print-frame'
+const LOCAL_LABEL_AGENT = 'http://127.0.0.1:18999'
+const LABEL_STATION_KEY = 'ems_label_station_id'
+const AUTH_USER_KEY = 'ems_current_user'
+
+/** 工位号只认登录账号；误填「姓名 (账号)」时取括号内账号。 */
+function normalizeStationId(raw: string): string {
+  let s = (raw || '').trim()
+  if (!s) return ''
+  const m = s.match(/\(([^()]*)\)\s*$/)
+  if (m && m[1].trim()) s = m[1].trim()
+  return s.slice(0, 64)
+}
+
+/** 从当前登录账号取工位号（两台电脑用不同账号登录即分开出标签）。 */
+function stationIdFromLogin(): string {
+  try {
+    const raw = localStorage.getItem(AUTH_USER_KEY) || ''
+    const u = raw ? JSON.parse(raw) : null
+    return normalizeStationId(String(u?.username || ''))
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 打印工位号 = 当前登录账号。
+ * 装箱助手 local_station_id.txt 必须写成同一个账号名。
+ * 仅当本地显式覆盖时才用 LABEL_STATION_KEY（一般不用）。
+ */
+export function getLabelStationId(): string {
+  const override = normalizeStationId(localStorage.getItem(LABEL_STATION_KEY) || '')
+  if (override) return override
+  return stationIdFromLogin()
+}
+
+export function setLabelStationId(name: string): string {
+  const id = normalizeStationId(name)
+  if (!id) {
+    localStorage.removeItem(LABEL_STATION_KEY)
+    return getLabelStationId()
+  }
+  localStorage.setItem(LABEL_STATION_KEY, id)
+  return id
+}
+
+/** 清除手动覆盖，恢复按登录账号。 */
+export function clearLabelStationOverride(): void {
+  localStorage.removeItem(LABEL_STATION_KEY)
+}
+
+export function boxLabelPrintUrl(boxNo: string, opts?: { autoprint?: boolean }) {
+  const no = (boxNo || '').trim()
+  const q = new URLSearchParams()
+  q.set('box_no', no)
+  q.set('v', BOX_LABEL_PRINT_V)
+  if (opts?.autoprint) q.set('autoprint', '1')
+  return `/static/ship_label.html?${q.toString()}`
+}
+
 export function openBoxLabelPrint(boxNo: string) {
   const no = (boxNo || '').trim()
   if (!no) return
-  window.open(`/static/ship_label.html?box_no=${encodeURIComponent(no)}`, '_blank')
+  // 手动打印：打开预览页
+  window.open(boxLabelPrintUrl(no), '_blank')
+}
+
+function abortAfter(ms: number): AbortSignal {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(ms)
+  }
+  const c = new AbortController()
+  window.setTimeout(() => c.abort(), ms)
+  return c.signal
+}
+
+async function enqueueServerLabelPrint(boxNo: string): Promise<boolean> {
+  const token = localStorage.getItem('ems_auth_token') || ''
+  const stationId = getLabelStationId()
+  try {
+    const res = await fetch(`/api/packing/box-label/${encodeURIComponent(boxNo)}/queue-print`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'X-Auth-Token': token } : {}),
+      },
+      body: JSON.stringify({ station_id: stationId }),
+      signal: abortAfter(8000),
+    })
+    if (!res.ok) return false
+    const data = await res.json().catch(() => ({}))
+    return !!(data && data.ok)
+  } catch {
+    return false
+  }
+}
+
+async function cancelServerLabelPrint(boxNo: string, detail = 'local_printed'): Promise<void> {
+  const token = localStorage.getItem('ems_auth_token') || ''
+  try {
+    await fetch(`/api/packing/box-label/${encodeURIComponent(boxNo)}/queue-cancel`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'X-Auth-Token': token } : {}),
+      },
+      body: JSON.stringify({ detail }),
+      signal: abortAfter(5000),
+    })
+  } catch {
+    /* ignore */
+  }
+}
+
+async function tryLocalSilentPrint(boxNo: string): Promise<boolean> {
+  const token = localStorage.getItem('ems_auth_token') || ''
+  try {
+    const health = await fetch(`${LOCAL_LABEL_AGENT}/health`, {
+      method: 'GET',
+      signal: abortAfter(1200),
+      // @ts-expect-error Chromium Local Network Access
+      targetAddressSpace: 'loopback',
+    })
+    if (!health.ok) return false
+    const res = await fetch(`${LOCAL_LABEL_AGENT}/print`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'X-Auth-Token': token } : {}),
+      },
+      body: JSON.stringify({ box_no: boxNo, token }),
+      signal: abortAfter(8000),
+      // @ts-expect-error Chromium Local Network Access
+      targetAddressSpace: 'loopback',
+    })
+    if (!res.ok) return false
+    const data = await res.json().catch(() => ({}))
+    return !!(data && data.ok)
+  } catch {
+    return false
+  }
+}
+
+function browserPrintFallback(boxNo: string, timeoutMs: number): Promise<void> {
+  const no = boxNo
+  return new Promise((resolve) => {
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      window.removeEventListener('message', onMsg)
+      window.clearTimeout(timer)
+      resolve()
+    }
+    const onMsg = (e: MessageEvent) => {
+      const t = e?.data?.type
+      const bn = String(e?.data?.box_no || '')
+      if (bn !== no) return
+      if (t === 'ems-box-label-printed' || t === 'ems-box-label-print-done') done()
+    }
+    window.addEventListener('message', onMsg)
+    const timer = window.setTimeout(done, timeoutMs)
+    // 专用小窗比 iframe 更容易被打印机驱动接手；若 Chrome 开了 kiosk-printing 会直接出纸
+    const w = window.open(
+      `${boxLabelPrintUrl(no, { autoprint: true })}&t=${Date.now()}`,
+      'ems_box_label_print',
+      'popup=yes,width=420,height=480,left=60,top=60',
+    )
+    if (!w) {
+      let iframe = document.getElementById(BOX_LABEL_FRAME_ID) as HTMLIFrameElement | null
+      if (!iframe) {
+        iframe = document.createElement('iframe')
+        iframe.id = BOX_LABEL_FRAME_ID
+        iframe.setAttribute('title', 'box-label-print')
+        iframe.style.cssText =
+          'position:fixed;left:-10000px;top:0;width:360px;height:420px;border:0;opacity:0;pointer-events:none;z-index:-1;'
+        document.body.appendChild(iframe)
+      }
+      iframe.src = `${boxLabelPrintUrl(no, { autoprint: true })}&t=${Date.now()}`
+    }
+  })
+}
+
+/**
+ * 满箱自动打印（尽快返回，避免卡住扫码页导致「请求超时」）：
+ * 1) 入队给同工位装箱助手
+ * 2) 试本机 18999（短超时）
+ * 3) 已入队则交给助手，不再长时间等待；未入队才浏览器出纸
+ */
+export async function printBoxLabelDirect(boxNo: string, opts?: { timeoutMs?: number }): Promise<void> {
+  const no = (boxNo || '').trim()
+  if (!no) return
+  const timeoutMs = Math.max(3000, Math.min(12000, Number(opts?.timeoutMs || 8000)))
+  const queued = await enqueueServerLabelPrint(no)
+  if (await tryLocalSilentPrint(no)) {
+    await cancelServerLabelPrint(no, 'local_18999_printed')
+    try {
+      const token = localStorage.getItem('ems_auth_token') || ''
+      await fetch(`/api/packing/box-label/${encodeURIComponent(no)}/printed`, {
+        method: 'POST',
+        headers: token ? { 'X-Auth-Token': token } : {},
+        signal: abortAfter(5000),
+      })
+    } catch {
+      /* ignore */
+    }
+    return
+  }
+  // 助手在跑且工位正确时 1～2 秒内会出纸；这里不阻塞扫码
+  if (queued) return
+  await browserPrintFallback(no, timeoutMs)
 }
 
 export function onBoxLabelPrinted(handler: (boxNo: string) => void) {

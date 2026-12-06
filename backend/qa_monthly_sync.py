@@ -946,7 +946,7 @@ def type_report_summary(
                 {"key": "judge", "label": "判定"},
                 {"key": "defect_desc", "label": "不良"},
             ],
-            "detail_path": "/quality/lot-inspect",
+            "detail_path": "/quality/lot-inspect?report_type=4",
         }
 
     if t == 7:
@@ -1032,7 +1032,7 @@ def type_report_summary(
                 {"key": "defect_qty", "label": "不良"},
                 {"key": "judge", "label": "判定"},
             ],
-            "detail_path": "/quality/lot-inspect",
+            "detail_path": "/quality/lot-inspect?report_type=7",
         }
 
     if t == 8:
@@ -1180,7 +1180,8 @@ def type_report_summary(
                 {"key": "dept", "label": "责任"},
                 {"key": "reporter", "label": "提报/IPQC"},
             ],
-            "detail_path": "/quality/events",
+            # 尚无独立事件明细页；样例已在本页，避免跳到 /quality/events→sync 丢类型
+            "detail_path": "",
         }
 
     # 未解析类型：仅文件状态
@@ -1507,6 +1508,7 @@ def list_repairs(
 def list_lot_inspects(
     db: Session,
     *,
+    report_type: int = 4,
     year_month: str = "",
     customer_code: str = "",
     judge: str = "",
@@ -1515,7 +1517,10 @@ def list_lot_inspects(
     limit: int = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
-    q = db.query(QaLotInspectRecord).filter(QaLotInspectRecord.report_type == 4)
+    rtype = int(report_type or 4)
+    if rtype not in (4, 7):
+        rtype = 4
+    q = db.query(QaLotInspectRecord).filter(QaLotInspectRecord.report_type == rtype)
     if year_month:
         q = q.filter(QaLotInspectRecord.year_month == year_month)
     if customer_code:

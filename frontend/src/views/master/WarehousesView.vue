@@ -3,10 +3,15 @@
     :loading="loading"
     :total="rows.length"
     :show-search="false"
-    show-add
+    :show-add="canAdd"
     @add="openEdit()"
     @refresh="load"
   >
+    <template #extra-actions>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
+    </template>
     <template #filters>
       <div class="wh-policy">
         <div><b>自购通用料</b>：共用原料仓（RAW），不必按客户分仓</div>
@@ -26,24 +31,46 @@
       @row-dblclick="(row) => openEdit(row)"
     >
       <el-table-column type="index" label="#" width="48" />
-      <el-table-column prop="code" label="仓库编码" width="140" />
-      <el-table-column prop="name" label="仓库名称" min-width="180" />
-      <el-table-column prop="wh_type" label="类型" width="100" />
-      <el-table-column prop="sort_no" label="排序" width="70" align="right" />
-      <el-table-column prop="remark" label="备注" min-width="160" show-overflow-tooltip />
-      <el-table-column label="状态" width="70" align="center">
+      <el-table-column
+        v-for="col in visibleCols"
+        :key="col.key"
+        :prop="col.prop"
+        :label="col.label"
+        v-bind="colSizeProps(col.key, col.width)"
+        :fixed="colFixed(col.key)"
+        :align="col.align || 'left'"
+        :show-overflow-tooltip="col.tooltip"
+      >
         <template #default="{ row }">
-          <el-tag :type="row.is_active ? 'success' : 'info'" size="small" effect="plain">
+          <el-tag
+            v-if="col.key === 'is_active'"
+            :type="row.is_active ? 'success' : 'info'"
+            size="small"
+            effect="plain"
+          >
             {{ row.is_active ? '启用' : '停用' }}
           </el-tag>
+          <span v-else>{{ col.prop ? row[col.prop as keyof Warehouse] : '' }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="90" fixed="right">
+      <el-table-column v-if="canOps" label="操作" width="90" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" size="small" @click="openEdit(row)">修改</el-button>
+          <el-button v-if="canEdit" link type="primary" size="small" @click="openEdit(row)">修改</el-button>
         </template>
       </el-table-column>
     </el-table>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
 
     <el-dialog v-model="editOpen" :title="form.id ? '修改仓库' : '新增仓库'" width="480px" destroy-on-close>
       <el-form label-width="88px" size="small">
@@ -79,11 +106,59 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useTableLayout } from '@/composables/useTableLayout'
+import { usePagePerms } from '@/composables/usePagePerms'
 import { ElMessage } from 'element-plus'
+
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { fetchWarehouses, saveWarehouse, type Warehouse } from '@/api/master'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('stock-wh')
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'code', label: '仓库编码', prop: 'code', width: 140 },
+  { key: 'name', label: '仓库名称', prop: 'name', width: 180 },
+  { key: 'wh_type', label: '类型', prop: 'wh_type', width: 100 },
+  { key: 'sort_no', label: '排序', prop: 'sort_no', width: 70, align: 'right' },
+  { key: 'remark', label: '备注', prop: 'remark', width: 160, tooltip: true },
+  { key: 'is_active', label: '状态', width: 70, align: 'center' },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'master.warehouses',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const loading = ref(false)
 const saving = ref(false)
@@ -98,15 +173,16 @@ const form = reactive({
   is_active: true,
   sort_no: 0 })
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const res = await fetchWarehouses(false)
     rows.value = res.items || []
   } catch (e: any) {
     ElMessage.error(e?.message || '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 

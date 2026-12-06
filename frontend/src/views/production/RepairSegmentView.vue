@@ -14,7 +14,7 @@ import { useRoute } from 'vue-router'
 import RepairDeskPanel from '@/components/production/RepairDeskPanel.vue'
 
 const props = defineProps<{
-  /** smt | dip | assy */
+  /** smt | dip | test | assy */
   segment: string
 }>()
 

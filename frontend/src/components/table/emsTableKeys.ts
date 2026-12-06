@@ -10,3 +10,17 @@ export type EmsTableServerFilterPayload = {
 export type EmsTableServerFilterFn = (
   payload: EmsTableServerFilterPayload,
 ) => boolean | void
+
+/** 表头冻结：由 useTableLayout provide，表头小窗点「冻结到此列」 */
+export const EMS_TABLE_LAYOUT_FREEZE = 'emsTableLayoutFreeze'
+
+export type EmsTableLayoutFreezeApi = {
+  /** prop / 列标题 → 布局列 key；不支持则 null */
+  resolveKey: (prop: string, label?: string) => string | null
+  /** 冻到该主列（含左侧）；成功 true */
+  freezeUpTo: (key: string) => boolean
+  unfreezeAll: () => void
+  hasFrozen: () => boolean
+  /** 当前冻结边界是否正好是该列 */
+  isFrozenBoundary: (key: string) => boolean
+}

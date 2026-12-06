@@ -14,19 +14,59 @@ DEFAULT_DB_PATH = Path(r"D:\EMS-collector\aoi_ingest.db")
 
 def collector_cfg() -> dict[str, Any]:
     cfg = load_config().get("aoi_collector") or {}
+    post_machines = cfg.get("post_oven_machines") or []
+    post_ips = cfg.get("post_oven_client_ips") or []
+    exclude_sites = cfg.get("post_oven_exclude_site_prefixes") or [
+        "SMT-AOI",
+        "HZJLC/SMT-AOI",
+    ]
+    profiles = cfg.get("machine_profiles") or []
+    if not isinstance(post_machines, list):
+        post_machines = [str(post_machines)]
+    if not isinstance(post_ips, list):
+        post_ips = [str(post_ips)]
+    if not isinstance(exclude_sites, list):
+        exclude_sites = [str(exclude_sites)]
+    if not isinstance(profiles, list):
+        profiles = []
     return {
         "enabled": bool(cfg.get("enabled", True)),
         "db_path": (cfg.get("db_path") or str(DEFAULT_DB_PATH)).strip(),
-        "forward_base": (
-            cfg.get("forward_base") or "http://192.168.110.200:8080/swiftmom/api"
-        ).rstrip("/"),
-        "forward_enabled": bool(cfg.get("forward_enabled", True)),
-        # 默认异步转发：先回终端，再后台推 SwiftMOM，避免堵死采集/业务线程
+        "forward_base": (cfg.get("forward_base") or "").rstrip("/"),
+        # 默认关闭：不外发，只进本厂 EMS
+        "forward_enabled": bool(cfg.get("forward_enabled", False)),
         "forward_async": bool(cfg.get("forward_async", True)),
-        "pilot_site": (cfg.get("pilot_site") or "HZJLC/SMT-AOI-L04").strip(),
-        "pilot_line": (cfg.get("pilot_line") or "HZJLC/SMT-L04").strip(),
-        "pilot_machine": (cfg.get("pilot_machine") or "B002").strip(),
+        # 不再默认智硕站位；空则留给 machine_profiles / 报文原值
+        "pilot_site": (cfg.get("pilot_site") or "").strip(),
+        "pilot_line": (cfg.get("pilot_line") or "").strip(),
+        "pilot_machine": (cfg.get("pilot_machine") or "").strip(),
         "forward_timeout_sec": float(cfg.get("forward_timeout_sec") or 15),
+        # DIP 炉后 AOI 推送：仅按来源 IP（173）/显式机台映射到后焊；SMT 站位一律排除
+        "post_oven_machines": {
+            str(x).strip().upper() for x in post_machines if str(x).strip()
+        },
+        "post_oven_client_ips": {
+            str(x).strip() for x in post_ips if str(x).strip()
+        },
+        "post_oven_exclude_site_prefixes": [
+            str(x).strip().upper() for x in exclude_sites if str(x).strip()
+        ],
+        # pass：仅合格记后焊；all：凡有条码都记（不推荐）
+        "post_oven_credit_on": (cfg.get("post_oven_credit_on") or "all").strip().lower()
+        or "all",
+        "machine_profiles": [
+            p for p in profiles if isinstance(p, dict)
+        ],
+        # 本地 MES：登录/拼版/过站由 EMS 处理
+        "local_mes_enabled": bool(cfg.get("local_mes_enabled", True)),
+        "local_mes_accept_ems_users": bool(cfg.get("local_mes_accept_ems_users", True)),
+        "local_mes_users": cfg.get("local_mes_users")
+        if isinstance(cfg.get("local_mes_users"), list)
+        else [],
+        "local_mes_company": (cfg.get("local_mes_company") or "EMS").strip() or "EMS",
+        "local_mes_org": (cfg.get("local_mes_org") or "景立创").strip() or "景立创",
+        # DIP 炉后上传是否仍转发原 MES（默认否）
+        "post_oven_forward_enabled": bool(cfg.get("post_oven_forward_enabled", False)),
     }
 
 

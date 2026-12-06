@@ -21,8 +21,8 @@
           highlight-current-row
           @current-change="onPick"
         >
-          <el-table-column prop="username" label="账号" width="110" />
-          <el-table-column prop="display_name" label="姓名" width="100" show-overflow-tooltip />
+          <el-table-column prop="username" label="账号" min-width="140" />
+          <el-table-column prop="display_name" label="姓名" min-width="120" show-overflow-tooltip />
           <el-table-column prop="role" label="角色" width="100" />
           <el-table-column label="来源" width="88">
             <template #default="{ row }">
@@ -65,8 +65,9 @@ const users = ref<AccountPermUser[]>([])
 const current = ref<AccountPermUser | null>(null)
 const draft = ref<Record<string, string[]>>({})
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const data = await fetchAccountPerms()
     users.value = data.users || []
@@ -77,7 +78,7 @@ async function load() {
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -121,7 +122,8 @@ usePageReload(load)
   display: grid;
   grid-template-columns: 420px 1fr;
   gap: 12px;
-  min-height: calc(100vh - 260px);
+  min-height: 0;
+  height: 100%;
 }
 .acct-right {
   min-width: 0;

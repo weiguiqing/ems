@@ -44,7 +44,7 @@ const description = computed(
     `「${title.value}」对齐销售订单至销售出货流程图，将按执行计划分期交付。`,
 )
 
-/** MRP / 组装等 ComingSoon：有 so_id 时回到订单流程，否则去生产计划，避免主链踩空。 */
+/** MRP / 组装等 ComingSoon：有 so_id 时回到订单流程，否则去排产计划，避免主链踩空。 */
 onMounted(() => {
   const path = route.path || ''
   if (!path.includes('/production/mrp') && !path.includes('/production/assemble')) return
@@ -54,7 +54,7 @@ onMounted(() => {
   if (sid) query.so_id = sid
   if (q) query.q = q
   void router.replace({
-    path: sid ? '/orders' : '/planning/production-plan',
+    path: sid ? '/orders' : '/planning/pmc-schedule',
     query,
   })
 })

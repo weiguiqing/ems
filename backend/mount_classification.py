@@ -216,8 +216,10 @@ def classify_line_mount(
 ) -> dict[str, str]:
     """
     返回 mount_type(SMT/DIP/ASSY/N/A/空)、mount_side、mount_source(master/placement/rule/空)
-    优先级：BOM 工艺列 → 物料主数据 → 坐标+规则 → 位号前缀 → 整机画像兜底
-    物料主数据中的面别（人工修正）优先于坐标推断。
+
+    景立创口径优先级：
+    BOM 工艺列 → 物料主数据 → 坐标封装 → 品名/规格描述 → 位号前缀
+    不再用「整机纯插件/纯贴片」画像强改未填工序的料（避免与描述打架）。
     """
     if placement_index is None and placement_map is not None:
         placement_index = {
@@ -369,17 +371,9 @@ def classify_line_mount(
                 if r in placement_index and placement_index[r].mount_side
             }
             side = _combine_layers(layers)
-        if not side and assembly_profile == "dip_only":
-            side = "TOP"
         return _result(ref_guess, side, "rule", "按位号前缀推断为插件(DIP)")
 
-    if assembly_profile == "dip_only" and refs and not is_non_mount_line(material_name=line.material_name):
-        return _result("DIP", "TOP", "rule", "整机贴装画像为纯插件")
-
-    if assembly_profile == "smt_only" and refs and not is_non_mount_line(material_name=line.material_name):
-        return _result("SMT", "TOP", "rule", "整机贴装画像为纯贴片")
-
-    # 未识别：给出可读原因
+    # 景立创：不再用 dip_only/smt_only 强改；判不出 → N/A（发料归「其他」）
     reasons = []
     if not refs:
         reasons.append("无位号")
@@ -390,13 +384,13 @@ def classify_line_mount(
     else:
         reasons.append("坐标有位号但封装无法识别 SMT/DIP")
     if not rule_type:
-        reasons.append("品名/规格无特征且无物料主数据")
-    return {
-        "mount_type": "",
-        "mount_side": "",
-        "mount_source": "",
-        "mount_reason": "；".join(reasons) or "无法判定贴装类型",
-    }
+        reasons.append("品名/规格无 SMT/DIP 特征")
+    return _result(
+        "N/A",
+        "",
+        "rule",
+        ("；".join(reasons) or "无法判定贴装类型") + "（归其他，不按整机画像强改）",
+    )
 
 
 def _split_master_override(entry) -> tuple[str, str]:

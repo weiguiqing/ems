@@ -375,6 +375,12 @@ def _upsert_board(
         existing_mc = (row.model_code or "").strip()
         if batch.model_code and not re.fullmatch(r"\d{6,}", existing_mc):
             row.model_code = batch.model_code
+    try:
+        from order_barcode_lookup import enrich_row_sales_line
+
+        enrich_row_sales_line(db, row, barcode)
+    except Exception:
+        pass
     if cache is not None:
         cache[barcode] = row
 
@@ -431,6 +437,12 @@ def rematch_ict_to_laser(
         row.laser_batch_id = batch.id
         if batch.model_code:
             row.model_code = batch.model_code
+        try:
+            from order_barcode_lookup import enrich_row_sales_line
+
+            enrich_row_sales_line(db, row, row.barcode or "")
+        except Exception:
+            pass
         linked += 1
     if linked:
         db.flush()

@@ -50,10 +50,11 @@
               filterable
               remote
               reserve-keyword
-              placeholder="可选：只列出对应模块的订单"
+              placeholder="输入单号/客户/料号搜索；点开可看最近订单"
               :remote-method="searchSo"
               :loading="soLoading"
               style="width: 100%"
+              @visible-change="onSoDropdown"
               @change="onSoChange"
             >
               <el-option
@@ -63,6 +64,7 @@
                 :value="s.id"
               />
             </el-select>
+            <div class="file-name">有 BOM 权限即可搜单；搜不到会自动放宽单板/成品类别</div>
           </el-form-item>
           <el-form-item>
             <el-button type="primary" :loading="previewing" :disabled="!file || !form.bom_kind" @click="onPreview(false)">
@@ -82,22 +84,23 @@
           style="max-width: 860px; margin-top: 8px"
         />
 
-        <div v-if="preview?.found" class="preview-box">
+        <div v-if="showMapPanel" class="preview-box">
           <div class="preview-head">
-            识别到 {{ preview.line_count }} 行
-            <span v-if="preview.sheet"> · 工作表 {{ preview.sheet }}</span>
-            <span v-if="preview.mapping_source === 'saved'"> · 已记住这个客户的列对应，请核对后确认</span>
+            <template v-if="preview?.found">识别到 {{ preview.line_count }} 行</template>
+            <template v-else>请选择物料编码列和用量列后，再点「识别预览」</template>
+            <span v-if="preview?.sheet"> · 工作表 {{ preview.sheet }}</span>
+            <span v-if="preview?.mapping_source === 'saved'"> · 已记住这个客户的列对应，请核对后确认</span>
           </div>
           <div class="map-row">
             <label v-for="f in mapFields" :key="f.key">
               {{ f.label }}
               <el-select v-model="mapping[f.key]" size="small" style="width: 140px" @change="onMapChange">
                 <el-option v-if="!f.required" :value="-1" label="不使用" />
-                <el-option v-for="c in preview.columns" :key="c.index" :value="c.index" :label="c.name" />
+                <el-option v-for="c in preview?.columns || []" :key="c.index" :value="c.index" :label="c.name" />
               </el-select>
             </label>
           </div>
-          <el-table :data="preview.preview" size="small" border style="margin-top: 8px">
+          <el-table v-if="preview?.found" :data="preview.preview" size="small" border style="margin-top: 8px">
             <el-table-column prop="material_code" label="物料编码" min-width="140" />
             <el-table-column prop="material_name" label="物料名称" min-width="140" />
             <el-table-column prop="spec" label="规格" min-width="140" />
@@ -129,11 +132,13 @@ import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import FlowBacklink from '@/components/FlowBacklink.vue'
-import { fetchSalesOrder, fetchSalesOrders, type SalesOrder } from '@/api/sales'
+import { apiFetch } from '@/api/http'
+import { fetchSalesOrder, type SalesOrder } from '@/api/sales'
 
 type Preview = {
   found: boolean
   need_template?: boolean
+  allow_manual?: boolean
   message?: string
   sheet?: string
   header_index?: number
@@ -203,6 +208,9 @@ const form = reactive({
 })
 
 const canConfirm = computed(() => !!file.value && !!form.bom_kind && !!preview.value?.found && (preview.value.line_count || 0) > 0)
+const showMapPanel = computed(
+  () => !!preview.value && ((preview.value.columns || []).length > 0 || !!preview.value.found || !!preview.value.allow_manual),
+)
 
 function authHeaders() {
   const token = localStorage.getItem('ems_auth_token') || ''
@@ -219,24 +227,41 @@ function onFileChange(ev: Event) {
 }
 
 async function searchSo(q: string) {
-  if (!form.bom_kind) {
-    soOptions.value = []
-    return
-  }
   soLoading.value = true
   try {
-    const res = await fetchSalesOrders({
-      q: q || undefined,
-      order_category: form.bom_kind === 'assembly' ? 'finished' : 'board',
-      page: 1,
-      page_size: 30,
-    })
-    soOptions.value = res.items || []
-  } catch {
+    const u = new URLSearchParams()
+    const kw = String(q || '').trim()
+    if (kw) u.set('q', kw)
+    if (form.bom_kind === 'assembly') u.set('order_category', 'finished')
+    else if (form.bom_kind === 'board') u.set('order_category', 'board')
+    u.set('page', '1')
+    u.set('page_size', '50')
+    // 走 BOM 权限接口，工程账号不再被销售模块 403 成「无数据」
+    const res = await apiFetch<{ items: SalesOrder[]; total?: number }>(
+      `/planning/boms/sales-orders?${u.toString()}`,
+    )
+    let items = res.items || []
+    // 保留当前已选，避免下拉刷新后选项丢失
+    const selectedId = Number(form.so_id || 0)
+    if (selectedId > 0 && !items.some((s) => s.id === selectedId)) {
+      const keep = soOptions.value.find((s) => s.id === selectedId)
+      if (keep) items = [keep, ...items]
+    }
+    soOptions.value = items
+    if (kw && !items.length) {
+      ElMessage.warning(`未找到销售单「${kw}」，请核对单号或先选 BOM 类型`)
+    }
+  } catch (e) {
     soOptions.value = []
+    ElMessage.error(e instanceof Error ? e.message : '销售单搜索失败')
   } finally {
     soLoading.value = false
   }
+}
+
+function onSoDropdown(open: boolean) {
+  if (!open) return
+  if (!soOptions.value.length || !form.so_id) void searchSo('')
 }
 
 function onKindChange() {
@@ -284,12 +309,13 @@ function applyPreview(data: Preview) {
 }
 
 function columnMapPayload() {
-  if (!preview.value?.found) return ''
+  if (!preview.value) return ''
   const map: Record<string, number> = {}
   for (const f of mapFields) {
     const idx = mapping[f.key]
     if (typeof idx === 'number' && idx >= 0) map[f.key] = idx
   }
+  if (map.code == null || map.qty == null) return ''
   return JSON.stringify({
     sheet: preview.value.sheet || '',
     header_index: preview.value.header_index || 0,
@@ -335,7 +361,8 @@ async function onPreview(useMap: boolean) {
 }
 
 function onMapChange() {
-  if (syncingMap.value || !preview.value?.found) return
+  if (syncingMap.value || !preview.value) return
+  if (mapping.code < 0 || mapping.qty < 0) return
   void onPreview(true)
 }
 
@@ -398,10 +425,26 @@ async function onImport() {
 
 onMounted(async () => {
   soOptions.value = []
+  void searchSo('')
   const sid = routeSoId.value
   if (!(sid > 0)) return
   try {
-    const so = await fetchSalesOrder(sid)
+    let so: SalesOrder | null = null
+    try {
+      so = await fetchSalesOrder(sid)
+    } catch {
+      // 工程账号可能无销售查看权：从 BOM 搜单接口按 id 兜底
+      const res = await apiFetch<{ items: SalesOrder[] }>(
+        `/planning/boms/sales-orders?q=${encodeURIComponent(String(sid))}&page=1&page_size=50`,
+      )
+      so = (res.items || []).find((s) => s.id === sid) || null
+      if (!so) {
+        // q 按单号更稳：再试空类别拉最近单不够，直接用工程待核详情
+        const { fetchEngPendingOrder } = await import('@/api/engOrders')
+        so = (await fetchEngPendingOrder(sid)) as SalesOrder
+      }
+    }
+    if (!so) return
     const cat = (so.order_category || 'board').trim()
     form.bom_kind = cat === 'finished' ? 'assembly' : 'board'
     await searchSo((so.external_po_no || so.so_no || '').trim())

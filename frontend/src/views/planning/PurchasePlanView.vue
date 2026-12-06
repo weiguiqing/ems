@@ -1,5 +1,10 @@
 <template>
   <KgwListPage :loading="loading" :total="displayItems.length" :show-search="false" @refresh="load">
+    <template #extra-actions>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
+    </template>
     <template #filters>
       <span class="hint">采购项须填预计交期；客供项标「客供」后确认计划不卡交期。</span>
       <el-button size="small" type="primary" plain @click="load">刷新</el-button>
@@ -8,22 +13,30 @@
     <FlowBacklink v-if="routeSoId" :so-id="routeSoId" />
     <el-table v-loading="loading" :data="displayItems" border stripe size="small" max-height="360" highlight-current-row>
       <el-table-column type="index" label="#" width="48" />
-      <el-table-column prop="plan_no" label="计划号" width="150" />
-      <el-table-column label="销售订单" width="140">
-        <template #default="{ row }">{{ (row.so_nos || []).join(', ') || '—' }}</template>
-      </el-table-column>
-      <el-table-column prop="status" label="状态" width="90">
+      <el-table-column
+        v-for="col in visibleCols"
+        :key="col.key"
+        :prop="col.prop"
+        :label="col.label"
+        v-bind="colSizeProps(col.key, col.width)"
+        :fixed="colFixed(col.key)"
+        :align="col.align || 'left'"
+        :show-overflow-tooltip="col.tooltip !== false"
+      >
         <template #default="{ row }">
-          <el-tag :type="statusTag(row.status)" size="small" effect="plain">{{ statusLabel(row.status) }}</el-tag>
+          <span v-if="col.key === 'so_nos'">{{ (row.so_nos || []).join(', ') || '—' }}</span>
+          <el-tag v-else-if="col.key === 'status'" :type="statusTag(row.status)" size="small" effect="plain">
+            {{ statusLabel(row.status) }}
+          </el-tag>
+          <span v-else-if="col.key === 'line_qty'">
+            {{ row.line_count ?? (row.lines || []).length }} / {{ row.total_qty ?? '—' }}
+          </span>
+          <span v-else>{{ col.prop ? row[col.prop as keyof PurchasePlan] : '' }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="行数/数量" width="110">
-        <template #default="{ row }">{{ row.line_count ?? (row.lines || []).length }} / {{ row.total_qty ?? '—' }}</template>
-      </el-table-column>
-      <el-table-column prop="remark" label="备注" min-width="140" show-overflow-tooltip />
-      <el-table-column label="操作" width="320" fixed="right">
+      <el-table-column v-if="canOps" label="操作" width="320" fixed="right">
         <template #default="{ row }">
-          <el-button v-if="row.status === 'draft'" link type="primary" size="small" @click="confirmPlan(row)">审核</el-button>
+          <el-button v-if="(row.status === 'draft') && canAudit" link type="primary" size="small" @click="confirmPlan(row)">审核</el-button>
           <el-button
             v-if="row.status === 'confirmed' || row.status === 'released'"
             link
@@ -33,9 +46,17 @@
           >
             下推采购单
           </el-button>
-          <el-button v-if="row.status === 'confirmed'" link type="warning" size="small" @click="reversePlan(row)">反审</el-button>
-          <el-button v-if="row.status === 'draft'" link type="warning" size="small" @click="openEdit(row)">改来源/交期</el-button>
+          <el-button v-if="(row.status === 'confirmed') && canUnaudit" link type="warning" size="small" @click="reversePlan(row)">反审</el-button>
           <el-button
+            v-if="canEdit && row.status === 'draft'"
+            link
+            type="warning"
+            size="small"
+            @click="openEdit(row)"
+          >
+            改来源/交期
+          </el-button>
+          <el-button v-if="canDelete"
             link
             type="danger"
             size="small"
@@ -96,29 +117,89 @@
       </el-table>
       <template #footer>
         <el-button @click="editOpen = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="saveLines">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="saveLines">保存</el-button>
       </template>
     </el-dialog>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
   </KgwListPage>
 </template>
 
 <script setup lang="ts">
+import { usePagePerms } from '@/composables/usePagePerms'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePageReload } from '@/composables/usePageReload'
+import { useSyncedSearchQuery } from '@/composables/useSyncedSearchQuery'
+import { useTableLayout } from '@/composables/useTableLayout'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import FlowBacklink from '@/components/FlowBacklink.vue'
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
 import DetailExportBar from '@/components/kgw/DetailExportBar.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { downloadExcel } from '@/utils/exportExcel'
-import { fetchSalesOrder } from '@/api/sales'
+import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
 import {
-  deletePurchasePlan,
+    deletePurchasePlan,
   fetchPurchasePlans,
   setPurchasePlanStatus,
   updatePurchasePlanLines,
   type PurchasePlan,
-  type PurchasePlanLine } from '@/api/purchasePlan'
+  type PurchasePlanLine 
+} from '@/api/purchasePlan'
+
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('prd-purchase-plan')
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS: ColDef[] = [
+  { key: 'plan_no', label: '计划号', prop: 'plan_no', width: 150, tooltip: false },
+  { key: 'so_nos', label: '销售订单', width: 140, tooltip: false },
+  { key: 'status', label: '状态', prop: 'status', width: 90, tooltip: false },
+  { key: 'line_qty', label: '行数/数量', width: 110, tooltip: false },
+  { key: 'remark', label: '备注', prop: 'remark', width: 140, tooltip: true },
+]
+const colMeta = Object.fromEntries(COL_DEFS.map((c) => [c.key, c])) as Record<string, ColDef>
+const DEFAULT_ORDER = COL_DEFS.map((c) => c.key)
+const DEFAULT_WIDTHS = Object.fromEntries(COL_DEFS.map((c) => [c.key, c.width])) as Record<string, number>
+const ORDER_LABELS = COL_DEFS.map((c) => ({ key: c.key, label: c.label }))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  colSizeProps,
+  colFixed,
+  isColVisible,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'planning.purchase-plan',
+  defaultOrder: [...DEFAULT_ORDER],
+  defaultWidths: { ...DEFAULT_WIDTHS },
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() =>
+  layoutOrder.value.map((k) => colMeta[k]).filter((c): c is ColDef => !!c && isColVisible(c.key)),
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -126,8 +207,11 @@ const routeSoId = computed(() => {
   const n = Number(route.query.so_id || 0)
   return n > 0 ? n : undefined
 })
-const seedQ = ref(String(route.query.q || '').trim())
-const focusQ = computed(() => (seedQ.value || String(route.query.q || '')).trim().toLowerCase())
+const { q: seedQ, seedFromRoute, ensureInitialSeed, isSyncingFromInput } = useSyncedSearchQuery({
+  clearKeys: ['so_id', 'id'],
+  seedFromSoId: true,
+})
+const focusQ = computed(() => seedQ.value.trim().toLowerCase())
 const loading = ref(false)
 const saving = ref(false)
 const deleting = ref<number | null>(null)
@@ -169,23 +253,17 @@ function statusLabel(st: string) {
   return ({ draft: '草稿', confirmed: '已确认', released: '已下达', void: '作废' } as Record<string, string>)[st] || st
 }
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  await ensureInitialSeed()
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
-    if (!seedQ.value && routeSoId.value) {
-      try {
-        const so = await fetchSalesOrder(routeSoId.value)
-        seedQ.value = (so.external_po_no || so.so_no || '').trim()
-      } catch {
-        /* ignore */
-      }
-    }
     items.value = (await fetchPurchasePlans()).items || []
     focusFromQuery()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
@@ -198,8 +276,9 @@ function focusFromQuery() {
 
 watch(
   () => [route.query.so_id, route.query.q, route.query.id],
-  ([, qv]) => {
-    if (qv != null) seedQ.value = String(qv || '').trim()
+  async () => {
+    if (isSyncingFromInput()) return
+    await seedFromRoute()
     expand.value = null
     void load()
   },
@@ -210,45 +289,46 @@ async function confirmPlan(row: PurchasePlan) {
     await setPurchasePlanStatus(row.id, 'confirmed')
     ElMessage.success(`${row.plan_no} 已审核`)
     await load()
-    try {
-      const lines = row.lines || []
-      const allCs =
-        lines.length > 0 &&
-        lines.every(
-          (l) =>
-            l.supply_source === 'customer_supply' ||
-            l.supply_source === 'customer' ||
-            l.supply_source === '客供',
-        )
-      const soNo =
-        seedQ.value || (row.so_nos || [])[0] || String(route.query.q || '')
-      const parts = [
-        routeSoId.value ? `so_id=${routeSoId.value}` : '',
-        soNo ? `q=${encodeURIComponent(soNo)}` : '',
-        `plan_id=${row.id}`,
-        'create=1',
-      ].filter(Boolean)
-      if (allCs) {
-        await ElMessageBox.confirm('采购计划已确认（全客供）。下一步：物料入库（入客户货主）。', '下一步', {
-          type: 'success',
-          confirmButtonText: '去物料入库',
-          cancelButtonText: '稍后',
-        })
-        const csParts = [
-          routeSoId.value ? `so_id=${routeSoId.value}` : '',
-          soNo ? `q=${encodeURIComponent(soNo)}` : '',
-        ].filter(Boolean)
-        await router.push(csParts.length ? `/warehouse/material-inbounds?${csParts.join('&')}` : '/warehouse/material-inbounds')
-      } else {
-        await ElMessageBox.confirm('采购计划已确认。下一步：下推采购单。', '下一步', {
-          type: 'success',
-          confirmButtonText: '去采购单',
-          cancelButtonText: '稍后',
-        })
-        await router.push(`/purchase/orders?${parts.join('&')}`)
-      }
-    } catch {
-      /* 稍后 */
+    const lines = row.lines || []
+    const allCs =
+      lines.length > 0 &&
+      lines.every(
+        (l) =>
+          l.supply_source === 'customer_supply' ||
+          l.supply_source === 'customer' ||
+          l.supply_source === '客供',
+      )
+    const soNo =
+      seedQ.value || (row.so_nos || [])[0] || String(route.query.q || '')
+    if (allCs) {
+      await offerNextStep(
+        router,
+        {
+          ...NextStepPresets.afterPurchasePlanConfirmed({ customerSupply: true, q: soNo || undefined }),
+          primary: {
+            label: '去物料入库',
+            run: async () => {
+              const csParts = [
+                routeSoId.value ? `so_id=${routeSoId.value}` : '',
+                soNo ? `q=${encodeURIComponent(soNo)}` : '',
+              ].filter(Boolean)
+              await router.push(
+                csParts.length
+                  ? `/warehouse/material-inbounds?${csParts.join('&')}`
+                  : '/warehouse/material-inbounds',
+              )
+            },
+          },
+        },
+      )
+    } else {
+      await offerNextStep(
+        router,
+        {
+          ...NextStepPresets.afterPurchasePlanConfirmed({ customerSupply: false, q: soNo || undefined }),
+          primary: { label: '去采购订单', run: () => goPushOrders(row) },
+        },
+      )
     }
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '审核失败')

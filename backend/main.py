@@ -2,22 +2,26 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from database import Base, SessionLocal, engine
+from database import Base, SessionLocal, engine, get_db
 import models  # noqa: F401 — 注册 ORM 元数据
 from migrate import migrate
+from system_auth import AuthPrincipal, require_system_auth
 from routers import (
     aftersales,
     aoi_collector,
     auth,
     barcode_print,
+    std_work_hours,
+    work_instructions,
     customer_supply,
     engineering,
     finance,
@@ -42,10 +46,18 @@ from routers import (
     rack,
     sales,
     scan,
+    scheduling,
+    pmc_command,
+    pmc_clearance,
+    pmc_today,
+    mc_workbench,
+    ship_plan,
     shipping,
     sync,
+    todos,
     warehouse,
     shop_agents,
+    shop_supplement,
 )
 from security_hardening import (
     check_api_auth,
@@ -65,8 +77,24 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    migrate()
+    # 多 worker 启动时并发 create_all/migrate 会抢表锁拖垮整站。
+    # 正式启动脚本会先单次跑 migrate.py，再设 EMS_SKIP_STARTUP_MIGRATE=1。
+    import os as _os
+
+    _skip_mig = (_os.environ.get("EMS_SKIP_STARTUP_MIGRATE") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if _skip_mig:
+        logger.info("EMS_SKIP_STARTUP_MIGRATE=1：跳过启动期 create_all/migrate（已由发布脚本单次执行）")
+    else:
+        logger.warning(
+            "启动期执行 create_all/migrate（建议用 restart/start 脚本先单次迁移）。"
+            "多 worker 下可能锁表。"
+        )
+        Base.metadata.create_all(bind=engine)
+        migrate()
     db = SessionLocal()
     try:
         ensure_default_users(db)
@@ -149,7 +177,11 @@ async def no_cache_html_and_classic(request: Request, call_next):
     """局域网浏览器易缓存旧壳页/classic 脚本，导致看起来像「没同步」。"""
     response = await call_next(request)
     path = request.url.path
-    if (
+    if path.startswith("/api/"):
+        # 进度数字（ATE 等）变更后禁止浏览器复用旧 JSON
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+    elif (
         path in ("/", "/classic", "/classic/")
         or path.endswith(".html")
         or path.startswith("/classic/")
@@ -188,9 +220,13 @@ async def enforce_password_change(request: Request, call_next):
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     detail = exc.detail
-    # 统一脱敏：5xx 不回内部信息
+    path = request.url.path or ""
+    # 统一脱敏：5xx 不回内部信息；机台直推保留入库失败原因，便于现场排障
     if exc.status_code >= 500:
-        detail = "服务暂时不可用"
+        if path.startswith("/api/ate-machine/") and isinstance(detail, str) and detail.strip():
+            detail = detail.strip()[:300]
+        else:
+            detail = "服务暂时不可用"
     elif not isinstance(detail, (str, list, dict)):
         detail = "请求失败"
     resp = JSONResponse(status_code=exc.status_code, content={"detail": detail})
@@ -208,7 +244,11 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     logger.exception("未处理异常 %s %s", request.method, request.url.path)
-    resp = JSONResponse(status_code=500, content={"detail": "服务暂时不可用"})
+    path = request.url.path or ""
+    detail = "服务暂时不可用"
+    if path.startswith("/api/ate-machine/"):
+        detail = f"入库失败: {exc}"[:300]
+    resp = JSONResponse(status_code=500, content={"detail": detail})
     security_headers(resp)
     return resp
 
@@ -223,17 +263,33 @@ app.include_router(flow.router)
 app.include_router(intelligence.router)
 app.include_router(orders.router)
 app.include_router(packing.router)
+app.include_router(packing.public_router)
 app.include_router(sync.router)
 app.include_router(material_control.router)
 app.include_router(engineering.router)
-app.include_router(process_scan.router)
+# 产线热路径 / AOI：网关模式下由独立进程承接（见 EMS_SKIP_*）
+import os as _os
+
+if (_os.environ.get("EMS_SKIP_SHOP_INGEST") or "").strip() not in ("1", "true", "yes"):
+    app.include_router(process_scan.router)
+else:
+    logger.info("EMS_SKIP_SHOP_INGEST=1：本进程不挂载 /api/process-scan（由 shop_ingest 承接）")
 app.include_router(scan.router)
 app.include_router(laser.router)
 from routers import ate_machine as ate_machine_router
 
+# 机台 ATE 推送挂业务 API：不占扫码热路径；网关将 /api/ate-machine 指到本进程
 app.include_router(ate_machine_router.router)
 app.include_router(barcode_print.router)
+app.include_router(std_work_hours.router)
+app.include_router(work_instructions.router)
 app.include_router(planning.router)
+app.include_router(scheduling.router)
+app.include_router(pmc_command.router)
+app.include_router(pmc_clearance.router)
+app.include_router(pmc_today.router)
+app.include_router(mc_workbench.router)
+app.include_router(ship_plan.router)
 app.include_router(pmc_agent.router)
 app.include_router(orchestrator.router)
 app.include_router(shop_agents.router)
@@ -242,20 +298,20 @@ app.include_router(customer_supply.router)
 app.include_router(pre_production.router)
 app.include_router(warehouse.router)
 app.include_router(production.router)
+app.include_router(shop_supplement.router)
+app.include_router(todos.router)
 app.include_router(outsource.router)
 app.include_router(shipping.router)
 app.include_router(aftersales.router)
 app.include_router(finance.router)
 app.include_router(quality.router)
 app.include_router(rack.router)
-# AOI 双写：/swiftmom/api/* 须在 SPA 兜底之前挂载，否则 POST 会被前端路由吃掉成 405
+# AOI 采集：/aoi/api/* 须在 SPA 兜底之前挂载，否则 POST 会被前端路由吃掉成 405
 # 网关模式下由独立 aoi_ingest_app 承接，业务 API 不再挂载，避免机台流量占满 worker
-import os as _os
-
 if (_os.environ.get("EMS_SKIP_AOI_COLLECTOR") or "").strip() not in ("1", "true", "yes"):
     app.include_router(aoi_collector.router)
 else:
-    logger.info("EMS_SKIP_AOI_COLLECTOR=1：本进程不挂载 /swiftmom（由 aoi_ingest 承接）")
+    logger.info("EMS_SKIP_AOI_COLLECTOR=1：本进程不挂载 /aoi（由 aoi_ingest 承接）")
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -284,11 +340,48 @@ def serve_vue_asset(asset_path: str):
     )
 
 
+def _frontend_build_info() -> dict:
+    """读 static/vue/build.json（前端每次 npm build 写入），本机/局域网同入口对齐用。"""
+    import json
+
+    path = (Path(__file__).parent / "static" / "vue" / "build.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "frontend_build": str(data.get("tag") or "").strip(),
+                "frontend_built_at": str(data.get("at") or "").strip(),
+            }
+    except Exception:
+        pass
+    return {"frontend_build": "", "frontend_built_at": ""}
+
+
 @app.get("/api/health")
 def health():
     from database import get_data_revision
 
-    return {"status": "ok", "rev": get_data_revision()}
+    fe = _frontend_build_info()
+    # build_tag：确认 API 进程已加载本机最新 main.py；frontend_build：与页面守卫对齐
+    return {
+        "status": "ok",
+        "rev": get_data_revision(),
+        "build_tag": "bind-sub-prev-gate-20261128",
+        "frontend_build": fe["frontend_build"] or "align-local-20251119",
+        "frontend_built_at": fe["frontend_built_at"],
+    }
+
+
+@app.get("/api/order-by-barcode")
+def api_order_by_barcode(
+    barcode: str = Query("", min_length=0, description="板码或订单号"),
+    db: Session = Depends(get_db),
+    _: AuthPrincipal = Depends(require_system_auth),
+):
+    """扫板码查全链路订单（挂在 main 顶层，不经过 /api/orders 子路由）。"""
+    from order_barcode_lookup import lookup_order_by_barcode
+
+    return lookup_order_by_barcode(db, barcode)
 
 
 @app.get("/api/public/material-label/{record_id}")

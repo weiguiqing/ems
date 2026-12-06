@@ -1,0 +1,13 @@
+{
+  "ems_base": "http://192.168.110.236:8888",
+  "gate_key": "ate-gate-jlc-2026-push",
+  "machine_id": "ATE-A131-push",
+  "customer": "A131",
+  "watch_dir": "D:\\测试数据",
+  "path_contains": [],
+  "only_today": true,
+  "interval_sec": 20,
+  "suffixes": [".csv", ".txt", ".xlsx", ".xlsm", ".xls"],
+  "state_file": "D:\\ate_agent_a131_state.json",
+  "log_file": "D:\\ate_agent_a131.log"
+}

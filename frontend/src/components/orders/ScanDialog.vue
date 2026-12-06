@@ -78,21 +78,13 @@
           继续这箱
         </el-button>
         <el-button
-          v-if="isBoxLabelPrinted(b)"
-          link
-          disabled
-          size="small"
-        >
-          已打印
-        </el-button>
-        <el-button
-          v-else-if="b.status && b.status !== 'open'"
+          v-if="b.status && b.status !== 'open'"
           link
           type="primary"
           size="small"
           @click="printBox(b.box_no)"
         >
-          打印二维码
+          {{ isBoxLabelPrinted(b) ? '再打印' : '打印二维码' }}
         </el-button>
         <span v-else-if="currentBox?.id === b.id" class="muted">当前箱</span>
       </div>
@@ -124,8 +116,8 @@ import {
   isBoxLabelPrinted,
   onBoxLabelPrinted,
   openBoxLabelPrint,
+  printBoxLabelDirect,
   openPackBox,
-  promptNextBoxQty,
   resumePackBox,
   sealPackBox,
   submitScan,
@@ -260,29 +252,11 @@ async function loadBoxState() {
 async function afterBoxSealed(sealedNo: string, prevTarget: number) {
   lastSealedNo.value = sealedNo
   currentBox.value = null
+  await printBoxLabelDirect(sealedNo)
   await loadBoxState()
-  const next = await promptNextBoxQty(sealedNo, prevTarget)
-  if (next) {
-    qtyTarget.value = next
-    await onOpenBox()
-    return
-  }
-  try {
-    const { ElMessageBox } = await import('element-plus')
-    await ElMessageBox.confirm(
-      `本箱 ${sealedNo} 已封好。若本单已装完，可去销售出库（箱码会同步到发货单）。`,
-      '下一步',
-      {
-        type: 'success',
-        confirmButtonText: '去销售出库',
-        cancelButtonText: '继续留在本页',
-      },
-    )
-    visible.value = false
-    await goSalesIssueHandoff()
-  } catch {
-    /* 继续留在本页 */
-  }
+  const next = Math.max(1, Number(prevTarget) || Number(qtyTarget.value) || 60)
+  qtyTarget.value = next
+  await onOpenBox()
 }
 
 async function goSalesIssueHandoff() {

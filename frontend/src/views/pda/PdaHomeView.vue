@@ -14,16 +14,38 @@
       <code>{{ origin }}/pda</code>
     </div>
 
-    <nav class="tiles">
-      <button type="button" class="tile primary" @click="goInbound">
-        <strong>物料入库</strong>
-        <span>选客户 → 扫物料 → 绑包装码 → 提交待审</span>
-      </button>
-      <button type="button" class="tile ghost" @click="goPcInbound">
-        <strong>电脑端入库汇合</strong>
-        <span>审核 / 打印标签请用电脑浏览器</span>
-      </button>
-    </nav>
+    <section class="sec">
+      <h2 class="sec-title">工序人工扫码</h2>
+      <p class="sec-note">AOI / ICT / ATE 由机台自动抓取，不在此扫。</p>
+      <nav class="tiles">
+        <button
+          v-for="(st, i) in manualStations"
+          :key="st.code"
+          type="button"
+          class="tile"
+          :class="i === 0 ? 'primary' : 'ghost'"
+          @click="goStation(st.code)"
+        >
+          <strong>{{ st.label }}扫码</strong>
+          <span>{{ st.desc }}</span>
+        </button>
+      </nav>
+    </section>
+
+    <section class="sec">
+      <h2 class="sec-title">仓储</h2>
+      <nav class="tiles">
+        <button type="button" class="tile ghost" @click="goInbound">
+          <strong>物料入库</strong>
+          <span>选客户 → 扫物料 → 绑包装码 → 提交待审</span>
+        </button>
+        <button type="button" class="tile ghost" @click="goPcInbound">
+          <strong>电脑端入库汇合</strong>
+          <span>审核 / 打印标签请用电脑浏览器</span>
+        </button>
+      </nav>
+    </section>
+
     <p class="tip">
       Chrome 打开本页；扫码工具输出选「模拟键盘」。标签打印需先安装并启动「EMS打印桥」，再配对芝柯 CC3。勿使用 127.0.0.1 访问 EMS。
     </p>
@@ -33,6 +55,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
+import { PDA_MANUAL_STATIONS, type PdaStation } from './pdaSession'
 
 const router = useRouter()
 const origin = computed(() => window.location.origin)
@@ -40,13 +63,18 @@ const isLoopback = computed(() => {
   const h = window.location.hostname
   return h === '127.0.0.1' || h === 'localhost' || h === '::1'
 })
+const manualStations = PDA_MANUAL_STATIONS
+
+function goStation(code: PdaStation) {
+  void router.push({ name: 'pda-order-pick', query: { station: code } })
+}
 
 function goInbound() {
-  router.push('/pda/inbound')
+  void router.push('/pda/inbound')
 }
 
 function goPcInbound() {
-  router.push('/warehouse/material-inbounds')
+  void router.push('/warehouse/material-inbounds')
 }
 </script>
 
@@ -92,17 +120,30 @@ function goPcInbound() {
   word-break: break-all;
   color: #1e40af;
 }
+.sec {
+  margin-top: 18px;
+}
+.sec-title {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.sec-note {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: #64748b;
+}
 .tiles {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  margin-top: 20px;
+  gap: 10px;
 }
 .tile {
   text-align: left;
   border: 0;
   border-radius: 14px;
-  padding: 18px 16px;
+  padding: 16px 14px;
   cursor: pointer;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
@@ -117,12 +158,12 @@ function goPcInbound() {
 }
 .tile strong {
   display: block;
-  font-size: 18px;
-  margin-bottom: 6px;
+  font-size: 17px;
+  margin-bottom: 4px;
 }
 .tile span {
   display: block;
-  font-size: 13px;
+  font-size: 12px;
   opacity: 0.9;
   line-height: 1.4;
 }

@@ -4,7 +4,16 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-SMT_NAME_PATTERNS = ("贴片", "SMT", "表贴")
+# 景立创口径：品名/规格描述优先于整机画像；工序列另案优先
+SMT_NAME_PATTERNS = (
+    "贴片",
+    "SMT",
+    "表贴",
+    "片状",
+    "片式",
+    "CHIP",
+    "SMD",
+)
 DIP_NAME_PATTERNS = (
     "直插",
     "插件",
@@ -28,6 +37,8 @@ DIP_NAME_PATTERNS = (
     "功率端子",
     "金属插脚",
     "插脚",
+    "镀锡端子",
+    "接线端子",
 )
 
 # 装配五金：不算 SMT/DIP 焊接工序
@@ -298,8 +309,11 @@ def classify_mount_type(
 ) -> str:
     """
     返回 SMT / DIP / ASSY / N/A / 空字符串。
-    优先 BOM 工艺列，其次品名/规格（功率连接 > 装配五金 > SMT/DIP 特征）。
-    可通过 extra_*_patterns 叠加客户专属关键词。
+
+    景立创最优口径：
+    1) BOM 工序列写死优先
+    2) 工序列空 → 按品名/规格描述关键词
+    3) 仍无法判定 → 空串（上层归「其他」，不再用整机纯插件画像强改）
     """
     name = (material_name or "").strip()
     spec_text = (spec or "").strip()
@@ -309,8 +323,8 @@ def classify_mount_type(
     dip_names = DIP_NAME_PATTERNS + tuple(extra_dip_patterns or ())
     assy_names = ASSY_NAME_PATTERNS + tuple(extra_assy_patterns or ())
 
-    if proc:
-        # BOM 工序列显式值优先（与详情页下拉一致）
+    if proc and proc not in ("未确认", "待确认", "UNKNOWN", "NONE"):
+        # BOM 工序列显式值优先（与详情页下拉一致）；「未确认」视同未填，走描述
         if proc in ("SMT", "贴片"):
             return "SMT"
         if proc in ("DIP", "插件", "THT", "波峰"):
@@ -341,16 +355,23 @@ def classify_mount_type(
 
     if name and _contains_any(name, assy_names):
         return "ASSY"
-    if "小五金" in name and not _contains_any(blob, SMT_SPEC_PATTERNS):
+    if "小五金" in name and not _contains_any(blob, SMT_SPEC_PATTERNS + ("片状", "片式", "贴片")):
         return "ASSY"
     if spec_text and _contains_any(spec_text, ASSY_SPEC_PATTERNS) and (
         name and ("标准件" in name or "五金" in name or "螺栓" in name or "螺丝" in name)
     ):
         return "ASSY"
 
+    # 描述：片状/贴片阻容感 → SMT（先于泛 DIP 名）
+    if name and any(k in name for k in ("电阻", "电容", "电感", "磁珠", "晶体", "晶振")):
+        if _contains_any(blob, ("片状", "片式", "贴片", "表贴", "CHIP", "SMD") + SMT_SPEC_PATTERNS):
+            return "SMT"
+        if _contains_any(blob, THROUGH_HOLE_COMPONENT_PATTERNS + ("直插", "插件", "电解")):
+            return "DIP"
+
     if name and _contains_any(name, smt_names):
         return "SMT"
-    if spec_text and _contains_any(spec_text, ("贴片", "表贴")):
+    if spec_text and _contains_any(spec_text, ("贴片", "表贴", "片状", "片式")):
         return "SMT"
     if name and _contains_any(name, dip_names):
         return "DIP"
@@ -375,12 +396,12 @@ def classify_mount_type(
         return "DIP"
 
     if "电解" in name:
-        if _contains_any(blob, ("SMD", "贴片")):
+        if _contains_any(blob, ("SMD", "贴片", "片状")):
             return "SMT"
         return "DIP"
 
     if name and any(k in name for k in ("二极管", "三极管", "MOS", "稳压", "TVS", "LED", "芯片", "IC", "光耦", "电感")):
-        if _contains_any(blob, SMT_SPEC_PATTERNS):
+        if _contains_any(blob, SMT_SPEC_PATTERNS + ("片状", "片式", "贴片")):
             return "SMT"
         if any(k in name for k in ("三极管", "二极管", "MOS")):
             return "DIP"

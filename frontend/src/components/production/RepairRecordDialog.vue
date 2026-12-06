@@ -71,7 +71,7 @@ const props = withDefaults(
     barcode: '',
     purchaseNo: '',
     modelCode: '',
-    failStation: 'W07',
+    failStation: 'smt',
     hintPairs: '',
     presetSymptom: '',
     presetRefdes: '',
@@ -112,7 +112,7 @@ async function onSave() {
   try {
     const res = await recordRepairFromDevice({
       barcode: code,
-      fail_station: props.failStation || 'W07',
+      fail_station: props.failStation || 'smt',
       purchase_no: props.purchaseNo || '',
       model_code: props.modelCode || '',
       remark: 'SMT-AOI不良送修',

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import datetime
 from typing import Any, Optional
 
@@ -21,6 +22,7 @@ from mrs_master_service import (
 from models import (
     BomLine,
     ErpSalesOrder,
+    ErpSalesOrderLine,
     FgReceipt,
     ProdMaterialDoc,
     ProdMaterialLine,
@@ -84,6 +86,8 @@ def _normalize_line_pair(
     work_line_dip: str = "",
 ) -> tuple[str, str, str]:
     """返回 (work_line_smt, work_line_dip, work_line兼容值=SMT线)。"""
+    from mrs_master_service import canonicalize_line_no
+
     smt = (work_line_smt or "").strip()
     dip = (work_line_dip or "").strip()
     legacy = (work_line or "").strip()
@@ -94,6 +98,8 @@ def _normalize_line_pair(
             dip = dip or legacy
         else:
             smt = legacy
+    smt = canonicalize_line_no(smt) if smt else ""
+    dip = canonicalize_line_no(dip) if dip else ""
     smt = smt or _default_smt_line()
     dip = dip or _default_dip_line()
     return smt, dip, smt
@@ -110,11 +116,17 @@ def _assert_mo(cur: str, target: str) -> None:
 
 
 def _bridge_progress(db: Session, mo: ProductionOrder) -> None:
-    """加工单写入生产进度板（srm_orders），失败不影响主链。"""
+    """加工单写入生产进度板（srm_orders），并回写卡点落库；失败不影响主链。"""
     try:
         from progress_bridge_service import upsert_progress_from_mo
 
         upsert_progress_from_mo(db, mo)
+    except Exception:
+        pass
+    try:
+        from stuck_snapshot_service import safe_touch_stuck
+
+        safe_touch_stuck(db, mo=mo)
     except Exception:
         pass
 
@@ -266,6 +278,48 @@ def _available(mat: WarehouseMaterial) -> float:
     return round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
 
 
+def _issuable_breakdown(
+    db: Session,
+    mat: WarehouseMaterial,
+    *,
+    soft_locks: list | None = None,
+    material_code: str = "",
+) -> dict[str, float]:
+    """与 receive 一致：可发 = 本单软锁占用 + 未锁可用，不得吃别单 locked_qty。
+
+    无软锁时 issuable = 结存 − 总锁（即 _available）。
+    """
+    phys = round(max(0.0, float(mat.qty or 0)), 4)
+    locked_qty = round(max(0.0, float(mat.locked_qty or 0)), 4)
+    unlocked = round(max(0.0, phys - locked_qty), 4)
+    my_hold = 0.0
+    locks = soft_locks or []
+    if locks:
+        from mc_kitting_lock import soft_lock_hold_qty
+
+        for lk in locks:
+            my_hold = round(
+                my_hold
+                + soft_lock_hold_qty(
+                    db,
+                    lk,
+                    material_id=int(mat.id),
+                    material_code=material_code or "",
+                ),
+                4,
+            )
+        issuable = round(min(phys, my_hold + unlocked), 4)
+    else:
+        issuable = unlocked
+    return {
+        "physical_qty": phys,
+        "locked_qty": locked_qty,
+        "my_hold_qty": my_hold,
+        "unlocked_qty": unlocked,
+        "issuable_qty": issuable,
+    }
+
+
 def _default_mo_stock_owner(db: Session, so_id: Optional[int]) -> str:
     """库管王导入单扣 kgw；本系统销售单扣客户货主（客供料入在客户名下）。"""
     if so_id:
@@ -291,6 +345,7 @@ def mo_to_dict(row: ProductionOrder) -> dict:
         "source_plan_line_id": getattr(row, "source_plan_line_id", None),
         "source_so_id": row.source_so_id,
         "source_so_no": row.source_so_no or "",
+        "source_so_line_id": getattr(row, "source_so_line_id", None),
         "bom_model_id": row.bom_model_id,
         "material_code": row.material_code,
         "material_name": row.material_name,
@@ -426,7 +481,7 @@ def attach_mo_components(db: Session, items: list[dict]) -> None:
             row["remain_qty"] = 0.0
             comps.append(row)
         issued_total = sum(float(c["issued_qty"] or 0) for c in comps)
-        # 未领再扣本单线边结存：线边已够则不算「还要领」
+        # 未领只再扣「分仓结存超出实发」的部分，避免实发和结存相加虚齐套
         mo_row = (
             db.query(ProductionOrder).filter(ProductionOrder.id == mo_id).first()
             if mo_id
@@ -453,7 +508,14 @@ def attach_mo_components(db: Session, items: list[dict]) -> None:
                     4,
                 )
                 c["line_side_qty"] = ls
-                rem = round(max(0.0, bom_rem - ls), 4)
+                rem = round(
+                    max(
+                        0.0,
+                        float(c.get("required_qty") or 0)
+                        - _shortage_covered_qty(float(c.get("issued_qty") or 0), ls),
+                    ),
+                    4,
+                )
                 if bom_rem > 1e-9 and rem <= 1e-9 and ls > 1e-9:
                     ls_cover_n += 1
                 c["remain_qty"] = rem
@@ -463,8 +525,11 @@ def attach_mo_components(db: Session, items: list[dict]) -> None:
                 it["components_label"] = "线边已够"
             elif issued_total > 1e-9:
                 it["components_label"] = "已领齐"
+            elif not comps:
+                # 无 BOM/无可发行：勿标「未领」，否则制令单仍出「仓库发料」
+                it["components_label"] = "已领齐"
             else:
-                it["components_label"] = "未领" if not comps else "线边已够"
+                it["components_label"] = "线边已够"
         elif issued_total <= 1e-9 and ls_cover_n <= 0:
             it["components_label"] = "未领"
         else:
@@ -486,13 +551,18 @@ def mo_pick_preview(db: Session, mo_id: int) -> dict[str, Any]:
     owner = mo.stock_owner or "kgw"
     customer_owners = _customer_stock_owners(_so_customer_code(db, mo.source_so_id))
     soft_for_so = False
+    soft_locks: list = []
     try:
-        from mc_kitting_lock import active_lock_for_so, is_soft_material_lock
+        from mc_kitting_lock import active_lock_for_so, is_soft_material_lock, soft_locks_for_so
 
-        lk = active_lock_for_so(db, int(mo.source_so_id)) if mo.source_so_id else None
-        soft_for_so = bool(lk) and is_soft_material_lock(db, lk)
+        soft_locks = soft_locks_for_so(db, int(mo.source_so_id)) if mo.source_so_id else []
+        soft_for_so = bool(soft_locks)
+        if not soft_for_so:
+            lk = active_lock_for_so(db, int(mo.source_so_id)) if mo.source_so_id else None
+            soft_for_so = bool(lk) and is_soft_material_lock(db, lk)
     except Exception:
         soft_for_so = False
+        soft_locks = []
     mount_map = _bom_line_mount_map(db, mo)
     cust, so_no = _mo_line_side_context(db, mo)
     lines: list[dict[str, Any]] = []
@@ -523,8 +593,8 @@ def mo_pick_preview(db: Session, mo_id: int) -> dict[str, Any]:
             ),
             4,
         )
-        # 线边结存顶未领：够则无需再从主仓领
-        remain = round(max(0.0, bom_remain - ls), 4)
+        # 分仓结存只覆盖实发之外的缺口，够则无需再从主仓领
+        remain = round(max(0.0, required - _shortage_covered_qty(issued, ls)), 4)
         if bom_remain > 1e-9 and remain <= 1e-9 and ls > 1e-9:
             ls_cover_count += 1
         mat = _resolve_stock_material(
@@ -535,8 +605,11 @@ def mo_pick_preview(db: Session, mo_id: int) -> dict[str, Any]:
             extra_owners=customer_owners or None,
             prefer_physical=soft_for_so,
         )
-        # 本单软锁：可用可能为 0，领料预览按结存（本单可发量）展示
-        stock = round(max(0.0, float(mat.qty or 0) if soft_for_so else _available(mat)), 4)
+        # 与发料校验一致：可发 = 本单锁 + 未锁（不得把别单占用显示成可发）
+        br = _issuable_breakdown(
+            db, mat, soft_locks=soft_locks or None, material_code=code
+        )
+        stock = float(br["issuable_qty"])
         suggest = round(min(remain, stock), 4) if remain > 1e-9 else 0.0
         gap = round(max(0.0, remain - stock), 4)
         if gap > 1e-6:
@@ -558,6 +631,9 @@ def mo_pick_preview(db: Session, mo_id: int) -> dict[str, Any]:
                 "line_side_qty": ls,
                 "remain_qty": remain,
                 "stock_qty": stock,
+                "physical_qty": br["physical_qty"],
+                "locked_qty": br["locked_qty"],
+                "my_hold_qty": br["my_hold_qty"],
                 "stock_owner": (mat.customer_id or "").strip(),
                 "gap_qty": gap,
                 "suggest_qty": suggest,
@@ -569,18 +645,17 @@ def mo_pick_preview(db: Session, mo_id: int) -> dict[str, Any]:
     # 有 BOM 需求但线边已顶满：展示「线边已够」，避免仍提示要领料
     issued_total = sum(float(x.get("issued_qty") or 0) for x in lines)
     if not remain_lines:
-        if ls_cover_count > 0 and issued_total <= 1e-9:
-            components_label = "线边已够"
-        elif ls_cover_count > 0:
+        if ls_cover_count > 0:
             components_label = "线边已够"
         elif issued_total > 1e-9:
             components_label = "已领齐"
         else:
-            components_label = item.get("components_label") or "已领齐"
+            # 无未领行（含无 BOM）：一律视为已领齐，制令单不再出「仓库发料」
+            components_label = "已领齐"
     elif issued_total > 1e-9 or ls_cover_count > 0:
         components_label = "部分已领"
     else:
-        components_label = item.get("components_label") or "未领"
+        components_label = "未领"
     groups = [group_stats[g] for g in _MOUNT_GROUP_ORDER if group_stats[g]["line_count"] > 0]
     return {
         "mo_id": mo.id,
@@ -618,8 +693,12 @@ def list_mos(
     query = db.query(ProductionOrder)
     if so_id:
         query = query.filter(ProductionOrder.source_so_id == so_id)
-    if status.strip():
-        query = query.filter(ProductionOrder.status == status.strip())
+    st = (status or "").strip()
+    if st:
+        query = query.filter(ProductionOrder.status == st)
+    else:
+        # 默认不展示作废单（制令单展开/搜索都会走这里）
+        query = query.filter(ProductionOrder.status != "void")
     wl = (work_line or "").strip()
     if wl == "unassigned":
         query = query.filter(
@@ -688,6 +767,8 @@ def mo_work_line_board(
                 ProductionOrder.source_so_no.ilike(like),
             )
         )
+    from mrs_master_service import canonicalize_line_no
+
     rows = query.all()
     counts: dict[str, int] = {}
     unassigned = 0
@@ -700,7 +781,8 @@ def mo_work_line_board(
             unassigned += 1
             continue
         for k in keys:
-            counts[k] = counts.get(k, 0) + 1
+            ck = canonicalize_line_no(k) or k
+            counts[ck] = counts.get(ck, 0) + 1
     smt_opts = _smt_line_options()
     dip_opts = _dip_line_options()
     all_opts = _work_line_options()
@@ -738,6 +820,70 @@ def get_mo(db: Session, mo_id: int) -> ProductionOrder:
     return row
 
 
+def ensure_mo_bom_bound(db: Session, mo: ProductionOrder) -> Optional[int]:
+    """加工单缺 BOM 时，从计划行/销售行/进度单回填（强制 BOM 场景发料依赖此字段）。
+
+    只补空，不覆盖已有绑定。返回最终 bom_model_id（可能仍为空）。
+    """
+    if mo is None:
+        return None
+    if mo.bom_model_id:
+        return int(mo.bom_model_id)
+    bid: Optional[int] = None
+    # 1) 排产计划行
+    if mo.source_plan_line_id:
+        pl = (
+            db.query(ProductionPlanLine)
+            .filter(ProductionPlanLine.id == int(mo.source_plan_line_id))
+            .first()
+        )
+        if pl and pl.bom_model_id:
+            bid = int(pl.bom_model_id)
+    # 2) 销售订单行（同单同料号）
+    if not bid and mo.source_so_id and (mo.material_code or "").strip():
+        from engineering_service import normalize_code
+
+        want = normalize_code(mo.material_code)
+        lines = (
+            db.query(ErpSalesOrderLine)
+            .filter(ErpSalesOrderLine.so_id == int(mo.source_so_id))
+            .all()
+        )
+        for ln in lines:
+            if normalize_code(ln.material_code) == want and ln.bom_model_id:
+                bid = int(ln.bom_model_id)
+                break
+        if not bid:
+            for ln in lines:
+                if ln.bom_model_id and (
+                    want in normalize_code(ln.material_code)
+                    or normalize_code(ln.material_code) in want
+                ):
+                    bid = int(ln.bom_model_id)
+                    break
+    # 3) 进度单 srm_orders
+    if not bid and (mo.source_so_no or "").strip() and (mo.material_code or "").strip():
+        from engineering_service import normalize_code
+        from models import SrmOrder
+
+        want = normalize_code(mo.material_code)
+        pn = (mo.source_so_no or "").strip()
+        rows = (
+            db.query(SrmOrder)
+            .filter(SrmOrder.purchase_no == pn, SrmOrder.bom_model_id.isnot(None))
+            .all()
+        )
+        for r in rows:
+            if normalize_code(r.product_goods_no) == want:
+                bid = int(r.bom_model_id)
+                break
+    if bid:
+        mo.bom_model_id = bid
+        _touch(mo)
+        db.flush()
+    return int(mo.bom_model_id) if mo.bom_model_id else None
+
+
 def create_mo(db: Session, data: dict, *, user: str) -> ProductionOrder:
     code = (data.get("material_code") or "").strip()
     qty = float(data.get("qty") or 0)
@@ -749,12 +895,42 @@ def create_mo(db: Session, data: dict, *, user: str) -> ProductionOrder:
         so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == so_id).first()
         if so:
             so_no = so.so_no
+    # 新加工单的订单键：母单 PO80 无 -N 且能唯一落到子单时用子单。对不上则保持原号（不猜、不改历史过站）。
+    if so_no:
+        try:
+            from engineering_service import prefer_child_issue_key
+
+            preferred = prefer_child_issue_key(db, so_no, model_code=code)
+            if preferred:
+                so_no = preferred
+        except Exception:
+            pass
     stock_owner = (data.get("stock_owner") or "").strip() or _default_mo_stock_owner(db, so_id)
     smt, dip, wl = _normalize_line_pair(
         work_line=(data.get("work_line") or "").strip(),
         work_line_smt=(data.get("work_line_smt") or "").strip(),
         work_line_dip=(data.get("work_line_dip") or "").strip(),
     )
+    so_line_id = data.get("source_so_line_id")
+    try:
+        so_line_id = int(so_line_id) if so_line_id else None
+    except Exception:
+        so_line_id = None
+    if so_line_id is not None and so_line_id <= 0:
+        so_line_id = None
+    bom_model_id = data.get("bom_model_id")
+    if not bom_model_id and so_line_id:
+        so_ln = db.query(ErpSalesOrderLine).filter(ErpSalesOrderLine.id == int(so_line_id)).first()
+        if so_ln and so_ln.bom_model_id:
+            bom_model_id = int(so_ln.bom_model_id)
+    if not bom_model_id and so_id:
+        from engineering_service import normalize_code
+
+        want = normalize_code(code)
+        for ln in db.query(ErpSalesOrderLine).filter(ErpSalesOrderLine.so_id == int(so_id)).all():
+            if normalize_code(ln.material_code) == want and ln.bom_model_id:
+                bom_model_id = int(ln.bom_model_id)
+                break
     row = ProductionOrder(
         mo_no=next_doc_number(db, "production_order"),
         source_plan_id=data.get("source_plan_id"),
@@ -762,7 +938,8 @@ def create_mo(db: Session, data: dict, *, user: str) -> ProductionOrder:
         source_plan_line_id=data.get("source_plan_line_id"),
         source_so_id=so_id,
         source_so_no=so_no,
-        bom_model_id=data.get("bom_model_id"),
+        source_so_line_id=so_line_id,
+        bom_model_id=bom_model_id,
         material_code=code,
         material_name=(data.get("material_name") or "").strip(),
         qty=qty,
@@ -787,27 +964,27 @@ def create_mo(db: Session, data: dict, *, user: str) -> ProductionOrder:
     return row
 
 
-def _pushed_qty_by_plan_line(db: Session, plan_id: int) -> dict[int, float]:
-    """计划行 → 已下推且未作废的加工单数量合计。"""
-    from collections import defaultdict
-
+def _active_mos_map_by_plan_line(db: Session, plan_id: int) -> dict[int, ProductionOrder]:
+    """计划行 → 未作废加工单（同一行只认最早一张；历史孤儿单按料号+销售单挂靠）。"""
     rows = (
         db.query(ProductionOrder)
         .filter(
             ProductionOrder.source_plan_id == plan_id,
             ProductionOrder.status != "void",
         )
+        .order_by(ProductionOrder.id.asc())
         .all()
     )
-    by_line: dict[int, float] = defaultdict(float)
+    by_line: dict[int, ProductionOrder] = {}
     orphans: list[ProductionOrder] = []
     for mo in rows:
         lid = getattr(mo, "source_plan_line_id", None)
         if lid:
-            by_line[int(lid)] = round(by_line[int(lid)] + float(mo.qty or 0), 4)
+            i = int(lid)
+            if i not in by_line:
+                by_line[i] = mo
         else:
             orphans.append(mo)
-    # 历史单无 plan_line_id：按料号+销售单摊到第一条匹配计划行
     if orphans:
         plan_lines = (
             db.query(ProductionPlanLine)
@@ -824,30 +1001,40 @@ def _pushed_qty_by_plan_line(db: Session, plan_id: int) -> dict[int, float]:
                     continue
                 if so_id and ln.source_so_id and int(ln.source_so_id) != int(so_id):
                     continue
+                if int(ln.id) in by_line:
+                    continue
                 hit = ln
                 break
-            if hit:
-                by_line[int(hit.id)] = round(by_line[int(hit.id)] + float(mo.qty or 0), 4)
-    return dict(by_line)
+            if hit and int(hit.id) not in by_line:
+                by_line[int(hit.id)] = mo
+    return by_line
+
+
+def _pushed_qty_by_plan_line(db: Session, plan_id: int) -> dict[int, float]:
+    """计划行 → 已下推且未作废的加工单数量（一计划行仅一张有效单）。"""
+    by_mo = _active_mos_map_by_plan_line(db, plan_id)
+    return {lid: round(float(mo.qty or 0), 4) for lid, mo in by_mo.items()}
 
 
 def preview_mo_from_plan(db: Session, plan_id: int) -> dict[str, Any]:
     """下达弹窗用：计划行、已下推、可下推余量。"""
     plan = db.query(ProductionPlan).filter(ProductionPlan.id == plan_id).first()
     if not plan:
-        raise ValueError("生产计划不存在")
+        raise ValueError("排产计划不存在")
     lines = (
         db.query(ProductionPlanLine)
         .filter(ProductionPlanLine.plan_id == plan_id)
         .order_by(ProductionPlanLine.sort_order, ProductionPlanLine.id)
         .all()
     )
-    pushed = _pushed_qty_by_plan_line(db, plan_id)
+    active_map = _active_mos_map_by_plan_line(db, plan_id)
     items = []
     for ln in lines:
         plan_qty = float(ln.qty or 0)
-        done = float(pushed.get(int(ln.id), 0) or 0)
-        remain = round(max(0.0, plan_qty - done), 4)
+        active = active_map.get(int(ln.id))
+        done = round(float(active.qty or 0), 4) if active else 0.0
+        can_push = active is None and plan_qty > 0
+        remain = plan_qty if can_push else 0.0
         so_no = ""
         if ln.source_so_id:
             so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == ln.source_so_id).first()
@@ -866,6 +1053,9 @@ def preview_mo_from_plan(db: Session, plan_id: int) -> dict[str, Any]:
                 "pushed_qty": done,
                 "remain_qty": remain,
                 "push_qty": remain,
+                "can_push": can_push,
+                "active_mo_id": int(active.id) if active else None,
+                "active_mo_no": (active.mo_no or "") if active else "",
                 "work_line": _default_smt_line(),
                 "work_line_smt": _default_smt_line(),
                 "work_line_dip": _default_dip_line(),
@@ -966,15 +1156,16 @@ def create_mo_from_plan(
     user: str,
 ) -> list[ProductionOrder]:
     """
-    从生产计划下推加工单。
-    - lines: [{plan_line_id, qty, work_line_smt?, work_line_dip?, work_line?, work_team?}]
-    - 同一计划行累计下推量不可超过计划数量；已齐量禁止再推
+    从排产计划下推加工单。
+    - lines: [{plan_line_id, qty?, work_line_smt?, work_line_dip?, work_line?, work_team?}]
+    - 硬规则：同一计划行仅允许一张未作废加工单；已有有效单禁止再推
+    - 首次下推数量固定为计划数量（不支持分批）
     """
     plan = db.query(ProductionPlan).filter(ProductionPlan.id == plan_id).first()
     if not plan:
-        raise ValueError("生产计划不存在")
+        raise ValueError("排产计划不存在")
     if plan.status not in ("confirmed", "released"):
-        raise ValueError("仅已确认/已下达的生产计划可下推")
+        raise ValueError("仅已确认/已下达的排产计划可下推")
 
     plan_lines = (
         db.query(ProductionPlanLine)
@@ -985,26 +1176,57 @@ def create_mo_from_plan(
     if line_id:
         plan_lines = [ln for ln in plan_lines if int(ln.id) == int(line_id)]
     if not plan_lines:
-        raise ValueError("生产计划无明细")
+        raise ValueError("排产计划无明细")
+
+    # 销售单未确认不得下推加工单（草稿仅可齐套预演/生成计划草稿）
+    _block_so = frozenset({"draft", "pending_finance", "pending_eng", "void"})
+    so_ids = {int(ln.source_so_id) for ln in plan_lines if ln.source_so_id}
+    if so_ids:
+        for so in db.query(ErpSalesOrder).filter(ErpSalesOrder.id.in_(list(so_ids))).all():
+            st = (so.status or "").strip()
+            if st in _block_so:
+                _lab = {
+                    "draft": "草稿",
+                    "pending_finance": "待财务审核",
+                    "pending_eng": "待工程核对",
+                    "void": "作废",
+                }.get(st, st)
+                raise ValueError(
+                    f"销售单 {so.so_no or so.id} 仍为「{_lab}」，请先完成确认后再下达加工单"
+                )
 
     by_id = {int(ln.id): ln for ln in plan_lines}
-    pushed = _pushed_qty_by_plan_line(db, plan_id)
+    active_map = _active_mos_map_by_plan_line(db, plan_id)
     default_smt, default_dip, default_wl = _normalize_line_pair(
         work_line=work_line,
         work_line_smt=work_line_smt,
         work_line_dip=work_line_dip,
     )
 
-    # 规范化本次要下的行
+    # 规范化本次要下的行（数量一律按计划数）
     requests: list[dict] = []
+    seen_lid: set[int] = set()
     if lines:
         for raw in lines:
             lid = int(raw.get("plan_line_id") or raw.get("line_id") or 0)
             if not lid or lid not in by_id:
                 raise ValueError(f"无效的计划行: {lid}")
-            qty = float(raw.get("qty") or raw.get("push_qty") or 0)
-            if qty <= 0:
+            qty_ask = float(raw.get("qty") or raw.get("push_qty") or 0)
+            if qty_ask <= 0:
                 continue
+            if lid in seen_lid:
+                raise ValueError(f"计划行 {lid} 本次重复提交，同一计划行只能下推一张加工单")
+            seen_lid.add(lid)
+            ln = by_id[lid]
+            plan_qty = float(ln.qty or 0)
+            if plan_qty <= 0:
+                continue
+            active = active_map.get(lid)
+            if active:
+                raise ValueError(
+                    f"{ln.material_code or lid}：已下推加工单 {active.mo_no}，不允许再次下推。"
+                    f"如需重下请先作废该单。"
+                )
             smt, dip, wl = _normalize_line_pair(
                 work_line=(raw.get("work_line") or work_line or "").strip(),
                 work_line_smt=(raw.get("work_line_smt") or work_line_smt or "").strip(),
@@ -1013,7 +1235,7 @@ def create_mo_from_plan(
             requests.append(
                 {
                     "plan_line_id": lid,
-                    "qty": qty,
+                    "qty": plan_qty,
                     "work_line": wl,
                     "work_line_smt": smt,
                     "work_line_dip": dip,
@@ -1021,15 +1243,19 @@ def create_mo_from_plan(
                 }
             )
     else:
-        # 兼容旧调用 / PMC 自动下推：对有余量的行按剩余量全推
+        # 兼容旧调用 / 流程链自动下推：未下推的行按计划数全推
         for ln in plan_lines:
-            remain = round(max(0.0, float(ln.qty or 0) - float(pushed.get(int(ln.id), 0) or 0)), 4)
-            if remain <= 0:
+            lid = int(ln.id)
+            plan_qty = float(ln.qty or 0)
+            if plan_qty <= 0:
+                continue
+            active = active_map.get(lid)
+            if active:
                 continue
             requests.append(
                 {
-                    "plan_line_id": int(ln.id),
-                    "qty": remain,
+                    "plan_line_id": lid,
+                    "qty": plan_qty,
                     "work_line": default_wl,
                     "work_line_smt": default_smt,
                     "work_line_dip": default_dip,
@@ -1038,23 +1264,18 @@ def create_mo_from_plan(
             )
 
     if not requests:
-        raise ValueError("没有可下推数量（计划行已全部下推或未填写本次数量）")
-
-    # 校验余量
-    need_by: dict[int, float] = {}
-    for req in requests:
-        lid = int(req["plan_line_id"])
-        need_by[lid] = round(need_by.get(lid, 0) + float(req["qty"]), 4)
-    for lid, need in need_by.items():
-        ln = by_id[lid]
-        plan_qty = float(ln.qty or 0)
-        done = float(pushed.get(lid, 0) or 0)
-        remain = round(max(0.0, plan_qty - done), 4)
-        if need > remain + 1e-6:
+        # 全部已有单时给出明确提示
+        if active_map:
+            samples = []
+            for lid, mo in list(active_map.items())[:3]:
+                code = (by_id.get(lid).material_code if lid in by_id else "") or str(lid)
+                samples.append(f"{code}→{mo.mo_no}")
             raise ValueError(
-                f"{ln.material_code or lid}：本次 {need:g} 超过可下推余量 {remain:g}"
-                f"（计划 {plan_qty:g}，已下 {done:g}）"
+                "没有可下推行：计划行已各有一张未作废加工单（"
+                + "；".join(samples)
+                + "）。如需重下请先作废对应加工单。"
             )
+        raise ValueError("没有可下推数量（计划行为空或数量为 0）")
 
     from planning_service import assert_kitting_gate_for_mo
 
@@ -1070,11 +1291,33 @@ def create_mo_from_plan(
         if ln.source_so_id:
             so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == ln.source_so_id).first()
             so_no = so.so_no if so else ""
+        so_line_id = int(getattr(ln, "source_so_line_id", None) or 0) or None
+        bom_id = ln.bom_model_id
+        if so_line_id and not bom_id:
+            so_ln = db.query(ErpSalesOrderLine).filter(ErpSalesOrderLine.id == int(so_line_id)).first()
+            if so_ln and so_ln.bom_model_id:
+                bom_id = int(so_ln.bom_model_id)
+                if not ln.bom_model_id:
+                    ln.bom_model_id = bom_id
+        if not bom_id and ln.source_so_id:
+            from engineering_service import normalize_code
+
+            want = normalize_code(ln.material_code)
+            for so_ln in (
+                db.query(ErpSalesOrderLine)
+                .filter(ErpSalesOrderLine.so_id == int(ln.source_so_id))
+                .all()
+            ):
+                if normalize_code(so_ln.material_code) == want and so_ln.bom_model_id:
+                    bom_id = int(so_ln.bom_model_id)
+                    if not ln.bom_model_id:
+                        ln.bom_model_id = bom_id
+                    break
         assert_kitting_gate_for_mo(
             db,
             material_code=ln.material_code,
             qty=qty,
-            bom_model_id=ln.bom_model_id,
+            bom_model_id=bom_id,
             stock_owner="kgw",
         )
         mo = create_mo(
@@ -1085,7 +1328,8 @@ def create_mo_from_plan(
                 "source_plan_line_id": ln.id,
                 "source_so_id": ln.source_so_id,
                 "source_so_no": so_no or ln.source_no,
-                "bom_model_id": ln.bom_model_id,
+                "source_so_line_id": so_line_id,
+                "bom_model_id": bom_id,
                 "material_code": ln.material_code,
                 "material_name": ln.material_name,
                 "qty": qty,
@@ -1096,7 +1340,7 @@ def create_mo_from_plan(
                 "work_line_dip": dip,
                 "work_team": wt,
                 "remark": (
-                    f"下推自生产计划 {plan.plan_no} SMT={smt} DIP={dip}"
+                    f"下推自排产计划 {plan.plan_no} SMT={smt} DIP={dip}"
                     + (f" 班组={wt}" if wt else "")
                 ),
             },
@@ -1113,7 +1357,7 @@ def create_mo_from_plan(
     return out
 
 def _sync_plan_status_after_mo_void(db: Session, plan_id: int | None) -> None:
-    """加工单全部作废后：生产计划从「已下达」回到「已确认」，可再下达。"""
+    """加工单全部作废后：排产计划从「已下达」回到「已确认」，可再下达。"""
     if not plan_id or int(plan_id) <= 0:
         return
     plan = db.query(ProductionPlan).filter(ProductionPlan.id == int(plan_id)).first()
@@ -1256,25 +1500,268 @@ def _net_issued_map(db: Session, mo: ProductionOrder) -> dict[str, float]:
     return net
 
 
+def _pick_kinds_from_major_codes(codes: list[str] | None) -> set[str]:
+    """大工序码 → 发料列：仅 SMT / DIP / 组装。"""
+    out: set[str] = set()
+    for c in codes or []:
+        u = str(c or "").strip().upper()
+        if u in ("SMT", "DIP", "ASSY"):
+            out.add(u)
+    return out
+
+
+def _pick_kinds_from_mrs_route(route: dict[str, Any] | None) -> set[str]:
+    """MRS 已启用 W 站 → 发料列（SMT/DIP/组装）。"""
+    if not route:
+        return set()
+    from mrs_route_exec import enabled_steps, normalize_station_code
+    from so_eng_process_service import MAJOR_PROCESS_DEFS, ORDER_PROCESS_CATALOG
+
+    by_no: dict[str, str] = {}
+    type_map = {"SMT": "SMT", "DIP": "DIP", "ZZ": "ASSY"}
+    for d in ORDER_PROCESS_CATALOG:
+        kind = type_map.get(str(d.get("type") or "").upper())
+        if not kind:
+            continue
+        by_no[str(d.get("route_no") or "").upper()] = kind
+    for d in MAJOR_PROCESS_DEFS:
+        code = str(d.get("code") or "").upper()
+        if code not in ("SMT", "DIP", "ASSY"):
+            continue
+        for rn in d.get("route_nos") or ():
+            by_no[str(rn).upper()] = code
+    by_no["W21"] = "ASSY"  # 旧组装站
+
+    out: set[str] = set()
+    for s in enabled_steps(route):
+        no = normalize_station_code(str(s.get("route_no") or "")).upper()
+        if no in by_no:
+            out.add(by_no[no])
+    return out
+
+
+def _pick_kinds_from_goods_name(name: str | None) -> set[str] | None:
+    """品名里的工艺段「（SMT-DIP-测试-三防）」反推发料列；无法识别则返回 None。
+
+    兼容后缀、前缀，以及「成品板（料号）（SMT-DIP-三防）」多段括号（取含工艺词的那段）。
+    """
+    text = (name or "").strip()
+    if not text:
+        return None
+    process_tokens = ("SMT", "DIP", "组装", "三防", "测试", "ICT", "ATE", "FCT", "包装")
+    bodies = [m.group(1) or "" for m in re.finditer(r"[（(]([^）)]+)[）)]", text)]
+    body = ""
+    for cand in reversed(bodies):
+        if any(tok in cand for tok in process_tokens):
+            body = cand
+            break
+    if not body:
+        return None
+    out: set[str] = set()
+    if "SMT" in body:
+        out.add("SMT")
+    if "DIP" in body:
+        out.add("DIP")
+    if "组装" in body:
+        out.add("ASSY")
+    return out
+
+
+def _resolve_pick_route_allowed(
+    *,
+    majors: list[str] | None,
+    goods_name: str | None,
+    mrs_kinds: set[str] | None,
+    mo_kinds: set[str] | None,
+) -> set[str] | None:
+    """解析本行允许的发料工艺段。
+
+    - 有大工序 / 品名工艺段：以其为准（无「组装」绝不带出组装）。
+    - 组装不能单靠 BOM 贴装分类带出：须大工序、品名或工程 MRS/加工单路线明确含组装。
+    - SMT/DIP：有路线按路线；完全无路线信息时返回 None，交由 BOM。
+    """
+    if majors:
+        return _pick_kinds_from_major_codes(majors)
+    from_name = _pick_kinds_from_goods_name(goods_name)
+    if from_name is not None:
+        return from_name
+    merged: set[str] = set()
+    if mrs_kinds:
+        merged |= mrs_kinds
+    if mo_kinds:
+        merged |= mo_kinds
+    if merged:
+        return merged
+    return None
+
+
+_PICK_STATUS_CACHE: dict[str, tuple[float, dict[str, dict]]] = {}
+_PICK_STATUS_TTL_SEC = 60.0
+_PICK_STATUS_CACHE_MAX = 64
+
+
+def invalidate_pick_status_cache() -> None:
+    _PICK_STATUS_CACHE.clear()
+
+
+def _prefetch_line_side_qty_index(db: Session, material_codes: set[str]) -> dict[str, list[tuple[str, float]]]:
+    """批量预取线边仓结存：normalize_code -> [(owner, qty), ...]。避免按料号 N+1 查库。"""
+    from engineering_service import normalize_code
+
+    codes = {(c or "").strip() for c in (material_codes or []) if (c or "").strip()}
+    if not codes:
+        return {}
+    code_list = list(codes | {c.upper() for c in codes})
+    # 上限防止异常 BOM 撑爆 IN
+    if len(code_list) > 8000:
+        code_list = code_list[:8000]
+    rows = (
+        db.query(WarehouseMaterial)
+        .filter(
+            WarehouseMaterial.material_code.in_(code_list),
+            WarehouseMaterial.customer_id.like("LS-%"),
+        )
+        .all()
+    )
+    merged: dict[tuple[str, str], float] = {}
+    for r in rows:
+        key = normalize_code(r.material_code)
+        owner = (r.customer_id or "").strip()
+        if not key or not owner:
+            continue
+        merged[(key, owner)] = round(float(merged.get((key, owner), 0.0)) + float(r.qty or 0), 4)
+    out: dict[str, list[tuple[str, float]]] = {}
+    for (key, owner), qty in merged.items():
+        out.setdefault(key, []).append((owner, qty))
+    return out
+
+
+def _line_side_cover_qty_from_index(
+    index: dict[str, list[tuple[str, float]]],
+    material_code: str,
+    mount_group: str,
+    *,
+    cust: str = "",
+    so_no: str = "",
+) -> float:
+    from engineering_service import normalize_code
+    from master_data_service import LINE_SIDE_BY_MOUNT
+
+    mg = normalize_mount_group(mount_group) if (mount_group or "").strip() else ""
+    if mg == "OTHER":
+        mg = "SMT"
+    bin_u = LINE_SIDE_BY_MOUNT.get(mg, "")
+    if not bin_u:
+        return 0.0
+    key = normalize_code(material_code)
+    if not key:
+        return 0.0
+    cust_u = (cust or "").strip().upper()
+    so_u = (so_no or "").strip()
+    total = 0.0
+    prefix = f"{bin_u}|"
+    for owner, qty in index.get(key) or []:
+        if owner != bin_u and not owner.startswith(prefix):
+            continue
+        if not _line_side_owner_covers(owner, bin_u, cust=cust_u, so_no=so_u):
+            continue
+        total = round(total + float(qty or 0), 4)
+    return total
+
+
+def _order_line_side_cover_qty_from_index(
+    index: dict[str, list[tuple[str, float]]],
+    contexts: list[tuple[str, str]],
+    material_code: str,
+    mount_group: str,
+) -> float:
+    seen: set[tuple[str, str]] = set()
+    total = 0.0
+    for cust, so_no in contexts:
+        key = ((cust or "").strip().upper(), (so_no or "").strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        total = round(
+            total
+            + _line_side_cover_qty_from_index(
+                index, material_code, mount_group, cust=cust, so_no=so_no
+            ),
+            4,
+        )
+    return total
+
+
+def _batch_mo_line_side_contexts(db: Session, mos: list[ProductionOrder]) -> dict[int, tuple[str, str]]:
+    """批量加工单 → (客户码, 订单号)，避免逐单查销售单。"""
+    out: dict[int, tuple[str, str]] = {}
+    if not mos:
+        return out
+    so_ids = sorted({int(m.source_so_id) for m in mos if int(getattr(m, "source_so_id", 0) or 0) > 0})
+    so_map: dict[int, ErpSalesOrder] = {}
+    if so_ids:
+        so_map = {
+            int(s.id): s
+            for s in db.query(ErpSalesOrder).filter(ErpSalesOrder.id.in_(so_ids)).all()
+        }
+    for mo in mos:
+        so_no = (mo.source_so_no or "").strip()
+        cust = ""
+        sid = int(getattr(mo, "source_so_id", 0) or 0)
+        so = so_map.get(sid)
+        if so:
+            cust = (getattr(so, "customer_code", None) or "").strip()
+            if not so_no:
+                so_no = (getattr(so, "external_po_no", None) or so.so_no or "").strip()
+        # 列表场景跳过 prefer_child_issue_key（逐单查库）；分仓货主多数已挂子单号
+        out[int(mo.id)] = (cust, so_no)
+    return out
+
+
 def batch_pick_group_status(db: Session, orders: list) -> dict[str, dict]:
-    """生产进度领料：按 SMT / DIP / 组装看已确认领料是否领齐。没有这类料则为空。"""
+    """生产进度领料：按 SMT / DIP / 组装看已确认领料是否领齐。
+
+    - SMT/DIP：BOM 有对应贴装料就显示；品名/大工序写了 SMT-DIP 但 BOM 漏分/占位时，
+      仍显示「未发」，避免列表整列「—」。
+    - 组装：仍按工艺/品名门控，禁止仅靠 BOM 贴装带出。
+    """
     from collections import defaultdict
 
     from engineering_service import load_placement_index, normalize_code
     from material_mount_service import load_mount_overrides
     from mount_classification import classify_lines_mount
-    from models import BomLine, BomModel
+    from models import BomLine, BomModel, ErpSalesOrderLine
+    from mrs_route_exec import enabled_steps, loads_route_steps
+    from so_eng_process_service import loads_major_processes, parse_so_mrs_route
 
     blank = {
         "pick_smt": "",
         "pick_smt_label": "",
+        "pick_smt_doc_id": 0,
         "pick_dip": "",
         "pick_dip_label": "",
+        "pick_dip_doc_id": 0,
         "pick_assy": "",
         "pick_assy_label": "",
+        "pick_assy_doc_id": 0,
+        "progress_issued_sets": 0.0,
+        "book_issued_sets": 0.0,
     }
     if not orders:
         return {}
+
+    # 短缓存：同页翻回/静默刷新避免反复 classify BOM（常 2～3s）
+    cache_key = "\0".join(
+        sorted(
+            f"{(getattr(o, 'line_key', None) or '')}|{getattr(o, 'bom_model_id', None) or 0}|"
+            f"{(getattr(o, 'workorder_no', None) or '')}|{float(getattr(o, 'batch_pur_qty', 0) or 0):.4f}"
+            for o in orders
+        )
+    )
+    now = time.monotonic()
+    hit = _PICK_STATUS_CACHE.get(cache_key)
+    if hit and now - hit[0] < _PICK_STATUS_TTL_SEC:
+        return hit[1]
 
     wo_nos = {(getattr(o, "workorder_no", None) or "").strip() for o in orders}
     wo_nos.discard("")
@@ -1293,21 +1780,80 @@ def batch_pick_group_status(db: Session, orders: list) -> dict[str, dict]:
         if (m.source_so_no or "").strip():
             by_so[m.source_so_no.strip()].append(m)
 
+    # 销售单大工序 / 工程 MRS：按路线决定是否展示发料列
+    so_by_key: dict[str, ErpSalesOrder] = {}
+    if so_nos:
+        sos = (
+            db.query(ErpSalesOrder)
+            .filter(
+                or_(
+                    ErpSalesOrder.so_no.in_(list(so_nos)),
+                    ErpSalesOrder.external_po_no.in_(list(so_nos)),
+                )
+            )
+            .all()
+        )
+        for so in sos:
+            for k in ((so.so_no or "").strip(), (so.external_po_no or "").strip()):
+                if k:
+                    so_by_key[k] = so
+    so_ids = list({so.id for so in so_by_key.values()})
+    majors_by_so_mat: dict[tuple[int, str], list[str]] = {}
+    majors_by_so: dict[int, list[str]] = {}
+    if so_ids:
+        for ln in db.query(ErpSalesOrderLine).filter(ErpSalesOrderLine.so_id.in_(so_ids)).all():
+            majors = loads_major_processes(getattr(ln, "major_process_json", "") or "")
+            if not majors:
+                continue
+            mat = normalize_code(ln.material_code or "")
+            if mat:
+                majors_by_so_mat[(int(ln.so_id), mat)] = majors
+            bucket = majors_by_so.setdefault(int(ln.so_id), [])
+            for code in majors:
+                if code not in bucket:
+                    bucket.append(code)
+
     mo_ids = [m.id for m in mos]
     net_by_mo: dict[int, dict[str, float]] = defaultdict(dict)
     # 已审核/扫码中但未确认入线边仓的发料单 → 生产进度显示「发料中」
     in_progress_mounts: dict[int, set[str]] = defaultdict(set)
+    # 已入线边、车间尚未确认领用 → 「待领用」
+    pending_dept_docs: dict[int, dict[str, int]] = defaultdict(dict)
+    # 草稿/已审/已发：全链路点「发料/发料中」时打开的单据
+    acting_issue_docs: dict[int, dict[str, int]] = defaultdict(dict)
+    # 已确认且车间已领用 → 无 BOM 明细时仍显示「已领用」（避免要点开才出来）
+    dept_done_mounts: dict[int, set[str]] = defaultdict(set)
     if mo_ids:
         docs = (
             db.query(ProdMaterialDoc)
             .filter(
                 ProdMaterialDoc.mo_id.in_(mo_ids),
-                ProdMaterialDoc.status.in_(("confirmed", "audited", "received")),
+                ProdMaterialDoc.status.in_(("confirmed", "audited", "received", "draft")),
                 ProdMaterialDoc.kind.in_(("issue", "supplement", "return")),
             )
             .all()
         )
         doc_by_id = {d.id: d for d in docs}
+        for doc in docs:
+            st = (doc.status or "").strip()
+            mg = effective_pick_mount_group(doc)
+            if doc.kind not in ("issue", "supplement"):
+                continue
+            if mg not in ("SMT", "DIP", "ASSY"):
+                continue
+            if st in ("draft", "audited", "received"):
+                prev_a = acting_issue_docs[doc.mo_id].get(mg)
+                if prev_a is None or int(doc.id) > int(prev_a):
+                    acting_issue_docs[doc.mo_id][mg] = int(doc.id)
+            if st != "confirmed":
+                continue
+            if getattr(doc, "dept_received_at", None):
+                dept_done_mounts[doc.mo_id].add(mg)
+                continue
+            # 同工艺段取最新待领用单，供进度页一键确认
+            prev = pending_dept_docs[doc.mo_id].get(mg)
+            if prev is None or int(doc.id) > int(prev):
+                pending_dept_docs[doc.mo_id][mg] = int(doc.id)
         if doc_by_id:
             for ln in db.query(ProdMaterialLine).filter(ProdMaterialLine.doc_id.in_(list(doc_by_id))).all():
                 doc = doc_by_id.get(ln.doc_id)
@@ -1315,7 +1861,7 @@ def batch_pick_group_status(db: Session, orders: list) -> dict[str, dict]:
                 if not doc or not code:
                     continue
                 st = (doc.status or "").strip()
-                mg = parse_doc_mount_group(doc.remark)
+                mg = effective_pick_mount_group(doc)
                 if st in ("audited", "received") and mg in ("SMT", "DIP", "ASSY"):
                     in_progress_mounts[doc.mo_id].add(mg)
                 if st != "confirmed":
@@ -1327,6 +1873,8 @@ def batch_pick_group_status(db: Session, orders: list) -> dict[str, dict]:
 
     bom_ids = sorted({int(o.bom_model_id) for o in orders if getattr(o, "bom_model_id", None)})
     grouped: dict[int, dict[str, list[tuple[str, float]]]] = {}
+    # 全 BOM 物料（含贴装分类），供进度「已领」折套
+    all_parts_by_bom: dict[int, list[tuple[str, float, str]]] = {}
     if bom_ids:
         boms = {b.id: b for b in db.query(BomModel).filter(BomModel.id.in_(bom_ids)).all()}
         lines_by: dict[int, list[BomLine]] = defaultdict(list)
@@ -1341,6 +1889,7 @@ def batch_pick_group_status(db: Session, orders: list) -> dict[str, dict]:
             lines = lines_by.get(bid) or []
             if not lines:
                 grouped[bid] = {"SMT": [], "DIP": [], "ASSY": []}
+                all_parts_by_bom[bid] = []
                 continue
             _, mounts = classify_lines_mount(
                 lines,
@@ -1350,13 +1899,33 @@ def batch_pick_group_status(db: Session, orders: list) -> dict[str, dict]:
                 internal_code=bom.internal_code or "",
             )
             buckets: dict[str, list[tuple[str, float]]] = {"SMT": [], "DIP": [], "ASSY": []}
+            parts: list[tuple[str, float, str]] = []
             for line, mount in zip(lines, mounts):
                 kind = (mount.get("mount_type") or "").strip().upper()
                 per = float(line.qty_per or 0)
-                if kind not in buckets or per <= 0:
+                code = normalize_code(line.material_code)
+                if per <= 0 or not code:
                     continue
-                buckets[kind].append((normalize_code(line.material_code), per))
+                # 未识别贴装（N/A/OTHER/客供占位）按 SMT 覆盖，避免列表 SMT/DIP 整列「—」、要点开才有状态
+                cover_kind = kind if kind in ("SMT", "DIP", "ASSY") else "SMT"
+                parts.append((code, per, cover_kind))
+                buckets[cover_kind].append((code, per))
             grouped[bid] = buckets
+            all_parts_by_bom[bid] = parts
+
+    # 线边覆盖：一次预取全部相关料号的 LS-* 结存，避免按料号 N+1
+    ls_codes: set[str] = set()
+    for parts in all_parts_by_bom.values():
+        for code, _per, _kind in parts:
+            if code:
+                ls_codes.add(code)
+    for buckets in grouped.values():
+        for kind_parts in (buckets or {}).values():
+            for code, _per in kind_parts or []:
+                if code:
+                    ls_codes.add(code)
+    ls_index = _prefetch_line_side_qty_index(db, ls_codes)
+    mo_ctx = _batch_mo_line_side_contexts(db, mos)
 
     out: dict[str, dict] = {}
     for order in orders:
@@ -1384,9 +1953,21 @@ def batch_pick_group_status(db: Session, orders: list) -> dict[str, dict]:
                 if not fg or normalize_code(m.material_code) == fg
             ]
         issued: dict[str, float] = defaultdict(float)
+        pending_by_kind: dict[str, int] = {}
+        acting_by_kind: dict[str, int] = {}
+        done_kinds: set[str] = set()
         for mo in linked:
             for code, qty in (net_by_mo.get(mo.id) or {}).items():
                 issued[code] += qty
+            for mg, doc_id in (pending_dept_docs.get(mo.id) or {}).items():
+                prev = pending_by_kind.get(mg)
+                if prev is None or int(doc_id) > int(prev):
+                    pending_by_kind[mg] = int(doc_id)
+            for mg, doc_id in (acting_issue_docs.get(mo.id) or {}).items():
+                prev = acting_by_kind.get(mg)
+                if prev is None or int(doc_id) > int(prev):
+                    acting_by_kind[mg] = int(doc_id)
+            done_kinds |= dept_done_mounts.get(mo.id) or set()
         order_qty = float(getattr(order, "batch_pur_qty", 0) or getattr(order, "output_qty", 0) or 0)
         shipped = float(getattr(order, "delivery_qty", 0) or 0)
         # 已结案 / 已发齐：不再用「未领」吓人（历史单常无本系统领料流水）
@@ -1397,10 +1978,71 @@ def batch_pick_group_status(db: Session, orders: list) -> dict[str, dict]:
         progress_mounts: set[str] = set()
         for mo in linked:
             progress_mounts |= in_progress_mounts.get(mo.id) or set()
+
+        # 路线门控：大工序/品名工艺段优先；组装必须路线明确，禁止仅靠 BOM 带出
+        so = so_by_key.get(pn)
+        majors: list[str] = []
+        mrs_kinds: set[str] | None = None
+        if so:
+            majors = majors_by_so_mat.get((int(so.id), fg)) or majors_by_so.get(int(so.id)) or []
+            if not majors:
+                mrs = parse_so_mrs_route(so)
+                if mrs and enabled_steps(mrs):
+                    mrs_kinds = _pick_kinds_from_mrs_route(mrs)
+        mo_kinds: set[str] | None = None
+        for mo in linked:
+            route = loads_route_steps(getattr(mo, "route_steps", None))
+            if route and enabled_steps(route):
+                mo_kinds = _pick_kinds_from_mrs_route(route)
+                break
+        allowed = _resolve_pick_route_allowed(
+            majors=majors,
+            goods_name=getattr(order, "product_goods_name", None),
+            mrs_kinds=mrs_kinds,
+            mo_kinds=mo_kinds,
+        )
+        # 组装：只认大工序 ASSY 或品名工艺段含「组装」；不采信默认 MRS/BOM 贴装，避免误带出
+        name_kinds = _pick_kinds_from_goods_name(getattr(order, "product_goods_name", None))
+        assy_explicit = ("ASSY" in _pick_kinds_from_major_codes(majors)) or (
+            bool(name_kinds) and "ASSY" in name_kinds
+        )
+
         row = dict(blank)
+        # 本单客户/订单：线边分仓覆盖（已在 SMT 仓的料不算「还要发」）
+        cust_so = [mo_ctx.get(int(mo.id), ("", "")) for mo in linked] if linked else []
         for kind, key in (("SMT", "pick_smt"), ("DIP", "pick_dip"), ("ASSY", "pick_assy")):
+            # 组装：必须工艺/品名明确；SMT/DIP：BOM 有料就显示，不管工艺有没有站
+            if kind == "ASSY":
+                if not assy_explicit:
+                    continue
+                if allowed is not None and kind not in allowed:
+                    continue
             parts = buckets.get(kind) or []
+            pending_doc = int(pending_by_kind.get(kind) or 0)
+            acting_doc = int(acting_by_kind.get(kind) or 0)
+            scanning_raw = kind in progress_mounts
+            # 品名/大工序是否点名了本段（如 PCBA（SMT-DIP-包装））
+            route_wants = (allowed is not None and kind in allowed) or (
+                bool(name_kinds) and kind in name_kinds
+            )
+            # 占位/失效 BOM / 漏分类：无贴装明细时，仍用发料单或工艺段把列带出来（避免「—」要点开才显示）
             if not parts:
+                if pending_doc > 0:
+                    row[key] = "ready"
+                    row[f"{key}_label"] = "待领用"
+                    row[f"{key}_doc_id"] = pending_doc
+                elif acting_doc > 0 or scanning_raw:
+                    row[key] = "partial"
+                    row[f"{key}_label"] = "发料中" if scanning_raw else "部分发"
+                    row[f"{key}_doc_id"] = acting_doc
+                elif kind in done_kinds:
+                    row[key] = "issued"
+                    row[f"{key}_label"] = "已领用"
+                    row[f"{key}_doc_id"] = 0
+                elif kind in ("SMT", "DIP") and route_wants and not closed:
+                    row[key] = "open"
+                    row[f"{key}_label"] = "未发"
+                    row[f"{key}_doc_id"] = 0
                 continue
             need_total = 0.0
             got_total = 0.0
@@ -1409,23 +2051,73 @@ def batch_pick_group_status(db: Session, orders: list) -> dict[str, dict]:
                 if need <= 1e-6:
                     continue
                 need_total = round(need_total + need, 4)
-                got_total = round(got_total + min(need, float(issued.get(code) or 0)), 4)
+                issued_qty = float(issued.get(code) or 0)
+                # 同一订单的分仓只计一次；与实发取较大者，再按需求封顶
+                ls_qty = _order_line_side_cover_qty_from_index(ls_index, cust_so, code, kind)
+                got_total = round(
+                    got_total + min(need, _shortage_covered_qty(issued_qty, ls_qty)),
+                    4,
+                )
             done = order_qty > 0 and need_total > 1e-6 and got_total + 1e-6 >= need_total
             partial = got_total > 1e-6 and not done
-            scanning = kind in progress_mounts and not done
-            if done:
+            scanning = scanning_raw and not done
+            # 无可作业发料单（无草稿/待发/扫码中）且无待领用：与 prepare「无需再发/领用完毕」同口径
+            no_open_pick = acting_doc <= 0 and not scanning and pending_doc <= 0
+            if done and pending_doc > 0:
+                # 仓库已入线边，车间待确认领用
+                row[key] = "ready"
+                row[f"{key}_label"] = "待领用"
+                row[f"{key}_doc_id"] = pending_doc
+            elif done:
                 row[key] = "issued"
-                row[f"{key}_label"] = "已发"
-            elif closed and not partial and not scanning:
+                row[f"{key}_label"] = "已领用"
+                row[f"{key}_doc_id"] = 0
+            elif closed and not partial and not scanning and pending_doc <= 0:
                 # 结案且无发料流水：不展示「未发」，避免误导
                 continue
-            elif partial or scanning:
+            elif pending_doc > 0:
+                # 分批：部分已入线边待领用（优先于「部分发」）
+                row[key] = "ready"
+                row[f"{key}_label"] = "待领用"
+                row[f"{key}_doc_id"] = pending_doc
+            elif acting_doc > 0 or scanning:
                 row[key] = "partial"
                 row[f"{key}_label"] = "发料中" if scanning and not partial else "部分发"
+                row[f"{key}_doc_id"] = acting_doc
+            elif partial and no_open_pick:
+                # BOM 缺口仍在，但发料单已确认/领用完毕、不能再开单 → 显示已领用，勿再点出发料
+                row[key] = "issued"
+                row[f"{key}_label"] = "已领用"
+                row[f"{key}_doc_id"] = 0
+            elif partial:
+                row[key] = "partial"
+                row[f"{key}_label"] = "部分发"
+                row[f"{key}_doc_id"] = 0
             else:
                 row[key] = "open"
                 row[f"{key}_label"] = "未发"
+                row[f"{key}_doc_id"] = acting_doc
+        book = round(
+            max((float(getattr(m, "issued_sets", 0) or 0) for m in linked), default=0.0),
+            4,
+        )
+        bid = int(getattr(order, "bom_model_id", 0) or 0)
+        row["book_issued_sets"] = book
+        row["progress_issued_sets"] = progress_issued_sets_from_parts(
+            db,
+            linked,
+            parts=all_parts_by_bom.get(bid) or [],
+            issued_net=dict(issued),
+            order_qty=order_qty,
+            ls_index=ls_index,
+            contexts=cust_so if linked else None,
+        )
         out[lk] = row
+    _PICK_STATUS_CACHE[cache_key] = (now, out)
+    if len(_PICK_STATUS_CACHE) > _PICK_STATUS_CACHE_MAX:
+        oldest = sorted(_PICK_STATUS_CACHE.items(), key=lambda kv: kv[1][0])
+        for k, _ in oldest[: max(1, len(oldest) - _PICK_STATUS_CACHE_MAX)]:
+            _PICK_STATUS_CACHE.pop(k, None)
     return out
 
 
@@ -1450,23 +2142,26 @@ def _required_map(db: Session, mo: ProductionOrder) -> dict[str, float]:
 
 
 def _assert_pick_room(db: Session, mo: ProductionOrder, kind: str, lines: list) -> None:
-    """领/补不能超过应领−已领；退不能超过已领。"""
+    """领/补不能超过应领−已领；退不能超过已领。数量取实发（received_qty），SMT 超计划仍不得超应领。"""
     if kind not in ("issue", "supplement", "return"):
-        return
-    required = _required_map(db, mo)
-    if not required:
         return
     from engineering_service import normalize_code
 
+    required = _required_map(db, mo)
     net = _net_issued_map(db, mo)
     overs: list[str] = []
     for ln in lines:
         if isinstance(ln, dict):
             code = (ln.get("material_code") or "").strip()
-            qty = float(ln.get("qty") or 0)
+            if "received_qty" in ln and ln.get("received_qty") is not None:
+                qty = float(ln.get("received_qty") or 0)
+            else:
+                qty = float(ln.get("qty") or 0)
+            plan = float(ln.get("qty") or 0)
         else:
             code = (ln.material_code or "").strip()
-            qty = float(ln.qty or 0)
+            qty = _line_post_qty(ln)
+            plan = float(ln.qty or 0)
         if qty <= 0:
             continue
         key = normalize_code(code)
@@ -1475,10 +2170,17 @@ def _assert_pick_room(db: Session, mo: ProductionOrder, kind: str, lines: list) 
             if qty > issued + 1e-6:
                 overs.append(f"{code} 已领 {issued:g}，不能退 {qty:g}")
             continue
-        need = round(float(required.get(key) or 0), 4)
-        remain = round(max(0.0, need - issued), 4)
-        if qty > remain + 1e-6:
-            overs.append(f"{code} 应领 {need:g}，已领 {issued:g}，还能领 {remain:g}，本次 {qty:g}")
+        if required:
+            need = round(float(required.get(key) or 0), 4)
+            remain = round(max(0.0, need - issued), 4)
+            if qty > remain + 1e-6:
+                overs.append(
+                    f"{code} 应领 {need:g}，已领 {issued:g}，还能领 {remain:g}，本次 {qty:g}"
+                )
+        else:
+            # 无 BOM：不得超本行计划
+            if qty > plan + 1e-6:
+                overs.append(f"{code} 无 BOM 应领，实发 {qty:g} 不能大于计划 {plan:g}")
     if overs:
         raise ValueError("超过应领：" + "；".join(overs))
 
@@ -1532,7 +2234,82 @@ def _mo_line_side_context(db: Session, mo: ProductionOrder) -> tuple[str, str]:
             cust = (getattr(so, "customer_code", None) or "").strip()
             if not so_no:
                 so_no = (getattr(so, "external_po_no", None) or so.so_no or "").strip()
+    # 线边欠料覆盖用的订单键：有唯一子单时不用母单 PO80 无 -N。多子单对不上料号则保持原号，避免猜错仓。
+    if so_no:
+        try:
+            from engineering_service import prefer_child_issue_key
+
+            preferred = prefer_child_issue_key(db, so_no, model_code=(mo.material_code or ""))
+            if preferred:
+                so_no = preferred
+        except Exception:
+            pass
     return cust, so_no
+
+
+def _line_side_owner_covers(owner: str, bin_u: str, *, cust: str, so_no: str) -> bool:
+    """这条线边货主能否抵本单欠料。裸仓（无客户且无订单）不能抵任何销售订单。"""
+    from master_data_service import line_side_bin
+
+    raw = (owner or "").strip()
+    if line_side_bin(raw) != (bin_u or "").strip().upper():
+        return False
+    parts = raw.split("|")
+    row_cust = (parts[1] if len(parts) > 1 else "").strip().upper()
+    row_so = (parts[2] if len(parts) > 2 else "").strip()
+    # 没有「客户|订单」后缀的裸仓是未分单结存，不能拿去顶任意订单的缺口
+    if not row_cust and not row_so:
+        return False
+    so_u = (so_no or "").strip()
+    cust_u = (cust or "").strip().upper()
+    if so_u and row_so and row_so != so_u:
+        return False
+    if cust_u and row_cust and row_cust != cust_u:
+        return False
+    # 已有订单号时只认同单分仓；只挂客户、没挂订单的仓不算本单
+    if so_u and not row_so:
+        return False
+    return True
+
+
+def _shortage_covered_qty(issued_qty: float, line_side_qty: float) -> float:
+    """实发与本单分仓结存的覆盖量，重叠只算一次。
+
+    发料入线边后，分仓结存里含尚未领出的实发。两者相加再按需求封顶，会把同一批料算两次，造成虚齐套。
+    实发单独表示已经调给本单的数量；分仓结存只在高于实发时，多出来的部分才额外覆盖。两者取较大者。
+    """
+    return round(max(0.0, float(issued_qty or 0), float(line_side_qty or 0)), 4)
+
+
+def _order_line_side_cover_qty(
+    db: Session,
+    mos: list[ProductionOrder],
+    contexts: list[tuple[str, str]],
+    material_code: str,
+    mount_group: str,
+) -> float:
+    """多张加工单挂同一客户+订单时，分仓结存只计一次。"""
+    seen: set[tuple[str, str]] = set()
+    total = 0.0
+    for mo, ctx in zip(mos, contexts):
+        cust, so_no = ctx
+        key = ((cust or "").strip().upper(), (so_no or "").strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        total = round(
+            total
+            + _line_side_cover_qty(
+                db,
+                mo,
+                material_code,
+                mount_group,
+                cust=cust,
+                so_no=so_no,
+            ),
+            4,
+        )
+    return total
 
 
 def _line_side_cover_qty(
@@ -1544,14 +2321,17 @@ def _line_side_cover_qty(
     cust: str = "",
     so_no: str = "",
 ) -> float:
-    """本单对应工序线边仓结存（同客户+同订单；含未分单的裸 LS-*）。
+    """本单对应工序的订单分仓结存（同客户+同订单）。不含未分单裸仓。
 
-    线边已够计划时不再开仓库备料/发料行；只统计本单货主，不拿别的订单库存顶本单。
+    线边已够计划时不再开仓库备料/发料行；只统计本单货主，不拿别的订单或裸仓库存顶本单。
     """
     from engineering_service import normalize_code
-    from master_data_service import LINE_SIDE_BY_MOUNT, line_side_bin
+    from master_data_service import LINE_SIDE_BY_MOUNT
 
     mg = normalize_mount_group(mount_group) if (mount_group or "").strip() else ""
+    # 「其他」与 SMT 共用 SMT 线边仓（建单默认 LS-SMT）
+    if mg == "OTHER":
+        mg = "SMT"
     bin_u = LINE_SIDE_BY_MOUNT.get(mg, "")
     if not bin_u:
         return 0.0
@@ -1582,28 +2362,14 @@ def _line_side_cover_qty(
         if normalize_code(r.material_code) != key:
             continue
         owner = (r.customer_id or "").strip()
-        if line_side_bin(owner) != bin_u:
-            continue
-        parts = owner.split("|")
-        # 未分单裸仓，可顶本单缺口
-        if owner == bin_u or len(parts) == 1:
-            total = round(total + float(r.qty or 0), 4)
-            continue
-        row_cust = (parts[1] if len(parts) > 1 else "").strip().upper()
-        row_so = (parts[2] if len(parts) > 2 else "").strip()
-        if so_u and row_so and row_so != so_u:
-            continue
-        if cust_u and row_cust and row_cust != cust_u:
-            continue
-        # 有订单号时只认同单；仅客户分仓且无订单时也认
-        if so_u and not row_so:
+        if not _line_side_owner_covers(owner, bin_u, cust=cust_u, so_no=so_u):
             continue
         total = round(total + float(r.qty or 0), 4)
     return total
 
 
 def _trim_open_issue_to_remain(db: Session, mo: ProductionOrder, doc: ProdMaterialDoc) -> None:
-    """草稿/已审（未入线边）发料单：按「应领−已实发−本单线边结存」改行；全够则作废空单。
+    """草稿/已审（未入线边）发料单：按「应领 − 实发与本单分仓结存的覆盖量」改行；全够则作废空单。
 
     已入线边/已确认的单据不改（结存本身来自该单，避免误删）。
     """
@@ -1624,12 +2390,12 @@ def _trim_open_issue_to_remain(db: Session, mo: ProductionOrder, doc: ProdMateri
     for ln in lines:
         key = normalize_code(ln.material_code)
         issued = round(max(0.0, float(net.get(key) or 0)), 4)
-        remain = round(max(0.0, float(required.get(key) or 0) - issued), 4)
+        need = round(float(required.get(key) or 0), 4)
         line_mg = mg or mount_map.get(key, "OTHER")
         ls = _line_side_cover_qty(
             db, mo, ln.material_code or "", line_mg, cust=cust, so_no=so_no
         )
-        remain = round(max(0.0, remain - ls), 4)
+        remain = round(max(0.0, need - _shortage_covered_qty(issued, ls)), 4)
         if remain <= 1e-6:
             # 已领齐或线边已够：多余备料行直接去掉（含重复开的已扫行）
             db.delete(ln)
@@ -1649,6 +2415,59 @@ def _trim_open_issue_to_remain(db: Session, mo: ProductionOrder, doc: ProdMateri
 def _trim_draft_to_remain(db: Session, mo: ProductionOrder, doc: ProdMaterialDoc) -> None:
     """兼容旧名：裁剪未入线边的发料单。"""
     _trim_open_issue_to_remain(db, mo, doc)
+
+
+def purge_fully_issued_open_docs(
+    db: Session,
+    *,
+    doc_ids: list[int] | None = None,
+    mo_ids: list[int] | None = None,
+) -> int:
+    """轻量收口：草稿/已审发料单若应领已满（或线边已够），裁行并作废空单。
+
+    发料计划列表默认不跑 ensure_open_issue_plans，否则已发齐的「已审核待发」会一直挂着
+    一键调拨/发出入口。本函数只处理给定单据或工单，避免全库扫。
+    """
+    q = db.query(ProdMaterialDoc).filter(
+        ProdMaterialDoc.kind.in_(("issue", "supplement")),
+        ProdMaterialDoc.status.in_(("draft", "audited")),
+    )
+    if doc_ids:
+        ids = [int(x) for x in doc_ids if int(x or 0) > 0]
+        if not ids:
+            return 0
+        q = q.filter(ProdMaterialDoc.id.in_(ids))
+    elif mo_ids:
+        mids = [int(x) for x in mo_ids if int(x or 0) > 0]
+        if not mids:
+            return 0
+        q = q.filter(ProdMaterialDoc.mo_id.in_(mids))
+    docs = q.all()
+    if not docs:
+        return 0
+    mo_cache: dict[int, ProductionOrder | None] = {}
+    voided = 0
+    for doc in docs:
+        mid = int(doc.mo_id or 0)
+        if mid not in mo_cache:
+            mo_cache[mid] = (
+                db.query(ProductionOrder).filter(ProductionOrder.id == mid).first()
+                if mid > 0
+                else None
+            )
+        mo = mo_cache[mid]
+        if not mo:
+            continue
+        before = (doc.status or "").strip()
+        try:
+            _trim_open_issue_to_remain(db, mo, doc)
+        except ValueError:
+            pass
+        if before != "void" and (doc.status or "").strip() == "void":
+            voided += 1
+    if voided:
+        db.flush()
+    return voided
 
 
 _MG_TAG_RE = re.compile(r"\[\[MG:([A-Z]+)\]\]")
@@ -1679,6 +2498,27 @@ def parse_doc_mount_group(remark: str | None) -> str:
     return normalize_mount_group(m.group(1))
 
 
+def effective_pick_mount_group(doc: ProdMaterialDoc) -> str:
+    """发料单在进度「SMT/DIP/组装」列上的有效工艺段。
+
+    进 SMT/DIP/组装线边仓的「其他」单，按目标仓归入对应列，避免已领用仍显示发料。
+    """
+    from master_data_service import LINE_SIDE_PROCESS_LABELS, line_side_bin
+
+    mg = parse_doc_mount_group(doc.remark)
+    if mg in ("SMT", "DIP", "ASSY"):
+        return mg
+    saved = (getattr(doc, "line_wh_code", None) or "").strip()
+    bin_u = line_side_bin(saved) or saved.upper()
+    if not bin_u or bin_u not in LINE_SIDE_PROCESS_LABELS:
+        # 与 line_side_bin_for_doc 一致：未标工艺段的旧单默认 SMT 仓
+        if mg == "OTHER" or not mg:
+            bin_u = "LS-SMT"
+        else:
+            return ""
+    return LINE_SIDE_PROCESS_LABELS.get(bin_u, "") or ""
+
+
 def stamp_mount_group_remark(remark: str, mount_group: str) -> str:
     g = normalize_mount_group(mount_group)
     base = _MG_TAG_RE.sub("", remark or "").strip()
@@ -1686,11 +2526,172 @@ def stamp_mount_group_remark(remark: str, mount_group: str) -> str:
     label = mount_group_label(g)
     # 兼容旧备注里的「领料」字样，统一为调拨发料
     base = base.replace(f"{label}领料", f"{label}调拨发料")
+    # 历史「其他调拨发料」改标 SMT 后去掉易混淆字样
+    if g == "SMT":
+        base = base.replace("其他调拨发料", "SMT调拨发料").replace("其他领料", "SMT调拨发料")
     if base:
         if label not in base:
             base = f"{label}调拨发料 {base}"
         return f"{tag} {base}".strip()
     return f"{tag} {label}调拨发料"
+
+
+def prepare_chain_pick(
+    db: Session,
+    *,
+    mo_id: int,
+    mount_group: str,
+    user: str = "",
+) -> dict:
+    """全链路「发料/发料中」：确保该工艺段有已审核发料单，返回可扫码 doc_id。
+
+    步骤：补开缺失草稿 → 自动审核草稿 → 返回最新可作业单据。
+    """
+    mg = normalize_mount_group(mount_group)
+    if mg not in ("SMT", "DIP", "ASSY"):
+        raise ValueError("工艺段须为 SMT / DIP / 组装")
+    mo = db.query(ProductionOrder).filter(ProductionOrder.id == int(mo_id)).first()
+    if not mo or (mo.status or "") == "void":
+        raise ValueError("加工单不存在")
+
+    # 强制 BOM 单：加工单漏绑时从销售行回填，避免「齐套了却发不了料」
+    ensure_mo_bom_bound(db, mo)
+
+    ensure_open_issue_plans(db, user=user or "chain-pick")
+    db.flush()
+
+    def _docs() -> list[ProdMaterialDoc]:
+        rows = (
+            db.query(ProdMaterialDoc)
+            .filter(
+                ProdMaterialDoc.mo_id == int(mo.id),
+                ProdMaterialDoc.kind.in_(("issue", "supplement")),
+                ProdMaterialDoc.status != "void",
+            )
+            .order_by(ProdMaterialDoc.id.desc())
+            .all()
+        )
+        out = []
+        for d in rows:
+            if effective_pick_mount_group(d) == mg:
+                out.append(d)
+        return out
+
+    docs = _docs()
+    # 没有该段单：尝试按工艺段再建
+    if not docs:
+        try:
+            create_material_doc(
+                db,
+                mo_id=int(mo.id),
+                kind="issue",
+                from_bom=True,
+                mount_group=mg,
+                user=user or "chain-pick",
+                remark=f"全链路发料 {mount_group_label(mg)}",
+            )
+            db.flush()
+        except ValueError as e:
+            msg = str(e)
+            if "线边" not in msg and "已发齐" not in msg and "已领齐" not in msg and "没有可发" not in msg:
+                raise
+        docs = _docs()
+
+    if not docs:
+        raise ValueError(f"{mount_group_label(mg)} 无需再发或无可发数量（线边已够/已发齐）")
+
+    # 优先已审/扫码中；否则把最新草稿自动审核
+    for d in docs:
+        st = (d.status or "").strip()
+        if st in ("audited", "received"):
+            return {
+                "doc_id": int(d.id),
+                "doc_no": d.doc_no,
+                "status": st,
+                "mount_group": mg,
+                "mo_id": int(mo.id),
+                "mo_no": mo.mo_no or "",
+            }
+    for d in docs:
+        if (d.status or "").strip() == "confirmed" and not getattr(d, "dept_received_at", None):
+            return {
+                "doc_id": int(d.id),
+                "doc_no": d.doc_no,
+                "status": "confirmed",
+                "mount_group": mg,
+                "mo_id": int(mo.id),
+                "mo_no": mo.mo_no or "",
+                "ready_for_dept": True,
+            }
+    draft = next((d for d in docs if (d.status or "").strip() == "draft"), None)
+    if draft:
+        approve_material_doc(db, int(draft.id), user=user or "chain-pick")
+        db.flush()
+        return {
+            "doc_id": int(draft.id),
+            "doc_no": draft.doc_no,
+            "status": "audited",
+            "mount_group": mg,
+            "mo_id": int(mo.id),
+            "mo_no": mo.mo_no or "",
+            "auto_approved": True,
+        }
+    # 全部已确认且已领用
+    done = next((d for d in docs if (d.status or "").strip() == "confirmed"), None)
+    if done:
+        raise ValueError(f"{mount_group_label(mg)} 已调入线边并领用完毕，无需再发")
+    raise ValueError(f"{mount_group_label(mg)} 发料单状态异常，请到发料计划查看")
+
+
+def find_pending_dept_doc_id(db: Session, *, mo_id: int, mount_group: str) -> int:
+    """全链路待领用：定位该工艺段已入线边未领用的发料单。"""
+    mg = normalize_mount_group(mount_group)
+    rows = (
+        db.query(ProdMaterialDoc)
+        .filter(
+            ProdMaterialDoc.mo_id == int(mo_id),
+            ProdMaterialDoc.kind.in_(("issue", "supplement")),
+            ProdMaterialDoc.status == "confirmed",
+        )
+        .order_by(ProdMaterialDoc.id.desc())
+        .all()
+    )
+    for d in rows:
+        if getattr(d, "dept_received_at", None):
+            continue
+        if effective_pick_mount_group(d) == mg:
+            return int(d.id)
+    return 0
+
+
+def scrub_other_docs_to_smt_wh(db: Session, *, mo_id: int | None = None) -> dict:
+    """历史：目标仓为 SMT 线边仓的「其他」发料单改标为 SMT，与进度列口径一致。"""
+    from master_data_service import line_side_bin
+
+    q = db.query(ProdMaterialDoc).filter(
+        ProdMaterialDoc.kind.in_(("issue", "supplement")),
+        ProdMaterialDoc.status != "void",
+    )
+    if mo_id and int(mo_id) > 0:
+        q = q.filter(ProdMaterialDoc.mo_id == int(mo_id))
+    n = 0
+    for doc in q.all():
+        mg = parse_doc_mount_group(doc.remark)
+        if mg != "OTHER":
+            continue
+        saved = (getattr(doc, "line_wh_code", None) or "").strip()
+        bin_u = line_side_bin(saved) or saved.upper()
+        # 未写死仓码的「其他」单默认进 SMT 仓
+        if bin_u and bin_u != "LS-SMT":
+            continue
+        if not bin_u:
+            doc.line_wh_code = "LS-SMT"
+        doc.remark = stamp_mount_group_remark(doc.remark or "", "SMT")
+        _touch(doc)
+        n += 1
+    if n:
+        db.flush()
+    return {"scrubbed": n}
 
 
 def _bom_line_mount_map(db: Session, mo: ProductionOrder) -> dict[str, str]:
@@ -1734,6 +2735,7 @@ def _bom_line_mount_map(db: Session, mo: ProductionOrder) -> dict[str, str]:
 
 
 def _bom_issue_lines(db: Session, mo: ProductionOrder, *, mount_group: str = "") -> list[dict]:
+    ensure_mo_bom_bound(db, mo)
     if not mo.bom_model_id:
         raise ValueError("生产单未绑定 BOM，请手工填写领料行")
     lines = (
@@ -1759,15 +2761,21 @@ def _bom_issue_lines(db: Session, mo: ProductionOrder, *, mount_group: str = "")
             continue
         key = normalize_code(ln.material_code)
         line_mg = mount_map.get(key, "OTHER")
-        if want and line_mg != want:
+        # 进 SMT 线边仓的「其他」并入 SMT 发料，不再单独开「其他」单
+        if want == "OTHER":
             continue
-        remain = round(max(0.0, need - float(net.get(key) or 0)), 4)
+        if want == "SMT" and line_mg == "OTHER":
+            line_mg = "SMT"
+        elif want and line_mg != want:
+            continue
+        issued = round(max(0.0, float(net.get(key) or 0)), 4)
+        remain = round(max(0.0, need - issued), 4)
         if remain <= 1e-6:
             continue
         ls = _line_side_cover_qty(
             db, mo, ln.material_code or "", line_mg, cust=cust, so_no=so_no
         )
-        remain = round(max(0.0, remain - ls), 4)
+        remain = round(max(0.0, need - _shortage_covered_qty(issued, ls)), 4)
         if remain <= 1e-6:
             continue
         out.append(
@@ -1787,6 +2795,62 @@ def _bom_issue_lines(db: Session, mo: ProductionOrder, *, mount_group: str = "")
     return out
 
 
+def _allowed_issue_mount_groups_for_mo(db: Session, mo: ProductionOrder) -> set[str] | None:
+    """发料可建工艺段。
+
+    - SMT / DIP：以 BOM 贴装为准，不按过站大工序门控。
+      半成品/客供贴片等路线常从「后焊」起，大工序无 SMT，但 BOM 仍有 SMT 料要进 SMT 线边仓。
+    - 组装：须大工序或品名明确含组装，避免误建。
+    """
+    from models import ErpSalesOrderLine
+    from engineering_service import normalize_code
+    from so_eng_process_service import loads_major_processes
+
+    # SMT/DIP 始终开放；无对应 BOM 料时 create_material_doc 会跳过
+    allowed: set[str] = {"SMT", "DIP", "OTHER"}
+
+    majors: list[str] = []
+    goods_name = (mo.material_name or "").strip()
+    so = None
+    if getattr(mo, "source_so_id", None):
+        so = db.get(ErpSalesOrder, int(mo.source_so_id))
+    if so is None and (mo.source_so_no or "").strip():
+        so_no = mo.source_so_no.strip()
+        so = (
+            db.query(ErpSalesOrder)
+            .filter(or_(ErpSalesOrder.so_no == so_no, ErpSalesOrder.external_po_no == so_no))
+            .first()
+        )
+    if so:
+        fg = normalize_code(mo.material_code or "")
+        lines = (
+            db.query(ErpSalesOrderLine)
+            .filter(ErpSalesOrderLine.so_id == int(so.id))
+            .all()
+        )
+        for ln in lines:
+            codes = loads_major_processes(getattr(ln, "major_process_json", "") or "")
+            if not codes:
+                continue
+            if fg and normalize_code(ln.material_code or "") == fg:
+                majors = codes
+                if (ln.material_name or "").strip():
+                    goods_name = ln.material_name.strip()
+                break
+            if not majors:
+                majors = codes
+                if (ln.material_name or "").strip():
+                    goods_name = ln.material_name.strip()
+
+    name_kinds = _pick_kinds_from_goods_name(goods_name)
+    assy_ok = ("ASSY" in _pick_kinds_from_major_codes(majors)) or (
+        bool(name_kinds) and "ASSY" in name_kinds
+    )
+    if assy_ok:
+        allowed.add("ASSY")
+    return allowed
+
+
 def create_bom_issue_docs_by_mount(
     db: Session,
     *,
@@ -1800,8 +2864,17 @@ def create_bom_issue_docs_by_mount(
     # 用户删过整 BOM 发料单：不再按工艺段自动拆补
     if "" in suppressed:
         raise ValueError("已发齐，没有可发数量")
+    mo = db.query(ProductionOrder).filter(ProductionOrder.id == int(mo_id)).first()
+    if mo:
+        ensure_mo_bom_bound(db, mo)
+    allowed = _allowed_issue_mount_groups_for_mo(db, mo) if mo else None
     for g in _MOUNT_GROUP_ORDER:
+        if g == "OTHER":
+            # 「其他」料并入 SMT 发料单，不再单独建「其他→SMT仓」造成进度误判
+            continue
         if g in suppressed:
+            continue
+        if allowed is not None and g not in allowed:
             continue
         try:
             doc = create_material_doc(
@@ -1822,6 +2895,7 @@ def create_bom_issue_docs_by_mount(
                 or "没有可发" in msg
                 or "已发齐" in msg
                 or "线边仓已够" in msg
+                or "至少一行" in msg
             ):
                 continue
             raise
@@ -1830,17 +2904,23 @@ def create_bom_issue_docs_by_mount(
     return docs
 
 
-def material_doc_to_dict(row: ProdMaterialDoc, lines: list[ProdMaterialLine] | None = None) -> dict:
+def material_doc_to_dict(
+    row: ProdMaterialDoc,
+    lines: list[ProdMaterialLine] | None = None,
+    *,
+    resolve_mo: bool = True,
+) -> dict:
     so_id = None
     so_no = ""
-    from sqlalchemy.orm import object_session
+    if resolve_mo:
+        from sqlalchemy.orm import object_session
 
-    sess = object_session(row)
-    if sess and row.mo_id:
-        mo = sess.query(ProductionOrder).filter(ProductionOrder.id == int(row.mo_id)).first()
-        if mo:
-            so_id = mo.source_so_id
-            so_no = mo.source_so_no or ""
+        sess = object_session(row)
+        if sess and row.mo_id:
+            mo = sess.query(ProductionOrder).filter(ProductionOrder.id == int(row.mo_id)).first()
+            if mo:
+                so_id = mo.source_so_id
+                so_no = mo.source_so_no or ""
     mg = parse_doc_mount_group(row.remark)
     from master_data_service import LINE_SIDE_BY_MOUNT, LINE_SIDE_LABELS, line_side_bin
 
@@ -1872,12 +2952,44 @@ def material_doc_to_dict(row: ProdMaterialDoc, lines: list[ProdMaterialLine] | N
         "dept_received": bool(getattr(row, "dept_received_at", None)),
         "line_wh_code": wh_code,
         "line_wh_name": "",
+        "source": getattr(row, "source", "") or "",
+        "ticket_id": getattr(row, "ticket_id", None),
+        "supplement_category": getattr(row, "supplement_category", "") or "",
+        "shop_segment": getattr(row, "shop_segment", "") or "",
+        "l1_by": getattr(row, "l1_by", "") or "",
+        "l1_at": getattr(row, "l1_at", None),
+        "l2_by": getattr(row, "l2_by", "") or "",
+        "l2_at": getattr(row, "l2_at", None),
         "created_at": row.created_at,
     }
     d["line_wh_name"] = LINE_SIDE_LABELS.get((d["line_wh_code"] or "").upper(), "")
-    # 展示状态：已调入线边后细分「待领出 / 已领出」
+    cat = (d.get("supplement_category") or "").strip()
+    src = (d.get("source") or "").strip()
+    _SUPP_CAT_LABEL = {
+        "repair_fail": "维修坏料补料",
+        "loss": "生产超损补料",
+        "repair": "维修坏料补料",
+    }
+    d["supplement_category_label"] = _SUPP_CAT_LABEL.get(cat, cat)
+    if cat == "repair_fail" or src in ("repair",) or (src == "shop_supp" and cat == "repair_fail"):
+        d["kind_label"] = "维修补料"
+    elif cat == "loss" or (src == "shop_supp" and cat == "loss"):
+        d["kind_label"] = "超损补料"
+    elif (row.kind or "") == "supplement" or src == "shop_supp":
+        d["kind_label"] = d["supplement_category_label"] or "车间申补"
+    elif (row.kind or "") == "return":
+        d["kind_label"] = "线边退仓"
+    else:
+        d["kind_label"] = "调拨发料"
+    # 展示状态：已调入线边后细分「待领用 / 已领用」
     if (row.status or "") == "confirmed":
-        d["status_label"] = "已领出" if d["dept_received"] else "待领出"
+        d["status_label"] = "已领用" if d["dept_received"] else "待领用"
+    elif (row.status or "") == "l1_ok":
+        d["status_label"] = "待二级审核"
+    elif (row.status or "") == "draft" and (
+        src in ("shop_supp", "repair", "loss") or cat
+    ):
+        d["status_label"] = "待一级审核"
     else:
         d["status_label"] = ""
     if lines is not None:
@@ -1898,7 +3010,7 @@ def material_doc_to_dict(row: ProdMaterialDoc, lines: list[ProdMaterialLine] | N
 
 
 def attach_next_station(db: Session, items: list[dict]) -> None:
-    """已确认领料/补料：先从线边仓领出，再进工序。"""
+    """已入线边：车间确认领用后进工序；待领用不再跳线边仓作业页。"""
     from board_progress import progress_for_mo
 
     cache: dict[int, tuple[str, str]] = {}
@@ -1909,12 +3021,9 @@ def attach_next_station(db: Session, items: list[dict]) -> None:
             it["next_label"] = ""
             continue
         if not it.get("dept_received"):
-            mg = (it.get("mount_group") or "").strip().upper() or "SMT"
-            bin_u = "LS-DIP" if mg == "DIP" else "LS-ASSY" if mg == "ASSY" else "LS-SMT"
-            it["next_path"] = (
-                f"/warehouse/line-side?tab=receive&bin={bin_u}&doc_id={int(it.get('id') or 0)}"
-            )
-            it["next_label"] = "线边领料"
+            # 本页可直接确认领用；进度页 SMT/DIP/组装 也可一键领用
+            it["next_path"] = ""
+            it["next_label"] = ""
             continue
         if mo_id not in cache:
             mo = db.query(ProductionOrder).filter(ProductionOrder.id == mo_id).first()
@@ -1929,7 +3038,10 @@ def attach_next_station(db: Session, items: list[dict]) -> None:
 
 
 def fill_issue_line_profiles(db: Session, items: list[dict]) -> None:
-    """领料单补订单上下文（销售单/客户/成品/数量）与明细品名、规格、位号。"""
+    """领料单补订单上下文（销售单/客户/成品/数量）与明细品名、规格、位号。
+
+    列表轻载（无 lines）时只补单据头，不拉 BOM/货品明细，加快发料计划首屏。
+    """
     from engineering_service import normalize_code
 
     from models import BomLine, ErpSalesOrder, ErpStockProduct
@@ -1944,28 +3056,30 @@ def fill_issue_line_profiles(db: Session, items: list[dict]) -> None:
     if so_ids:
         for so in db.query(ErpSalesOrder).filter(ErpSalesOrder.id.in_(tuple(so_ids))).all():
             sos[so.id] = so
-    bom_ids = {int(mo.bom_model_id) for mo in mos.values() if mo.bom_model_id}
+    need_line_enrich = any(it.get("lines") for it in items)
     bom_by: dict[int, dict[str, BomLine]] = {}
-    if bom_ids:
-        for bl in (
-            db.query(BomLine)
-            .filter(BomLine.bom_model_id.in_(tuple(bom_ids)), BomLine.is_active.is_(True))
-            .all()
-        ):
-            bucket = bom_by.setdefault(int(bl.bom_model_id), {})
-            key = normalize_code(bl.material_code)
-            if key and key not in bucket:
-                bucket[key] = bl
-    codes = {
-        (ln.get("material_code") or "").strip()
-        for it in items
-        for ln in (it.get("lines") or [])
-        if (ln.get("material_code") or "").strip()
-    }
-    goods = {}
-    if codes:
-        for row in db.query(ErpStockProduct).filter(ErpStockProduct.material_code.in_(tuple(codes))).all():
-            goods[normalize_code(row.material_code)] = row
+    goods: dict = {}
+    if need_line_enrich:
+        bom_ids = {int(mo.bom_model_id) for mo in mos.values() if mo.bom_model_id}
+        if bom_ids:
+            for bl in (
+                db.query(BomLine)
+                .filter(BomLine.bom_model_id.in_(tuple(bom_ids)), BomLine.is_active.is_(True))
+                .all()
+            ):
+                bucket = bom_by.setdefault(int(bl.bom_model_id), {})
+                key = normalize_code(bl.material_code)
+                if key and key not in bucket:
+                    bucket[key] = bl
+        codes = {
+            (ln.get("material_code") or "").strip()
+            for it in items
+            for ln in (it.get("lines") or [])
+            if (ln.get("material_code") or "").strip()
+        }
+        if codes:
+            for row in db.query(ErpStockProduct).filter(ErpStockProduct.material_code.in_(tuple(codes))).all():
+                goods[normalize_code(row.material_code)] = row
     for it in items:
         mo = mos.get(int(it.get("mo_id") or 0))
         so = sos.get(int(mo.source_so_id)) if mo and mo.source_so_id else None
@@ -2020,12 +3134,81 @@ def get_material_doc(db: Session, doc_id: int) -> tuple[ProdMaterialDoc, list[Pr
     return row, lines
 
 
-def list_material_docs(db: Session, *, kind: str = "", mo_id: Optional[int] = None, limit: int = 500) -> list[ProdMaterialDoc]:
+def _consolidate_open_issue_by_mount(db: Session, mo_id: int) -> int:
+    """同工单同工艺段进行中单据去重：只留一张（优先已审/有实发），其余作废。"""
+    open_docs = (
+        db.query(ProdMaterialDoc)
+        .filter(
+            ProdMaterialDoc.mo_id == int(mo_id),
+            ProdMaterialDoc.kind == "issue",
+            ProdMaterialDoc.status.in_(("draft", "audited")),
+        )
+        .order_by(ProdMaterialDoc.id.asc())
+        .all()
+    )
+    if len(open_docs) <= 1:
+        return 0
+    buckets: dict[str, list[ProdMaterialDoc]] = {}
+    for d in open_docs:
+        key = parse_doc_mount_group(d.remark) or "_"
+        buckets.setdefault(key, []).append(d)
+    voided = 0
+    for group in buckets.values():
+        if len(group) <= 1:
+            continue
+
+        def _score(doc: ProdMaterialDoc) -> tuple[int, float, int]:
+            st_pri = 2 if (doc.status or "") == "audited" else 1
+            recv = 0.0
+            for ln in db.query(ProdMaterialLine).filter(ProdMaterialLine.doc_id == doc.id).all():
+                recv += float(getattr(ln, "received_qty", None) or 0)
+            return (st_pri, recv, int(doc.id or 0))
+
+        keep = max(group, key=_score)
+        for d in group:
+            if int(d.id) == int(keep.id):
+                continue
+            remark = (d.remark or "").strip()
+            if "[[DUP_VOID]]" not in remark:
+                remark = f"{remark} [[DUP_VOID]]".strip()
+            d.remark = remark
+            d.status = "void"
+            voided += 1
+        try:
+            mo = db.query(ProductionOrder).filter(ProductionOrder.id == int(mo_id)).first()
+            if mo:
+                _trim_open_issue_to_remain(db, mo, keep)
+        except ValueError:
+            pass
+    if voided:
+        db.flush()
+    return voided
+
+
+def list_material_docs(
+    db: Session,
+    *,
+    kind: str = "",
+    mo_id: Optional[int] = None,
+    limit: int = 500,
+    include_confirmed: bool | None = None,
+) -> list[ProdMaterialDoc]:
+    """发料/调拨单据列表。
+
+    默认（未指定 mo_id 时）不含已入线边的 confirmed，避免历史单占满 500 条上限把待发单挤掉。
+    指定 mo_id 时默认含全状态（单工单明细要看齐）。线边领料等入口显式 include_confirmed=True。
+    """
     q = db.query(ProdMaterialDoc).filter(ProdMaterialDoc.status != "void")
     if kind.strip():
         q = q.filter(ProdMaterialDoc.kind == kind.strip())
     if mo_id:
         q = q.filter(ProdMaterialDoc.mo_id == mo_id)
+    # None → 无 mo 时排除 confirmed；有 mo 时全含
+    want_confirmed = bool(include_confirmed) if include_confirmed is not None else bool(mo_id)
+    if not want_confirmed:
+        q = q.filter(
+            ProdMaterialDoc.status.in_(("draft", "l1_ok", "audited", "received"))
+        )
     return q.order_by(ProdMaterialDoc.id.desc()).limit(limit).all()
 
 
@@ -2039,6 +3222,9 @@ def create_material_doc(
     mount_group: str = "",
     user: str,
     remark: str = "",
+    source: str = "",
+    ticket_id: int | None = None,
+    require_ticket: bool | None = None,
 ) -> ProdMaterialDoc:
     mo = get_mo(db, mo_id)
     if mo.status in ("void", "closed", "draft"):
@@ -2046,29 +3232,32 @@ def create_material_doc(
     k = (kind or "issue").strip()
     if k not in ("issue", "supplement", "return"):
         raise ValueError("kind 须为 issue/supplement/return")
+    if from_bom and k in ("issue", "supplement"):
+        ensure_mo_bom_bound(db, mo)
     mg = normalize_mount_group(mount_group) if (mount_group or "").strip() else ""
     from master_data_service import LINE_SIDE_BY_MOUNT
 
     if from_bom and k == "issue":
-        drafts = (
+        # 同工单同工艺段：进行中单据（草稿/已审）只保留一张并刷新，禁止再开新单
+        open_docs = (
             db.query(ProdMaterialDoc)
             .filter(
                 ProdMaterialDoc.mo_id == mo.id,
                 ProdMaterialDoc.kind == "issue",
-                ProdMaterialDoc.status == "draft",
+                ProdMaterialDoc.status.in_(("draft", "audited")),
             )
             .order_by(ProdMaterialDoc.id.desc())
             .all()
         )
         existing = None
-        for d in drafts:
+        for d in open_docs:
             dg = parse_doc_mount_group(d.remark)
             if mg:
                 if dg == mg:
                     existing = d
                     break
             elif not dg:
-                # 未指定工艺段：只复用旧的「整 BOM」草稿，不吞掉已拆的 SMT/DIP 单
+                # 未指定工艺段：只复用旧的「整 BOM」单，不吞掉已拆的 SMT/DIP 单
                 existing = d
                 break
         if existing:
@@ -2092,6 +3281,12 @@ def create_material_doc(
         raise ValueError("物料单至少一行")
     remark_final = stamp_mount_group_remark(remark or "", mg) if mg else (remark or "")
     line_wh = LINE_SIDE_BY_MOUNT.get(mg, "") if mg else ""
+    src = (source or "").strip()
+    tid = int(ticket_id) if ticket_id else None
+    # 旧 repair 源默认强制挂票；车间申补 shop_supp 由上层按类别校验
+    must_ticket = require_ticket if require_ticket is not None else (src == "repair")
+    if must_ticket and not tid:
+        raise ValueError("维修补料须带 ticket_id")
     doc = ProdMaterialDoc(
         doc_no=next_doc_number(db, doc_type),
         kind=k,
@@ -2100,6 +3295,8 @@ def create_material_doc(
         status="draft",
         remark=remark_final,
         line_wh_code=line_wh,
+        source=src,
+        ticket_id=tid,
         created_by=user,
     )
     db.add(doc)
@@ -2132,10 +3329,11 @@ def create_material_doc(
 
 
 def _release_and_sync_issue_plan(db: Session, mo: ProductionOrder, *, user: str) -> list[ProdMaterialDoc]:
-    """生产计划下达后：加工单立即下达，并按 BOM 生成发料计划草稿（不扣库存）。"""
+    """排产计划下达后：加工单立即下达，并按 BOM 生成发料计划草稿（不扣库存）。"""
     if (mo.status or "") == "draft":
         set_mo_status(db, mo.id, "released", user=user)
         mo = get_mo(db, mo.id)
+    ensure_mo_bom_bound(db, mo)
     if not mo.bom_model_id:
         return []
     try:
@@ -2143,7 +3341,7 @@ def _release_and_sync_issue_plan(db: Session, mo: ProductionOrder, *, user: str)
             db,
             mo_id=mo.id,
             user=user,
-            remark="生产计划下达同步发料计划",
+            remark="排产计划下达同步发料计划",
         )
     except ValueError:
         try:
@@ -2154,18 +3352,29 @@ def _release_and_sync_issue_plan(db: Session, mo: ProductionOrder, *, user: str)
                     kind="issue",
                     from_bom=True,
                     user=user,
-                    remark="生产计划下达同步发料计划",
+                    remark="排产计划下达同步发料计划",
                 )
             ]
         except ValueError:
             return []
 
 
-def ensure_open_issue_plans(db: Session, *, user: str = "") -> list[ProdMaterialDoc]:
+def ensure_open_issue_plans(
+    db: Session,
+    *,
+    user: str = "",
+    mode: str = "light",
+) -> list[ProdMaterialDoc]:
     """已下达加工单补生成发料草稿；已有部分调拨的，按未发齐数量补「分批剩余」草稿。
 
     用户主动删除的发料单带 [[NO_AUTO_ISSUE]]，对应工艺段不再自动补；删光后也不整单重建。
+    同工单同工艺段进行中只保留一张（草稿/已审复用刷新，不重复建单）。
+
+    mode:
+      - light（默认，列表刷新）：只给「完全没有发料单」的工单补草稿；不做全库裁行/分批重算
+      - full：原逻辑（去重、裁行、分批剩余），较慢，适合后台维护
     """
+    light = (mode or "light").strip().lower() != "full"
     purge_empty_material_shells(db)
     created: list[ProdMaterialDoc] = []
     mos = (
@@ -2174,6 +3383,22 @@ def ensure_open_issue_plans(db: Session, *, user: str = "") -> list[ProdMaterial
         .order_by(ProductionOrder.id.asc())
         .all()
     )
+    # light：先批量查出已有发料单的 mo，跳过绝大多数工单
+    has_issue_mo_ids: set[int] = set()
+    if light and mos:
+        has_issue_mo_ids = {
+            int(r[0])
+            for r in (
+                db.query(ProdMaterialDoc.mo_id)
+                .filter(
+                    ProdMaterialDoc.kind == "issue",
+                    ProdMaterialDoc.status != "void",
+                    ProdMaterialDoc.mo_id.in_([int(m.id) for m in mos]),
+                )
+                .distinct()
+                .all()
+            )
+        }
     for mo in mos:
         st = (mo.status or "").strip() or "draft"
         if st == "draft":
@@ -2182,21 +3407,28 @@ def ensure_open_issue_plans(db: Session, *, user: str = "") -> list[ProdMaterial
                 plan = db.query(ProductionPlan).filter(ProductionPlan.id == int(mo.source_plan_id)).first()
             if not plan or (plan.status or "") != "released":
                 continue
-        # 线边已够：裁掉草稿/已审发料单中无需再从仓库备的行
-        open_docs = (
-            db.query(ProdMaterialDoc)
-            .filter(
-                ProdMaterialDoc.mo_id == mo.id,
-                ProdMaterialDoc.kind == "issue",
-                ProdMaterialDoc.status.in_(("draft", "audited")),
+        if light and int(mo.id) in has_issue_mo_ids:
+            continue
+        # 漏绑 BOM 的加工单先从销售/计划回填，再补发料
+        ensure_mo_bom_bound(db, mo)
+        if not light:
+            # 先去重：同工艺段多张进行中单据合并为一张
+            _consolidate_open_issue_by_mount(db, int(mo.id))
+            # 线边已够：裁掉草稿/已审发料单中无需再从仓库备的行
+            open_docs = (
+                db.query(ProdMaterialDoc)
+                .filter(
+                    ProdMaterialDoc.mo_id == mo.id,
+                    ProdMaterialDoc.kind == "issue",
+                    ProdMaterialDoc.status.in_(("draft", "audited")),
+                )
+                .all()
             )
-            .all()
-        )
-        for od in open_docs:
-            try:
-                _trim_open_issue_to_remain(db, mo, od)
-            except ValueError:
-                pass
+            for od in open_docs:
+                try:
+                    _trim_open_issue_to_remain(db, mo, od)
+                except ValueError:
+                    pass
         suppressed = _suppressed_issue_mount_groups(db, mo.id)
         has = (
             db.query(ProdMaterialDoc.id)
@@ -2214,7 +3446,9 @@ def ensure_open_issue_plans(db: Session, *, user: str = "") -> list[ProdMaterial
             docs = _release_and_sync_issue_plan(db, mo, user=user or "system")
             created.extend(docs)
             continue
-        # 已有发料单：按实发差额补开/刷新剩余草稿（客户来料后续批）；跳过用户删过的工艺段
+        if light:
+            continue
+        # full：已有发料单按实发差额补开/刷新剩余草稿
         before_ids = {
             int(r[0])
             for r in db.query(ProdMaterialDoc.id)
@@ -2237,7 +3471,7 @@ def ensure_open_issue_plans(db: Session, *, user: str = "") -> list[ProdMaterial
 
 
 def _recalc_issued_sets(db: Session, mo: ProductionOrder) -> float:
-    """已确认领料/补料/退料，按 BOM 每套用量折算已发套数。"""
+    """账面已领套数：仅已确认发料/补料/退料按 BOM 折算（不写线边库存）。"""
     from engineering_service import normalize_code
 
     bom_lines = []
@@ -2273,6 +3507,49 @@ def _recalc_issued_sets(db: Session, mo: ProductionOrder) -> float:
     if not sets:
         return 0.0
     return round(max(0.0, min(sets)), 4)
+
+
+def progress_issued_sets_from_parts(
+    db: Session,
+    mos: list[ProductionOrder],
+    *,
+    parts: list[tuple[str, float, str]],
+    issued_net: dict[str, float],
+    order_qty: float = 0.0,
+    ls_index: dict[str, list[tuple[str, float]]] | None = None,
+    contexts: list[tuple[str, str]] | None = None,
+) -> float:
+    """进度已领套数：实发与本单分仓结存取较大者，按 BOM 取最小套数；不写账面 issued_sets。
+
+    parts: [(material_code, qty_per, mount_group), ...]
+    ls_index/contexts：批量预取时传入，避免按料号 N+1 查库。
+    """
+    if not mos:
+        return 0.0
+    if not parts:
+        return round(max((float(getattr(m, "issued_sets", 0) or 0) for m in mos), default=0.0), 4)
+    ctx = contexts if contexts is not None else [_mo_line_side_context(db, mo) for mo in mos]
+    sets: list[float] = []
+    for code, per, mount in parts:
+        p = float(per or 0)
+        if p <= 1e-9 or not code:
+            continue
+        got = float(issued_net.get(code) or 0)
+        mg = (mount or "SMT").strip().upper() or "SMT"
+        if ls_index is not None:
+            ls = _order_line_side_cover_qty_from_index(ls_index, ctx, code, mg)
+        else:
+            ls = _order_line_side_cover_qty(db, mos, ctx, code, mg)
+        sets.append(_shortage_covered_qty(got, ls) / p)
+    if not sets:
+        return round(max((float(getattr(m, "issued_sets", 0) or 0) for m in mos), default=0.0), 4)
+    out = round(max(0.0, min(sets)), 4)
+    cap = float(order_qty or 0)
+    if cap <= 1e-9:
+        cap = max((float(getattr(m, "qty", 0) or 0) for m in mos), default=0.0)
+    if cap > 1e-9:
+        out = round(min(out, cap), 4)
+    return out
 
 
 def _line_post_qty(ln: ProdMaterialLine) -> float:
@@ -2592,6 +3869,10 @@ def audit_material_doc(db: Session, doc_id: int, *, user: str) -> ProdMaterialDo
     from master_data_service import LINE_SIDE_BY_MOUNT
 
     doc, lines = get_material_doc(db, doc_id)
+    src = (getattr(doc, "source", None) or "").strip()
+    cat = (getattr(doc, "supplement_category", None) or "").strip()
+    if src in ("shop_supp", "repair", "loss") or cat:
+        raise ValueError("车间申补单须走一级/二级审核，不能在发料计划直接审核")
     if doc.status != "draft":
         raise ValueError(f"单据状态 {doc.status} 不可审核，仅草稿可审核")
     if not lines or not any(float(ln.qty or 0) > 1e-9 for ln in lines):
@@ -2606,6 +3887,164 @@ def audit_material_doc(db: Session, doc_id: int, *, user: str) -> ProdMaterialDo
     _touch(doc)
     db.flush()
     return doc
+
+
+def preview_one_click_transfer(db: Session, doc_id: int) -> dict[str, Any]:
+    """一键调拨预览：按主库存现有量建议实发（有多少调多少，默认不超过计划）。
+
+    有 BOM 应领时再按「还能领 = 应领 − 已领」封顶，避免界面建议整单计划、提交却被超过应领挡住。
+    不改单据；前端可改数量后再调 receive_material_doc。
+    """
+    doc, lines = get_material_doc(db, doc_id)
+    if doc.status != "audited":
+        raise ValueError("仅「已审核待发」的发料单可一键调拨（请先审核）")
+    if doc.kind not in ("issue", "supplement"):
+        raise ValueError("仅调拨发料/补料单支持一键调拨")
+    if not lines:
+        raise ValueError("发料单无物料行")
+
+    mo = get_mo(db, doc.mo_id)
+    owner = mo.stock_owner or "kgw"
+    customer_owners = _customer_stock_owners(_so_customer_code(db, mo.source_so_id))
+    soft_for_so = False
+    soft_locks: list = []
+    try:
+        from mc_kitting_lock import soft_locks_for_so
+
+        soft_locks = soft_locks_for_so(db, int(mo.source_so_id)) if mo.source_so_id else []
+        soft_for_so = bool(soft_locks)
+    except Exception:
+        soft_for_so = False
+        soft_locks = []
+
+    from engineering_service import normalize_code
+
+    required = _required_map(db, mo)
+    net = _net_issued_map(db, mo) if required else {}
+    allow_over = parse_doc_mount_group(doc.remark) == "SMT"
+    mg = parse_doc_mount_group(doc.remark) or ""
+    items: list[dict[str, Any]] = []
+    sum_plan = sum_stock = sum_suggest = sum_remain = 0.0
+    short_count = zero_stock = remain_blocked = 0
+    for ln in lines:
+        plan = round(float(ln.qty or 0), 4)
+        mat = _resolve_stock_material(
+            db,
+            preferred_owner=owner,
+            material_code=ln.material_code,
+            material_name=(ln.material_name or "").strip(),
+            extra_owners=customer_owners or None,
+            prefer_physical=soft_for_so,
+        )
+        br = _issuable_breakdown(
+            db,
+            mat,
+            soft_locks=soft_locks or None,
+            material_code=ln.material_code or "",
+        )
+        phys = float(br["physical_qty"])
+        avail = float(br["issuable_qty"])
+        key = normalize_code(ln.material_code)
+        if required:
+            need = round(float(required.get(key) or 0), 4)
+            issued = round(max(0.0, float(net.get(key) or 0)), 4)
+            remain = round(max(0.0, need - issued), 4)
+            cap = remain
+        else:
+            need = 0.0
+            issued = 0.0
+            remain = plan
+            cap = plan
+        # 建议数：计划 ∩ 本单可发 ∩ 还能领（与 receive 校验一致）
+        transferable = round(min(plan, cap), 4) if plan > 1e-9 else 0.0
+        suggest = round(min(transferable, avail), 4) if transferable > 1e-9 else 0.0
+        gap = round(max(0.0, transferable - avail), 4)
+        if plan > 1e-9 and remain <= 1e-9 and required:
+            remain_blocked += 1
+        if gap > 1e-6:
+            short_count += 1
+        if avail <= 1e-9 and transferable > 1e-9:
+            zero_stock += 1
+        sum_plan += plan
+        sum_stock += avail
+        sum_suggest += suggest
+        sum_remain += remain if required else transferable
+        items.append(
+            {
+                "id": ln.id,
+                "material_code": ln.material_code or "",
+                "material_name": ln.material_name or "",
+                "spec": "",
+                "position": "",
+                "unit": ln.unit or "PCS",
+                "plan_qty": plan,
+                "stock_qty": avail,
+                "physical_qty": phys,
+                "locked_qty": br["locked_qty"],
+                "my_hold_qty": br["my_hold_qty"],
+                "unlocked_qty": br["unlocked_qty"],
+                "required_qty": need if required else None,
+                "issued_qty": issued if required else None,
+                "remain_qty": remain if required else plan,
+                "suggest_qty": suggest,
+                "transfer_qty": suggest,
+                "gap_qty": gap,
+                "stock_owner": (mat.customer_id or "").strip(),
+            }
+        )
+
+    data = material_doc_to_dict(doc, lines)
+    fill_issue_line_profiles(db, [data])
+    # 用预览行覆盖 lines（含库存/建议数）
+    code_pos = {(ln.get("material_code") or "").strip(): ln for ln in (data.get("lines") or [])}
+    for it in items:
+        hit = code_pos.get(it["material_code"])
+        if hit:
+            if not it["material_name"]:
+                it["material_name"] = hit.get("material_name") or ""
+            if not it["spec"]:
+                it["spec"] = hit.get("spec") or ""
+            if not it["position"]:
+                it["position"] = hit.get("position") or ""
+            if not it["unit"]:
+                it["unit"] = hit.get("unit") or "PCS"
+
+    # 有 BOM 且本单计划行「还能领」全为 0 → 已发齐，不应再引导调拨
+    planned = [x for x in items if float(x["plan_qty"] or 0) > 1e-9]
+    issue_complete = bool(required) and bool(planned) and all(
+        float(x.get("remain_qty") or 0) <= 1e-9 for x in planned
+    )
+
+    return {
+        "doc_id": doc.id,
+        "doc_no": doc.doc_no or "",
+        "status": doc.status or "",
+        "kind": doc.kind or "",
+        "mo_id": doc.mo_id,
+        "mo_no": data.get("mo_no") or "",
+        "source_so_no": data.get("source_so_no") or "",
+        "customer_name": data.get("customer_name") or "",
+        "pcba_code": data.get("pcba_code") or "",
+        "mount_group": mg or data.get("mount_group") or "",
+        "mount_group_label": data.get("mount_group_label") or mount_group_label(mg),
+        "line_wh_code": data.get("line_wh_code") or "",
+        "line_wh_name": data.get("line_wh_name") or "",
+        "allow_over": allow_over,
+        "issue_complete": issue_complete,
+        "summary": {
+            "line_count": len(items),
+            "plan_qty": round(sum_plan, 4),
+            "stock_qty": round(sum_stock, 4),
+            "suggest_qty": round(sum_suggest, 4),
+            "remain_qty": round(sum_remain, 4),
+            "short_count": short_count,
+            "zero_stock_count": zero_stock,
+            "remain_blocked_count": remain_blocked,
+            "transferable_count": sum(1 for x in items if float(x["suggest_qty"] or 0) > 1e-9),
+            "issue_complete": issue_complete,
+        },
+        "lines": items,
+    }
 
 
 def receive_material_doc(
@@ -2623,7 +4062,9 @@ def receive_material_doc(
     doc, lines = get_material_doc(db, doc_id)
     if doc.status != "audited":
         raise ValueError("请先发料审核，再扫码发出并入线边仓")
-    allow_over = parse_doc_mount_group(doc.remark) == "SMT"
+    mo = get_mo(db, int(doc.mo_id))
+    # SMT 整盘可超本行计划，但仍受应领−已领约束；无 BOM 时不允许超计划
+    allow_over = parse_doc_mount_group(doc.remark) == "SMT" and bool(_required_map(db, mo))
     qty_map = {}
     for raw in line_qtys or []:
         lid = int(raw.get("id") or 0)
@@ -2692,14 +4133,16 @@ def _post_material_stock(
     customer_owners = _customer_stock_owners(_so_customer_code(db, mo.source_so_id))
     from mc_kitting_lock import (
         active_lock_for_so,
-        consume_soft_lock_on_issue,
+        consume_soft_locks_on_issue,
         is_soft_material_lock,
+        soft_locks_for_so,
     )
 
     locked = active_lock_for_so(db, int(mo.source_so_id)) if mo.source_so_id else None
+    soft_locks = soft_locks_for_so(db, int(mo.source_so_id)) if mo.source_so_id else []
     # 旧锁料扣账：领料只记套；新锁帐：领料才真正出库并释放占用
-    soft_locked = bool(locked) and is_soft_material_lock(db, locked)
-    legacy_locked = bool(locked) and not soft_locked
+    soft_locked = bool(soft_locks)
+    legacy_locked = bool(locked) and not soft_locked and not is_soft_material_lock(db, locked)
     shortages: list[str] = []
     resolved: list[tuple[ProdMaterialLine, WarehouseMaterial, float]] = []
     for ln in lines:
@@ -2718,31 +4161,43 @@ def _post_material_stock(
         if doc.kind in ("issue", "supplement") and legacy_locked:
             resolved.append((ln, mat, qty))
         elif doc.kind in ("issue", "supplement") and soft_locked:
-            # 本单软锁：结存未扣；本单发料可用结存（含已锁给本单的量），实发不得超过结存
-            phys = round(float(mat.qty or 0), 4)
-            locked_qty = round(float(mat.locked_qty or 0), 4)
-            if qty > phys + 1e-9:
+            br = _issuable_breakdown(
+                db,
+                mat,
+                soft_locks=soft_locks,
+                material_code=ln.material_code or "",
+            )
+            issuable = float(br["issuable_qty"])
+            if qty > issuable + 1e-9:
                 shortages.append(
-                    f"{ln.material_code} 实发 {qty:g}，结存仅 {phys:g}"
-                    + (f"（本单已锁 {locked_qty:g}，锁料留给本单发，但不能超过结存）" if locked_qty > 1e-9 else "")
+                    f"{ln.material_code} 实发 {qty:g}，本单可发 {issuable:g}"
+                    f"（本单锁 {br['my_hold_qty']:g} + 未锁 {br['unlocked_qty']:g}；"
+                    f"结存 {br['physical_qty']:g} / 他单占用 {br['locked_qty']:g}）"
                 )
             else:
                 resolved.append((ln, mat, qty))
         elif doc.kind in ("issue", "supplement"):
-            avail = _available(mat)
-            phys = round(float(mat.qty or 0), 4)
-            locked_qty = round(float(mat.locked_qty or 0), 4)
+            br = _issuable_breakdown(db, mat, soft_locks=None, material_code=ln.material_code or "")
+            avail = float(br["issuable_qty"])
             if qty > avail + 1e-9:
                 shortages.append(
                     f"{ln.material_code} 实发 {qty:g}，可用 {avail:g}"
-                    + (f"（结存 {phys:g}，已锁 {locked_qty:g}）" if locked_qty > 1e-9 else f"（结存 {phys:g}）")
+                    + (
+                        f"（结存 {br['physical_qty']:g}，已锁 {br['locked_qty']:g}）"
+                        if br["locked_qty"] > 1e-9
+                        else f"（结存 {br['physical_qty']:g}）"
+                    )
                 )
             else:
                 resolved.append((ln, mat, qty))
         else:
             resolved.append((ln, mat, qty))
     if shortages:
-        raise ValueError("库存不足，无法发料：\n" + "；".join(shortages) + "。请先物料入库或采购到货后再发")
+        raise ValueError(
+            "库存不足，无法调拨：\n"
+            + "；".join(shortages)
+            + "。结存含他单已锁；请先入库、解锁他单，或把调拨数改为「本单可发」后再发"
+        )
 
     from warehouse_service import _append_ledger
 
@@ -2761,15 +4216,16 @@ def _post_material_stock(
             else:
                 mat.qty = round(float(mat.qty or 0) - qty, 4)
                 mat.updated_at = _now()
-                if soft_locked and locked:
-                    consume_soft_lock_on_issue(
+                if soft_locked and soft_locks:
+                    consume_soft_locks_on_issue(
                         db,
-                        locked,
+                        soft_locks,
                         material_id=int(mat.id),
                         qty=qty,
                         material_code=ln.material_code or "",
                     )
-                    remark = f"调拨发料扣账（释放锁帐 {locked.lock_no}）{doc.doc_no}"
+                    lock_nos = "、".join((lk.lock_no or str(lk.id)) for lk in soft_locks[:3])
+                    remark = f"调拨发料扣账（释放锁帐 {lock_nos}）{doc.doc_no}"
                 else:
                     remark = f"调拨发料扣账 {doc.doc_no}"
                 _append_ledger(
@@ -2816,6 +4272,17 @@ def _post_material_stock(
         _touch(mo)
         _bridge_progress(db, mo)
     db.flush()
+    # 车间申补入线边 → 通知维修台
+    if doc.kind == "supplement" and (doc.status or "") == "confirmed":
+        try:
+            from shop_supplement_service import notify_repair_supp_arrived
+
+            notify_repair_supp_arrived(db, doc, user=user)
+        except Exception:
+            pass
+    # 入线边后列表「待领用/已领用」口径变化，清短缓存
+    if doc.kind in ("issue", "supplement"):
+        invalidate_pick_status_cache()
     return doc
 
 
@@ -2856,11 +4323,13 @@ def reverse_material_doc(db: Session, doc_id: int, *, user: str) -> ProdMaterial
         active_lock_for_so,
         is_soft_material_lock,
         restore_soft_lock_on_reverse,
+        soft_locks_for_so,
     )
 
     locked = active_lock_for_so(db, int(mo.source_so_id)) if mo.source_so_id else None
-    soft_locked = bool(locked) and is_soft_material_lock(db, locked)
-    legacy_locked = bool(locked) and not soft_locked
+    soft_locks = soft_locks_for_so(db, int(mo.source_so_id)) if mo.source_so_id else []
+    soft_locked = bool(soft_locks)
+    legacy_locked = bool(locked) and not soft_locked and not is_soft_material_lock(db, locked)
     for ln in lines:
         qty = _line_post_qty(ln)
         if qty <= 0:
@@ -2891,10 +4360,11 @@ def reverse_material_doc(db: Session, doc_id: int, *, user: str) -> ProdMaterial
                 continue
             mat.qty = round(float(mat.qty or 0) + qty, 4)
             mat.updated_at = _now()
-            if soft_locked and locked:
+            if soft_locked and soft_locks:
+                # 反审占用加回最新一把软锁（与发料释放同源）
                 restore_soft_lock_on_reverse(
                     db,
-                    locked,
+                    soft_locks[0],
                     material_id=int(mat.id),
                     qty=qty,
                     material_code=ln.material_code or "",
@@ -2943,6 +4413,7 @@ def reverse_material_doc(db: Session, doc_id: int, *, user: str) -> ProdMaterial
     _touch(mo)
     _bridge_progress(db, mo)
     db.flush()
+    invalidate_pick_status_cache()
     return doc
 
 
@@ -3066,6 +4537,7 @@ def dept_receive_material_doc(db: Session, doc_id: int, *, user: str) -> ProdMat
     doc.dept_received_at = _now()
     _touch(doc)
     db.flush()
+    invalidate_pick_status_cache()
     return doc
 
 
@@ -3082,6 +4554,7 @@ def dept_unreceive_material_doc(db: Session, doc_id: int, *, user: str = "") -> 
     doc.dept_received_at = None
     _touch(doc)
     db.flush()
+    invalidate_pick_status_cache()
     return doc
 
 
@@ -3231,6 +4704,32 @@ def judge_qa(
     return row
 
 
+def reverse_qa(db: Session, qa_id: int, *, user: str = "") -> ProductionQa:
+    """反审 QA 判定：回退加工单 qa_pass/fail，单据回草稿。已生成成品入库则禁止。"""
+    row = get_qa(db, qa_id)
+    if row.status != "judged":
+        raise ValueError(f"QA 状态 {row.status} 不可反审，仅已判定可反审")
+    fg = db.query(FgReceipt).filter(FgReceipt.qa_id == row.id).first()
+    if fg:
+        raise ValueError(f"已生成成品入库 {fg.receipt_no}，请先反审入库后再反审判定")
+    p = float(row.pass_qty or 0)
+    f = float(row.fail_qty or 0)
+    mo = get_mo(db, row.mo_id)
+    mo.qa_pass_qty = max(0.0, round(float(mo.qa_pass_qty or 0) - p, 4))
+    mo.qa_fail_qty = max(0.0, round(float(mo.qa_fail_qty or 0) - f, 4))
+    _touch(mo)
+    row.pass_qty = 0.0
+    row.fail_qty = 0.0
+    row.result = ""
+    row.status = "draft"
+    row.judged_by = ""
+    row.judged_at = None
+    _touch(row)
+    _bridge_progress(db, mo)
+    db.flush()
+    return row
+
+
 # —— 成品入库 ——
 
 
@@ -3320,6 +4819,9 @@ def create_fg_from_qa(
     from board_progress import assert_scan_inbound
 
     assert_scan_inbound(db, mo, qty)
+    from sales_service import warehouse_code_for_so_category
+
+    wh = warehouse_code_for_so_category(_so_order_category(db, getattr(mo, "source_so_id", None)))
     row = FgReceipt(
         receipt_no=next_doc_number(db, "fg_receipt"),
         mo_id=mo.id,
@@ -3328,7 +4830,7 @@ def create_fg_from_qa(
         material_code=mo.material_code,
         material_name=mo.material_name,
         qty=qty,
-        warehouse_code="GOOD",
+        warehouse_code=wh,
         direct_outbound=bool(direct_outbound),
         status="draft",
         created_by=user,
@@ -3339,19 +4841,78 @@ def create_fg_from_qa(
     return row
 
 
-def list_fg(db: Session, *, limit: int = 100) -> list[FgReceipt]:
-    return db.query(FgReceipt).order_by(FgReceipt.id.desc()).limit(limit).all()
+def _match_fg_category(cat: str | None, want: str | None) -> bool:
+    """与前端 FgReceiptView.matchCategory 对齐。"""
+    w = (want or "").strip().lower()
+    if not w:
+        return True
+    c = (cat or "board").strip().lower()
+    if w == "board":
+        return c in ("board", "pcba", "")
+    if w == "finished":
+        return c in ("finished", "self_purchase")
+    return c == w
 
 
-def list_fg_ready(db: Session) -> list[dict]:
+def list_fg(db: Session, *, limit: int = 100, category: str | None = None) -> list[FgReceipt]:
+    """草稿始终保留；已过账按 limit 截历史。可选 category=board|finished 按销售单类型过滤。"""
+    want = (category or "").strip().lower() or None
+    draft_cap = max(int(limit or 100), 500)
+    # 有类型过滤时多取一些再筛，避免被另一类占满窗口
+    hist_fetch = max(int(limit or 100) * (5 if want else 1), int(limit or 100))
+    drafts = (
+        db.query(FgReceipt)
+        .filter(FgReceipt.status == "draft")
+        .order_by(FgReceipt.id.desc())
+        .limit(draft_cap)
+        .all()
+    )
+    done = (
+        db.query(FgReceipt)
+        .filter(FgReceipt.status != "draft")
+        .order_by(FgReceipt.id.desc())
+        .limit(hist_fetch)
+        .all()
+    )
+    if not want:
+        return list(drafts) + list(done)[:limit]
+
+    mo_ids = {int(r.mo_id) for r in list(drafts) + list(done) if r.mo_id}
+    cat_by_mo: dict[int, str] = {}
+    if mo_ids:
+        mos = db.query(ProductionOrder).filter(ProductionOrder.id.in_(list(mo_ids))).all()
+        so_ids = {int(m.source_so_id) for m in mos if m.source_so_id}
+        cat_by_so: dict[int, str] = {}
+        if so_ids:
+            from sales_service import normalize_so_category
+
+            for so in db.query(ErpSalesOrder).filter(ErpSalesOrder.id.in_(list(so_ids))).all():
+                cat_by_so[int(so.id)] = normalize_so_category(
+                    getattr(so, "order_category", None), default="board"
+                )
+        for m in mos:
+            sid = int(m.source_so_id) if m.source_so_id else 0
+            cat_by_mo[int(m.id)] = cat_by_so.get(sid, "board")
+
+    def _keep(row: FgReceipt) -> bool:
+        return _match_fg_category(cat_by_mo.get(int(row.mo_id or 0), "board"), want)
+
+    open_rows = [r for r in drafts if _keep(r)]
+    hist_rows = [r for r in done if _keep(r)][:limit]
+    return open_rows + hist_rows
+
+
+def list_fg_ready(db: Session, *, category: str | None = None, mo_limit: int = 500) -> list[dict]:
     """最后一道已有合格板、还没入完的加工单。"""
     from board_progress import progress_for_mo
 
+    want = (category or "").strip().lower() or None
+    fetch_n = max(int(mo_limit or 500), 500 if want else 200)
     mos = (
         db.query(ProductionOrder)
         .filter(~ProductionOrder.status.in_(["void", "draft"]))
         .order_by(ProductionOrder.id.desc())
-        .limit(200)
+        .limit(fetch_n)
         .all()
     )
     so_ids = {int(m.source_so_id) for m in mos if m.source_so_id}
@@ -3381,12 +4942,24 @@ def list_fg_ready(db: Session) -> list[dict]:
             continue
         sid = int(mo.source_so_id) if mo.source_so_id else 0
         order_category = cat_by_so.get(sid, "board")
+        if not _match_fg_category(order_category, want):
+            continue
+        # 成品列表上的订单键：能唯一落到子单就显示子单。母单无 -N 只在对不上时保留（展示，不当新的发料键）。
+        so_no = info["purchase_no"] or mo.source_so_no or ""
+        try:
+            from engineering_service import prefer_child_issue_key
+
+            preferred = prefer_child_issue_key(db, so_no, model_code=mo.material_code or "")
+            if preferred:
+                so_no = preferred
+        except Exception:
+            pass
         out.append(
             {
                 "mo_id": mo.id,
                 "mo_no": mo.mo_no,
                 "source_so_id": mo.source_so_id,
-                "so_no": info["purchase_no"] or mo.source_so_no or "",
+                "so_no": so_no,
                 "order_category": order_category,
                 "material_code": mo.material_code,
                 "material_name": mo.material_name,
@@ -3426,6 +4999,9 @@ def create_fg_from_scan(db: Session, mo_id: int, *, user: str) -> FgReceipt:
         raise ValueError("没有可入库数量")
     _assert_fg_room(mo, qty, posted)
     assert_scan_inbound(db, mo, qty)
+    from sales_service import warehouse_code_for_so_category
+
+    wh = warehouse_code_for_so_category(_so_order_category(db, getattr(mo, "source_so_id", None)))
     row = FgReceipt(
         receipt_no=next_doc_number(db, "fg_receipt"),
         mo_id=mo.id,
@@ -3433,7 +5009,7 @@ def create_fg_from_scan(db: Session, mo_id: int, *, user: str) -> FgReceipt:
         material_code=mo.material_code,
         material_name=mo.material_name,
         qty=qty,
-        warehouse_code="GOOD",
+        warehouse_code=wh,
         status="draft",
         created_by=user,
         remark=f"按{info['last_label'] or '最后一道'}合格 {ready:g} 生成",
@@ -3454,8 +5030,9 @@ def post_fg(db: Session, rid: int, *, user: str) -> FgReceipt:
     row = get_fg(db, rid)
     if row.status != "draft":
         raise ValueError(f"入库单状态 {row.status} 不可过账")
-    if (row.warehouse_code or "").upper() != "GOOD":
-        raise ValueError("成品入库仅允许 GOOD")
+    wh_u = (row.warehouse_code or "").strip().upper()
+    if wh_u not in ("GOOD", "FG_PCBA", "FG_SELF"):
+        raise ValueError("成品入库仅允许 GOOD / FG_PCBA(PCBA半成品仓) / FG_SELF(整机成品仓)")
     if row.qa_id:
         qa = get_qa(db, row.qa_id)
         if qa.result == "fail" or float(qa.pass_qty or 0) <= 0:
@@ -3538,18 +5115,19 @@ def reverse_fg(db: Session, rid: int, *, user: str) -> FgReceipt:
     avail = round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
     if qty > avail + 1e-9:
         raise ValueError(f"{row.material_code} 可用不足（{avail:g}），可能已出库，不能反审")
+    # 只扣一次结存；流水用 ledger（record_outbound 会再扣一遍）
     mat.qty = round(float(mat.qty or 0) - qty, 4)
     mat.updated_at = _now()
-    from warehouse_service import record_outbound
+    from warehouse_service import _append_ledger
 
-    record_outbound(
+    _append_ledger(
         db,
         mat,
-        qty,
-        "sales",
+        "stock_out",
+        -qty,
+        ref_no=row.receipt_no,
         operator=user,
         remark=f"成品入库反审 {row.receipt_no}",
-        ref_no=row.receipt_no,
     )
     row.status = "draft"
     row.posted_by = ""

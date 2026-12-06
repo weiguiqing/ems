@@ -24,8 +24,28 @@ env/local.*.env
 backend/srm_config.json
 tools/ict_gate_app/ict_gate_config.json
 backend/data/wang123_token.txt
+backend/data/kuguanwang_token.txt
 backend/certs/*.pem
 backend/certs/*.key
+ems_upstreams.json
+backend/ems_upstreams.json
+backend/runtime/
+
+# 现场运行数据 / 缓存（复刻系统不需要）
+backend/data/scans/
+backend/data/ate_push_cache/
+backend/data/audit/
+backend/data/*_sample*.csv
+backend/data/*样例*.csv
+backend/data/box_label_print_queue.json
+backend/data/bom_one_per_code_audit.json
+backend/data/audit_label_*.png
+frontend/dist-tmp/
+
+# 本机打包分发物（体积大，源码已在对应目录）
+*.rar
+*.zip
+!docs/**/*.zip
 
 # 数据库与备份
 backend/ems.db

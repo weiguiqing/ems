@@ -4,11 +4,16 @@
     :loading="loading"
     :total="rows.length"
     search-placeholder="编码/名称"
-    show-add
+    :show-add="canViewFull && canAdd"
     @add="openEdit()"
     @refresh="load"
     @search="load"
   >
+    <template #extra-actions>
+      <el-button size="small" type="primary" plain title="调整列显隐/顺序/宽度（跟账号保存）" @click="layoutDialogOpen = true">
+        列设置
+      </el-button>
+    </template>
         <el-table
           v-loading="loading"
           :data="rows"
@@ -17,34 +22,52 @@
           size="small"
           height="100%"
           highlight-current-row
-          @row-dblclick="(row) => openDetail(row)"
+          @row-dblclick="(row) => onRowDblClick(row)"
         >
           <el-table-column type="index" label="#" width="48" />
-          <el-table-column prop="code" label="客户编码" width="120" />
-          <el-table-column prop="name" label="客户名称" min-width="140" show-overflow-tooltip />
-          <el-table-column prop="short_name" label="简称" width="100" />
-          <el-table-column prop="contact" label="联系人" width="100" />
-          <el-table-column prop="phone" label="电话" width="120" />
-          <el-table-column label="三证" width="80" align="center">
+          <el-table-column
+            v-for="col in visibleCols"
+            :key="col.key"
+            :prop="col.prop"
+            :label="col.label"
+            :min-width="colWidth(col.key, col.width)"
+            :fixed="colFixed(col.key)"
+            :align="col.align || 'left'"
+            :show-overflow-tooltip="col.tooltip"
+          >
             <template #default="{ row }">
-              <span>{{ certCount(row) }}/3</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="状态" width="70" align="center">
-            <template #default="{ row }">
-              <el-tag :type="row.is_active ? 'success' : 'info'" size="small" effect="plain">
+              <span v-if="col.key === 'certs'">{{ certCount(row) }}/3</span>
+              <el-tag
+                v-else-if="col.key === 'is_active'"
+                :type="row.is_active ? 'success' : 'info'"
+                size="small"
+                effect="plain"
+              >
                 {{ row.is_active ? '启用' : '停用' }}
               </el-tag>
+              <span v-else>{{ col.prop ? row[col.prop as keyof Partner] : '' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="180" fixed="right">
+          <el-table-column v-if="(canViewFull) && canOps" label="操作" width="180" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" size="small" @click="openDetail(row)">详情</el-button>
-              <el-button link type="primary" size="small" @click="openEdit(row)">修改</el-button>
-              <el-button link type="danger" size="small" @click="onRemove(row)">删除</el-button>
+              <el-button v-if="canEdit" link type="primary" size="small" @click="openEdit(row)">修改</el-button>
+              <el-button v-if="canDelete" link type="danger" size="small" @click="onRemove(row)">删除</el-button>
             </template>
           </el-table-column>
         </el-table>
+
+    <TableLayoutDialog
+      v-model="layoutDialogOpen"
+      :order="layoutOrder"
+      :widths="layoutWidths"
+      :visible="layoutVisible"
+      :frozen="layoutFrozen"
+      :order-labels="ORDER_LABELS"
+      :default-order="DEFAULT_ORDER"
+      :default-widths="DEFAULT_WIDTHS"
+      @apply="applyLayout"
+    />
 
     <!-- 详情 -->
     <el-drawer v-model="detailOpen" title="客户详情" size="520px" destroy-on-close>
@@ -79,8 +102,8 @@
           </div>
         </div>
         <div style="margin-top: 20px; display: flex; gap: 8px">
-          <el-button type="primary" @click="openEdit(detail); detailOpen = false">编辑</el-button>
-          <el-button type="danger" plain @click="onRemove(detail); detailOpen = false">删除</el-button>
+          <el-button v-if="canEdit" type="primary" @click="openEdit(detail); detailOpen = false">编辑</el-button>
+          <el-button v-if="canDelete" type="danger" plain @click="onRemove(detail); detailOpen = false">删除</el-button>
         </div>
       </template>
     </el-drawer>
@@ -147,7 +170,7 @@
                 <el-button size="small" :loading="uploadingKind === c.kind">上传</el-button>
               </el-upload>
               <el-button
-                v-if="certUrl(form, c.kind)"
+                v-if="(certUrl(form, c.kind)) && canDelete"
                 size="small"
                 type="danger"
                 plain
@@ -166,18 +189,22 @@
 
       <template #footer>
         <el-button @click="editOpen = false">关闭</el-button>
-        <el-button type="primary" :loading="saving" @click="onSave">保存</el-button>
+        <el-button v-if="canEdit" type="primary" :loading="saving" @click="onSave">保存</el-button>
       </template>
     </el-dialog>
   </KgwListPage>
 </template>
 
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { usePageReload } from '@/composables/usePageReload'
+import { useTableLayout } from '@/composables/useTableLayout'
+import { usePagePerms } from '@/composables/usePagePerms'
+import { useAuthStore } from '@/stores/auth'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { UploadFile } from 'element-plus'
 import KgwListPage from '@/components/kgw/KgwListPage.vue'
+import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import {
   deleteCustomer,
   deleteCustomerCert,
@@ -188,11 +215,82 @@ import {
   type CertKind,
   type Partner } from '@/api/master'
 
+const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('info-customer')
+
+/** 客户档案全量查看账号（与后端 CUSTOMER_FULL_VIEW_USERNAMES 对齐） */
+const CUSTOMER_FULL_VIEW_USERNAMES = new Set(['12988'])
+
 const CERT_DEFS: { kind: CertKind; label: string }[] = [
   { kind: 'business', label: '营业执照' },
   { kind: 'org', label: '组织机构代码证' },
   { kind: 'tax', label: '税务登记证' },
 ]
+
+type ColDef = {
+  key: string
+  label: string
+  prop?: string
+  width: number
+  align?: 'left' | 'center' | 'right'
+  tooltip?: boolean
+}
+
+const COL_DEFS_FULL: ColDef[] = [
+  { key: 'code', label: '客户编码', prop: 'code', width: 140 },
+  { key: 'name', label: '客户名称', prop: 'name', width: 220, tooltip: true },
+  { key: 'short_name', label: '简称', prop: 'short_name', width: 120 },
+  { key: 'contact', label: '联系人', prop: 'contact', width: 120 },
+  { key: 'phone', label: '电话', prop: 'phone', width: 140 },
+  { key: 'address', label: '地址', prop: 'address', width: 220, tooltip: true },
+  { key: 'certs', label: '三证', width: 90, align: 'center' },
+  { key: 'is_active', label: '状态', width: 90, align: 'center' },
+]
+/** 普通账号仅看代码 / 名称 / 地址 */
+const COL_DEFS_LIMITED: ColDef[] = [
+  { key: 'code', label: '客户编码', prop: 'code', width: 140 },
+  { key: 'name', label: '客户名称', prop: 'name', width: 220, tooltip: true },
+  { key: 'address', label: '地址', prop: 'address', width: 280, tooltip: true },
+]
+
+const auth = useAuthStore()
+const canViewFull = computed(() => {
+  const name = String(auth.user?.username || '')
+    .trim()
+    .toLowerCase()
+  return CUSTOMER_FULL_VIEW_USERNAMES.has(name)
+})
+
+const COL_DEFS = computed(() => (canViewFull.value ? COL_DEFS_FULL : COL_DEFS_LIMITED))
+const colMeta = computed(
+  () => Object.fromEntries(COL_DEFS.value.map((c) => [c.key, c])) as Record<string, ColDef>,
+)
+const DEFAULT_ORDER = computed(() => COL_DEFS.value.map((c) => c.key))
+const DEFAULT_WIDTHS = computed(
+  () => Object.fromEntries(COL_DEFS.value.map((c) => [c.key, c.width])) as Record<string, number>,
+)
+const ORDER_LABELS = computed(() => COL_DEFS.value.map((c) => ({ key: c.key, label: c.label })))
+
+const {
+  order: layoutOrder,
+  widths: layoutWidths,
+  visible: layoutVisible,
+  frozen: layoutFrozen,
+  colWidth,
+  isColVisible,
+  colFixed,
+  applyLayout,
+} = useTableLayout({
+  tableKey: 'master.customers',
+  defaultOrder: COL_DEFS_FULL.map((c) => c.key),
+  defaultWidths: Object.fromEntries(COL_DEFS_FULL.map((c) => [c.key, c.width])) as Record<string, number>,
+})
+const layoutDialogOpen = ref(false)
+const visibleCols = computed(() => {
+  const allowed = new Set(COL_DEFS.value.map((c) => c.key))
+  return layoutOrder.value
+    .map((k) => colMeta.value[k])
+    .filter((c): c is ColDef => !!c && allowed.has(c.key) && isColVisible(c.key))
+})
 
 const loading = ref(false)
 const saving = ref(false)
@@ -234,19 +332,32 @@ function applyCerts(src: Partner) {
   form.cert_tax_url = src.cert_tax_url || ''
 }
 
-async function load() {
-  loading.value = true
+async function load(opts?: { quiet?: boolean }) {
+  const quiet = !!opts?.quiet
+  if (!quiet) loading.value = true
   try {
     const res = await fetchCustomers({ q: q.value, active_only: false })
     rows.value = res.items || []
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
 
+function onRowDblClick(row: Partner) {
+  if (!canViewFull.value) {
+    ElMessage.warning('无客户档案详情权限')
+    return
+  }
+  openDetail(row)
+}
+
 async function openDetail(row: Partner) {
+  if (!canViewFull.value) {
+    ElMessage.warning('无客户档案详情权限')
+    return
+  }
   try {
     detail.value = await fetchCustomer(row.id)
     detailOpen.value = true
@@ -256,6 +367,10 @@ async function openDetail(row: Partner) {
 }
 
 function openEdit(row?: Partner) {
+  if (!canViewFull.value) {
+    ElMessage.warning('无客户档案维护权限')
+    return
+  }
   form.id = row?.id || 0
   form.code = row?.code || ''
   form.name = row?.name || ''

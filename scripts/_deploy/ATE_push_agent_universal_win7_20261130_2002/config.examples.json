@@ -1,0 +1,39 @@
+{
+  "_comment": "Copy one block into config.json and edit. Do not run this file.",
+  "A061": {
+    "ems_base": "http://192.168.110.236:8888",
+    "gate_key": "ate-gate-jlc-2026-push",
+    "machine_id": "ATE-A061-192.168.130.145",
+    "customer": "A061",
+    "watch_dir": "E:\\ATE测试报告",
+    "only_today": true,
+    "interval_sec": 20,
+    "suffixes": [".csv", ".txt", ".xlsx", ".xlsm", ".xls"],
+    "state_file": "E:\\ate_agent_state.json",
+    "log_file": "E:\\ate_agent.log"
+  },
+  "A139": {
+    "ems_base": "http://192.168.110.236:8888",
+    "gate_key": "ate-gate-jlc-2026-push",
+    "machine_id": "ATE-A139-10.1.1.67",
+    "customer": "A139",
+    "watch_dir": "D:\\测试文件\\ATE测试记录",
+    "only_today": true,
+    "interval_sec": 20,
+    "suffixes": [".csv", ".txt", ".xlsx", ".xlsm", ".xls"],
+    "state_file": "D:\\ate_agent_state.json",
+    "log_file": "D:\\ate_agent.log"
+  },
+  "A131": {
+    "ems_base": "http://192.168.110.236:8888",
+    "gate_key": "ate-gate-jlc-2026-push",
+    "machine_id": "ATE-A131",
+    "customer": "A131",
+    "watch_dir": "D:\\测试数据",
+    "only_today": true,
+    "interval_sec": 20,
+    "suffixes": [".csv", ".txt", ".xlsx", ".xlsm", ".xls"],
+    "state_file": "D:\\ate_agent_state.json",
+    "log_file": "D:\\ate_agent.log"
+  }
+}

@@ -10,12 +10,13 @@ from sqlalchemy.orm import Session
 from doc_number import next_doc_number
 from mrs_master_service import default_work_line
 from models import (
+    ProdMaterialDoc,
     ProductionDispatch,
     ProductionDispatchLine,
     ProductionPlan,
     ProductionPlanLine,
 )
-from production_service import _release_and_sync_issue_plan, create_mo
+from production_service import _release_and_sync_issue_plan, create_mo, set_mo_status, void_material_doc
 
 STATUS_LABEL = {
     "draft": "草稿",
@@ -251,5 +252,39 @@ def confirm_dispatch(db: Session, did: int, *, user: str = "") -> ProductionDisp
             plan.status = "released"
             _touch(plan)
 
+    db.flush()
+    return row
+
+
+def reverse_dispatch(db: Session, did: int, *, user: str = "") -> ProductionDispatch:
+    """反审派工：作废关联加工单（及未入线边的发料草稿），派工回草稿。已领料/QA/入库会拦截。"""
+    row, lines = get_dispatch(db, did)
+    if row.status != "confirmed":
+        raise ValueError(f"仅已派工可反审，当前: {row.status}")
+    for ln in lines:
+        mid = int(ln.mo_id or 0)
+        if mid <= 0:
+            continue
+        open_docs = (
+            db.query(ProdMaterialDoc)
+            .filter(
+                ProdMaterialDoc.mo_id == mid,
+                ProdMaterialDoc.status.in_(("draft", "audited", "received")),
+            )
+            .all()
+        )
+        for doc in open_docs:
+            try:
+                void_material_doc(db, doc.id, user=user)
+            except ValueError as e:
+                raise ValueError(f"加工单 {ln.mo_no or mid}：{e}") from e
+        try:
+            set_mo_status(db, mid, "void", user=user)
+        except ValueError as e:
+            raise ValueError(f"加工单 {ln.mo_no or mid} 无法作废：{e}") from e
+        ln.mo_id = None
+        ln.mo_no = ""
+    row.status = "draft"
+    _touch(row)
     db.flush()
     return row

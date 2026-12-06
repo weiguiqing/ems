@@ -65,6 +65,11 @@ class AuthPrincipal:
         return self.role == "floor"
 
     @property
+    def hide_customer_name(self) -> bool:
+        """生产班长等角色：界面/接口只露客户代码，不露客户名称。"""
+        return self.role in ("smtlineleader",)
+
+    @property
     def is_packing(self) -> bool:
         """仅包装入库扫码（无工序扫码）"""
         return self.role == "packing"
@@ -110,15 +115,21 @@ class AuthPrincipal:
 
     @property
     def can_eng_confirm_order(self) -> bool:
-        """草稿销售单：工程核对 BOM / 过站工序后确认。"""
-        return self.role in (
-            "admin",
+        """工程订单核对：角色闸 + 页面闸（admin/pmc 仅角色即可）。"""
+        name = (self.username or "").strip().lower()
+        if self.is_admin or is_global_admin_username(name):
+            return True
+        if self.role not in (
             "pmc",
             "planner",
             "engineering",
             "eng_importer",
             "eng_auditor",
-        )
+        ):
+            return False
+        if self.role == "pmc":
+            return True
+        return self.has_page("eng-order-confirm")
 
     @property
     def is_dept(self) -> bool:
@@ -126,6 +137,7 @@ class AuthPrincipal:
 
     @property
     def is_hr(self) -> bool:
+        """是否具备任一人事页（兼容旧入口）。具体接口须按 hr-staff / hr-attendance 分权。"""
         return self.role in ("admin", "hr", "pmc") or self.has_page("hr-staff", "hr-attendance")
 
     # —— 流程图泳道角色（阶段 0 起）——
@@ -194,19 +206,72 @@ def deny_unless_action(principal: AuthPrincipal, page: str, *actions: str) -> No
     raise HTTPException(status_code=403, detail="无此操作权限")
 
 
+def deny_unless_any_page(principal: AuthPrincipal, pages: list[str] | tuple[str, ...], *actions: str) -> None:
+    """pages 中任一页具备指定动作即通过（admin 放行）。"""
+    if principal.is_admin:
+        return
+    for p in pages:
+        if principal.has_action(p, *actions):
+            return
+    raise HTTPException(status_code=403, detail="无此操作权限")
+
+
+def require_page_action(page: str, *actions: str):
+    """FastAPI 依赖：当前账号须对 page 具备指定 MRS 动作之一（admin 放行）。"""
+
+    def _dep(principal: AuthPrincipal = Depends(require_system_auth)) -> AuthPrincipal:
+        deny_unless_action(principal, page, *actions)
+        return principal
+
+    return _dep
+
+
+def require_any_page_action(pages: list[str] | tuple[str, ...], *actions: str):
+    """FastAPI 依赖：pages 中任一页具备指定动作即通过。"""
+
+    def _dep(principal: AuthPrincipal = Depends(require_system_auth)) -> AuthPrincipal:
+        deny_unless_any_page(principal, pages, *actions)
+        return principal
+
+    return _dep
+
+
 def verify_config_admin(username: str, password: str) -> bool:
     expected_user = get_login_username()
     expected_pwd = get_login_password()
     if not expected_user or not expected_pwd:
         return False
-    return secrets.compare_digest(username.strip(), expected_user) and secrets.compare_digest(
-        password, expected_pwd
-    )
+    # compare_digest 对 str 仅支持 ASCII；中文账号会直接 TypeError → 登录页「服务暂时不可用」
+    try:
+        u_ok = secrets.compare_digest(
+            (username or "").strip().encode("utf-8"),
+            str(expected_user).encode("utf-8"),
+        )
+        p_ok = secrets.compare_digest(
+            (password or "").encode("utf-8"),
+            str(expected_pwd).encode("utf-8"),
+        )
+        return u_ok and p_ok
+    except (TypeError, ValueError):
+        return False
+
 
 
 def authenticate_user(db: Session, username: str, password: str) -> Tuple[Optional[AuthPrincipal], bool]:
     username = username.strip()
     row = get_user_by_username(db, username)
+    # 工号登录为主；也允许唯一姓名（display_name）登录，避免填「李涛」却账号是 60541 时直接撞死
+    if not row:
+        from models import User
+
+        name_hits = (
+            db.query(User)
+            .filter(User.display_name == username, User.is_active.is_(True))
+            .limit(2)
+            .all()
+        )
+        if len(name_hits) == 1:
+            row = name_hits[0]
     if row and verify_password(password, row.password_hash):
         return _attach_pages(
             AuthPrincipal(
@@ -222,7 +287,10 @@ def authenticate_user(db: Session, username: str, password: str) -> Tuple[Option
     # 同名员工账号已存在时，禁止用配置管理员密码回退成 admin（避免 WGQ 等被升权）
     from models import User
 
-    if db.query(User).filter(User.username == username).first():
+    if (
+        db.query(User).filter(User.username == username).first()
+        or db.query(User).filter(User.display_name == username).first()
+    ):
         return None, False
     if verify_config_admin(username, password):
         return AuthPrincipal(
@@ -235,6 +303,7 @@ def authenticate_user(db: Session, username: str, password: str) -> Tuple[Option
     return None, False
 
 
+
 def _signing_key() -> bytes:
     secret = f"{get_login_username()}:{get_login_password()}"
     return hashlib.sha256(f"{_TOKEN_SALT}:{secret}".encode()).digest()
@@ -242,9 +311,10 @@ def _signing_key() -> bytes:
 
 def create_token(principal: AuthPrincipal) -> str:
     ts = int(time.time())
-    dept = principal.department or ""
-    payload = f"{ts}.{principal.user_id}.{principal.role}.{dept}"
-    sig = hmac.new(_signing_key(), payload.encode(), hashlib.sha256).hexdigest()
+    # X-Auth-Token 走 HTTP 头，只能是 latin-1。部门等中文不进 token（parse 时从库重载）。
+    # 旧版曾把 department 明文写入，含中文时浏览器 fetch 会直接 Failed to fetch。
+    payload = f"{ts}.{principal.user_id}.{principal.role}."
+    sig = hmac.new(_signing_key(), payload.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
 
@@ -432,8 +502,23 @@ def require_admin(principal: AuthPrincipal = Depends(require_system_auth)) -> Au
 
 
 def require_hr(principal: AuthPrincipal = Depends(require_system_auth)) -> AuthPrincipal:
+    """兼容旧「人事任一门」入口；新接口请用 deny_unless_action(hr-staff|hr-attendance)。"""
     if not principal.is_hr:
         raise HTTPException(status_code=403, detail="无人事管理权限")
+    return principal
+
+
+def require_hr_staff(
+    principal: AuthPrincipal = Depends(require_system_auth),
+) -> AuthPrincipal:
+    deny_unless_action(principal, "hr-staff", "view")
+    return principal
+
+
+def require_hr_attendance(
+    principal: AuthPrincipal = Depends(require_system_auth),
+) -> AuthPrincipal:
+    deny_unless_action(principal, "hr-attendance", "view")
     return principal
 
 
@@ -482,9 +567,29 @@ def require_order_delete(principal: AuthPrincipal = Depends(require_system_auth)
     return principal
 
 
+# 品质：兼容旧角色名 + MRS 页面闸（角色管理开了 qc-* 即可调 /api/quality）
+QUALITY_ROLES = frozenset({"admin", "planner", "quality", "eng_auditor"})
+QUALITY_PAGES = (
+    "qc-aoi-repair",
+    "qc-process-defects",
+    "qc-complaints",
+    "qc-barcode-trace",
+    "qc-dip-first-article",
+    "qc-smt-ipqc",
+    "qc-dashboard",
+    "qc-monthly-sync",
+    "qc-lot-inspect",
+    "qc-repair",
+    "qc-process-qc",
+    "qc-events",
+    "qc-type5",
+    "qc-type9",
+)
+
+
 def require_quality(principal: AuthPrincipal = Depends(require_system_auth)) -> AuthPrincipal:
-    if principal.role not in ("admin", "planner", "quality", "eng_auditor"):
-        raise HTTPException(status_code=403, detail="无品质模块权限")
-    return principal
+    if principal.role in QUALITY_ROLES or principal.has_page(*QUALITY_PAGES):
+        return principal
+    raise HTTPException(status_code=403, detail="无品质模块权限")
 
 
