@@ -140,8 +140,120 @@ def _first_valid_scan(db: Session, barcode: str) -> Optional[ProcessScanRecord]:
     return row
 
 
+def _append_device_test_scans(
+    db: Session, upper: list[str], out: list[dict[str, Any]]
+) -> None:
+    """ATE/AOI/ICT 机测结果并入本板时间线（无工序扫码时也能查到）。"""
+    specs: list[tuple[str, str, str, Any, Any]] = []
+    try:
+        from models import AteBoardResult, AoiBoardResult, IctBoardResult
+
+        specs = [
+            ("ate", "ATE测试", AteBoardResult, AteBoardResult.tested_at, AteBoardResult.id),
+            ("aoi", "AOI", AoiBoardResult, AoiBoardResult.tested_at, AoiBoardResult.id),
+            ("ict", "ICT", IctBoardResult, IctBoardResult.tested_at, IctBoardResult.id),
+        ]
+    except Exception:
+        try:
+            from models import AteBoardResult
+
+            specs = [
+                ("ate", "ATE测试", AteBoardResult, AteBoardResult.tested_at, AteBoardResult.id),
+            ]
+        except Exception:
+            return
+
+    for source, label, model, time_col, id_col in specs:
+        try:
+            q = db.query(model).filter(func.upper(func.trim(model.barcode)).in_(upper))
+            if time_col is not None:
+                q = q.order_by(time_col.asc().nullslast(), id_col.asc())
+            else:
+                q = q.order_by(id_col.asc())
+            rows = q.limit(100).all()
+        except Exception:
+            continue
+        for r in rows:
+            fr = (getattr(r, "result", None) or getattr(r, "final_result", None) or "").strip()
+            at = (
+                getattr(r, "tested_at", None)
+                or getattr(r, "end_time", None)
+                or getattr(r, "synced_at", None)
+            )
+            prog = (getattr(r, "program_name", None) or "").strip()
+            station_label = f"{label}" + (f"·{prog}" if prog else "")
+            op = (
+                getattr(r, "operator", None)
+                or getattr(r, "operator_name", None)
+                or getattr(r, "operator_no", None)
+                or ""
+            )
+            out.append(
+                {
+                    "id": int(getattr(r, "id", 0) or 0),
+                    "barcode": (getattr(r, "barcode", None) or "").strip(),
+                    "station": source,
+                    "station_label": station_label,
+                    "purchase_no": (getattr(r, "purchase_no", None) or getattr(r, "work_order_no", None) or "").strip()
+                    or None,
+                    "model_code": (getattr(r, "part_no", None) or getattr(r, "model_code", None) or "").strip()
+                    or None,
+                    "customer_id": (getattr(r, "customer_id", None) or "").strip() or None,
+                    "operator": (op or "").strip() or None,
+                    "scanned_at": _fmt_dt(at if isinstance(at, datetime) else None),
+                    "ori_result": fr or None,
+                    "manual_result": None,
+                    "final_result": fr or None,
+                    "result_label": fr or "—",
+                    "source": source,
+                }
+            )
+
+
+def _first_device_test_at(
+    db: Session, barcode: str
+) -> tuple[Optional[datetime], str, str, str, str, str]:
+    """无工序过站时，用最早机测时间作生产日线索。返回 (at, station, operator, pn, model, source)."""
+    cands = _barcode_candidates(barcode)
+    if not cands:
+        return None, "", "", "", "", ""
+    upper = [c.upper() for c in cands]
+    best: Optional[tuple[datetime, str, str, str, str, str]] = None
+    try:
+        from models import AteBoardResult
+
+        rows = (
+            db.query(AteBoardResult)
+            .filter(func.upper(func.trim(AteBoardResult.barcode)).in_(upper))
+            .order_by(AteBoardResult.tested_at.asc().nullslast(), AteBoardResult.id.asc())
+            .limit(5)
+            .all()
+        )
+        for r in rows:
+            at = r.tested_at or r.synced_at
+            if not isinstance(at, datetime):
+                continue
+            prog = (r.program_name or "").strip()
+            st = f"ATE测试" + (f"·{prog}" if prog else "")
+            cand = (
+                at,
+                st,
+                (r.operator or "").strip(),
+                (r.purchase_no or r.work_order_no or "").strip(),
+                (r.part_no or "").strip(),
+                "ate",
+            )
+            if best is None or at < best[0]:
+                best = cand
+    except Exception:
+        pass
+    if not best:
+        return None, "", "", "", "", ""
+    return best
+
+
 def _list_process_scans(db: Session, barcode: str, *, limit: int = 500) -> list[dict[str, Any]]:
-    """本板全部过站实绩（含 FAIL），按时间升序。只读，不写扫码表。"""
+    """本板全部过站/机测实绩（含 FAIL），按时间升序。只读，不写扫码表。"""
     cands = _barcode_candidates(barcode)
     if not cands:
         return []
@@ -217,6 +329,7 @@ def _list_process_scans(db: Session, barcode: str, *, limit: int = 500) -> list[
             )
     except Exception:
         pass
+    _append_device_test_scans(db, upper, out)
     out.sort(key=lambda x: (x.get("scanned_at") or "", int(x.get("id") or 0)))
     return out
 
@@ -395,9 +508,9 @@ def trace_production_day(
     if len(raw) < 4:
         raise ValueError("序列号过短")
 
-    scope_key = (scope or "order").strip().lower()
-    if scope_key not in ("order", "line"):
-        raise ValueError("scope 仅支持 order / line")
+    scope_key = (scope or "board").strip().lower()
+    if scope_key not in ("board", "order", "line"):
+        raise ValueError("scope 仅支持 board / order / line")
 
     order_hit = lookup_order_by_barcode(db, raw)
     resolved = (order_hit.get("barcode") or raw).strip()
@@ -420,6 +533,21 @@ def trace_production_day(
         if not model_code:
             model_code = (first.model_code or "").strip()
     else:
+        # 无工序过站：先用 ATE/机测时间，再退打印/镭雕推定
+        day_source = "estimated"
+        ate_at, ate_st, ate_op, ate_pn, ate_mc, ate_src = _first_device_test_at(db, resolved)
+        if ate_at is None and raw.upper() != resolved.upper():
+            ate_at, ate_st, ate_op, ate_pn, ate_mc, ate_src = _first_device_test_at(db, raw)
+        if ate_at is not None:
+            first_at = ate_at
+            first_station = ate_st
+            first_operator = ate_op
+            day_source = ate_src or "ate"
+            if not purchase_no:
+                purchase_no = ate_pn
+            if not model_code:
+                model_code = ate_mc
+    if first_at is None:
         # 兜底：打印时间 / 镭雕日（推定）
         day_source = "estimated"
         try:
@@ -466,12 +594,16 @@ def trace_production_day(
                 pass
 
     if first_at is None:
-        raise ValueError("未找到该序列号的过站/打印记录，无法判定生产日")
+        raise ValueError("未找到该序列号的过站/机测/打印记录，无法判定生产日")
 
     prod_day = _as_day(first_at)
     work_line = _resolve_work_line(db, purchase_no, model_code)
 
-    if scope_key == "line":
+    purchase_nos: list[str] = []
+    if scope_key == "board":
+        scope_label = "仅本板"
+        purchase_nos = [purchase_no] if purchase_no else []
+    elif scope_key == "line":
         if not work_line:
             raise ValueError("该序列号对应工单未排线体，无法按同日同线展开")
         purchase_nos = _purchase_nos_on_line(db, work_line)
@@ -486,23 +618,28 @@ def trace_production_day(
 
     day_source_label = {
         "process_scan": "首次有效过站",
+        "ate": "ATE机测",
+        "aoi": "AOI",
+        "ict": "ICT",
         "print": "打印时间（推定）",
         "laser": "镭雕日期（推定）",
         "estimated": "推定",
     }.get(day_source, day_source)
 
-    # 仅「真实过站日」才允许展开同行；推定日去圈过站同行会空表且误导
-    can_list_peers = day_source == "process_scan"
+    # 仅「真实工序过站日」才允许展开同行；机测/推定日不圈同行，避免空表误导
+    can_list_peers = day_source == "process_scan" and scope_key in ("order", "line")
     peers_note = ""
     items: list[dict[str, Any]] = []
     if include_items and can_list_peers:
         items = _peer_rows(db, purchase_nos=purchase_nos, day=prod_day, limit=limit)
         if not items:
             peers_note = "该生产日在所选范围内未找到首次过站同行序列号"
+    elif include_items and scope_key == "board":
+        peers_note = "当前为「仅本板」：只看本序列号过站/机测，不展开同行。"
     elif include_items and not can_list_peers:
         peers_note = (
-            f"时间来源为「{day_source_label}」，无真实过站，不能按过站展开同行明细。"
-            "请待该板过站后再查，或仅使用上方本板摘要对客说明。"
+            f"时间来源为「{day_source_label}」，无工序过站实绩，不能按过站展开同行明细。"
+            "本板机测/摘要仍可查看；待工序过站后再导出同行。"
         )
 
     target = {
@@ -513,7 +650,9 @@ def trace_production_day(
         "production_day": prod_day.isoformat(),
         "first_pass_at": _fmt_dt(first_at),
         "first_station": first_station,
-        "first_station_label": _station_label(first_station),
+        "first_station_label": first_station
+        if first_station.startswith(("ATE", "AOI", "ICT"))
+        else _station_label(first_station),
         "first_operator": first_operator,
         "day_source": day_source,
         "day_source_label": day_source_label,

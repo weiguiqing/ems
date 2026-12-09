@@ -1034,16 +1034,16 @@ def lock_and_deduct_so_materials(
     reserved: list[dict] = []
     short_items: list[dict] = []
     if not snapshot_only:
-    can_take_any = False
+        can_take_any = False
         for item in need_rows:
-        for mat in _materials_by_owners(db, item["material_code"], item["owners"]):
-            avail = round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
+            for mat in _materials_by_owners(db, item["material_code"], item["owners"]):
+                avail = round(float(mat.qty or 0) - float(mat.locked_qty or 0), 4)
                 if avail > 1e-9:
-                can_take_any = True
+                    can_take_any = True
+                    break
+            if can_take_any:
                 break
-        if can_take_any:
-            break
-    if not can_take_any:
+        if not can_take_any:
             # 齐套算到的可用量可能在线边；锁帐只占主仓，主仓为 0 时改为仅快照
             snapshot_only = True
 
@@ -1051,29 +1051,29 @@ def lock_and_deduct_so_materials(
         # 按机型顺序逐行占库：先序机型先锁到料
         for item in need_rows:
             taken, short = _reserve_component(
-            db,
-            material_code=item["material_code"],
-            material_name=item["material_name"],
-            need=float(item["qty"]),
-            owners=item["owners"],
-            process=item.get("process") or "",
-            allow_partial=True,
-        )
+                db,
+                material_code=item["material_code"],
+                material_name=item["material_name"],
+                need=float(item["qty"]),
+                owners=item["owners"],
+                process=item.get("process") or "",
+                allow_partial=True,
+            )
             for t in taken:
                 t["fg_code"] = item.get("fg_code") or ""
                 t["line_id"] = item.get("line_id") or 0
             reserved.extend(taken)
-        if short > 1e-6:
-            short_items.append(
-                {
-                    "material_code": item["material_code"],
-                    "material_name": item["material_name"],
+            if short > 1e-6:
+                short_items.append(
+                    {
+                        "material_code": item["material_code"],
+                        "material_name": item["material_name"],
                         "fg_code": item.get("fg_code") or "",
-                    "need_qty": float(item["qty"]),
-                    "locked_qty": round(float(item["qty"]) - short, 4),
-                    "short_qty": short,
-                }
-            )
+                        "need_qty": float(item["qty"]),
+                        "locked_qty": round(float(item["qty"]) - short, 4),
+                        "short_qty": short,
+                    }
+                )
 
         if not reserved:
             snapshot_only = True

@@ -853,6 +853,10 @@ const focusMoNo = ref('')
 const materialLot = ref('')
 const scanResult = ref<'pass' | 'fail'>('pass')
 const scanning = ref(false)
+/** 单码连扫队列：枪响立刻入队，不因上一枪接口/刷屏丢码；卡控仍按序打现有过站接口 */
+const scanQueue = ref<string[]>([])
+let scanPumpActive = false
+const SCAN_QUEUE_MAX = 40
 const barcodeInputRef = ref<{ focus?: () => void; input?: HTMLInputElement; $el?: HTMLElement } | null>(null)
 const focusTimers: number[] = []
 
@@ -2408,21 +2412,75 @@ function scheduleFlowRefresh() {
   }, 450)
 }
 
-/** 扫码成功后的 UI 刷新：不阻塞下一枪（待做列表曾卡 3–7 秒） */
-async function afterScanUi(res: ProcessScanResult) {
+/** 扫码成功后的 UI 刷新：永不 await 弹窗；待做/已扫后台节流刷 */
+function afterScanUi(res: ProcessScanResult, opts?: { continuous?: boolean }) {
   try {
-    await guideAfterScan(res)
+    // 连扫主路径不弹确认框；维修/成品等引导仅队列空闲时挂条
+    if (!opts?.continuous) {
+      void guideAfterScan(res)
+    } else {
+      noteNextAfterScan(res)
+      const st = station.value.toUpperCase()
+      const needGuide =
+        st === 'W40' || st === 'W41' || !!res.repair_id || !!res.ready_for_fg
+      if (needGuide && scanQueue.value.length === 0) {
+        void guideAfterScan(res)
+      }
+    }
   } catch {
     /* 引导失败不影响连扫 */
   }
   scheduleFlowRefresh()
 }
 
+function enqueueProcessScan(code: string) {
+  const c = (code || '').trim()
+  if (!c) return
+  if (scanQueue.value.length >= SCAN_QUEUE_MAX) {
+    ElMessage.warning(`扫码过快（队列 ${SCAN_QUEUE_MAX}），请稍候`)
+    speakScanMessage('请稍候', 'warn')
+    return
+  }
+  // 连扫枪抖动：连续相同码只保留一发
+  const last = scanQueue.value[scanQueue.value.length - 1]
+  if (last && last === c) return
+  scanQueue.value.push(c)
+  scanning.value = true
+  void pumpScanQueue()
+}
+
+async function pumpScanQueue() {
+  if (scanPumpActive) return
+  scanPumpActive = true
+  scanning.value = true
+  try {
+    while (scanQueue.value.length) {
+      const code = scanQueue.value.shift() || ''
+      if (!code) continue
+      try {
+        await runProcessScan(code, [], [], { continuous: true })
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : '扫码失败'
+        ElMessage.error(msg)
+        speakScanMessage('失败', 'err')
+      }
+      // 让出事件循环，保证输入框能收下枪下一发
+      await new Promise<void>((r) => window.setTimeout(r, 0))
+    }
+  } finally {
+    scanPumpActive = false
+    scanning.value = false
+    focusBarcode()
+  }
+}
+
 async function runProcessScan(
   code: string,
   lots: string[] = [],
   rules: string[] = [],
+  opts?: { continuous?: boolean },
 ) {
+  const continuous = !!opts?.continuous
   const wantFail = !isRepair.value && scanResult.value === 'fail'
   const res = await submitProcessScan({
     station: station.value as ProcessStation,
@@ -2456,7 +2514,7 @@ async function runProcessScan(
     if (!wantFail && typeof heroStationDone.value === 'number') {
       heroStationDone.value += 1
     }
-    void afterScanUi(res)
+    afterScanUi(res, { continuous })
   } else if (res.status === 'already_scanned') {
     const msg = res.message || '已扫过'
     ElMessage.warning(msg)
@@ -2467,7 +2525,8 @@ async function runProcessScan(
     const msg = res.message || '不能过站'
     ElMessage.error(msg)
     speakScanMessage(isMainSubBindStation.value && /不一致/.test(msg) ? '不一致' : '失败', 'err')
-    if (/领料|未领|没领/.test(msg)) {
+    // 连扫不弹确认框，避免卡死队列；只提示
+    if (!continuous && /领料|未领|没领/.test(msg)) {
       try {
         await ElMessageBox.confirm(msg + '\n\n去发料计划？', '不能过站', {
           type: 'warning',
@@ -2531,7 +2590,6 @@ function onBarcodeEnter(ev: KeyboardEvent) {
 }
 
 async function onScan() {
-  if (scanning.value) return
   if (pluginBindPending.value) {
     focusPluginLot(0)
     return
@@ -2544,8 +2602,9 @@ async function onScan() {
   if (!isScanStation(station.value)) return
   // 扫枪回车属用户手势：解锁浏览器音频，保证本枪及后续能播报
   unlockScanVoice()
-  // 组装解绑：扫副码 → 只解这一条
+  // 组装解绑：扫副码 → 只解这一条（多步交互，仍串行）
   if (unbindActive.value) {
+    if (scanPumpActive || scanning.value) return
     scanning.value = true
     barcode.value = ''
     try {
@@ -2555,7 +2614,7 @@ async function onScan() {
       })
       ElMessage.success(res.message || `已解绑 ${code}`)
       speakScanMessage('解绑成功', 'ok')
-      void loadFlow()
+      scheduleFlowRefresh()
     } catch (e) {
       const msg = e instanceof Error ? e.message : '解绑失败'
       ElMessage.error(msg)
@@ -2570,8 +2629,9 @@ async function onScan() {
     ElMessage.warning('绑料站请先扫物料批次')
     return
   }
-  // 组装/插件/后焊：先锁主码（先查本站是否已扫），再扫副码
+  // 组装/插件/后焊：先锁主码（先查本站是否已扫），再扫副码（多步，仍串行）
   if (pluginBindActive.value) {
+    if (scanPumpActive || scanning.value) return
     scanning.value = true
     barcode.value = ''
     try {
@@ -2611,19 +2671,10 @@ async function onScan() {
     }
     return
   }
-  scanning.value = true
+  // 单码连扫：立刻清框入队，下一枪不等上一枪接口
   barcode.value = ''
-  try {
-    await runProcessScan(code)
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : '扫码失败'
-    ElMessage.error(msg)
-    speakScanMessage('失败', 'err')
-  } finally {
-    scanning.value = false
-    focusBarcode()
-    if (barcode.value.trim()) void onScan()
-  }
+  focusBarcode()
+  enqueueProcessScan(code)
 }
 
 function applyStationEntryCache() {

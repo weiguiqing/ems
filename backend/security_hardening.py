@@ -143,12 +143,35 @@ def _ate_gate_key_ok(request: Request) -> bool:
         return False
 
 
-def is_public_api(path: str) -> bool:
+def is_public_box_trace(path: str, method: str = "GET") -> bool:
+    """箱号追溯只读：扫码打开 static/box_trace.html 时无登录态。
+
+    仅放行 GET：
+      - /api/packing/box-by-barcode
+      - /api/packing/box/JL-… 或 /api/packing/box/BX-…
+    不放行 /box/open、/box/current 等业务写接口。
+    """
+    if (method or "GET").upper() != "GET":
+        return False
+    if path.startswith("/api/packing/box-by-barcode"):
+        return True
+    prefix = "/api/packing/box/"
+    if not path.startswith(prefix):
+        return False
+    from urllib.parse import unquote
+
+    box = unquote(path[len(prefix) :].split("/", 1)[0] or "").strip().upper()
+    return box.startswith("JL-") or box.startswith("BX-")
+
+
+def is_public_api(path: str, method: str = "GET") -> bool:
     if path in PUBLIC_API_EXACT:
         return True
     for p in PUBLIC_API_PREFIXES:
         if path == p or path.startswith(p + "/"):
             return True
+    if is_public_box_trace(path, method):
+        return True
     return False
 
 
@@ -190,7 +213,7 @@ def check_api_auth(request: Request) -> Optional[JSONResponse]:
     path = request.url.path
     if not path.startswith("/api/"):
         return None
-    if is_public_api(path):
+    if is_public_api(path, request.method):
         return None
     if path.startswith("/api/ict-gate"):
         if _ict_gate_key_ok(request):

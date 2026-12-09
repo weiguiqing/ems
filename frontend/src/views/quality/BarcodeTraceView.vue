@@ -19,6 +19,7 @@
             <template #prepend>序列号</template>
           </el-input>
           <el-radio-group v-model="scope" size="default" :disabled="loading" class="scope-group">
+            <el-radio-button value="board">仅本板</el-radio-button>
             <el-radio-button value="order">同日同工单</el-radio-button>
             <el-radio-button value="line">同日同线</el-radio-button>
           </el-radio-group>
@@ -108,7 +109,17 @@
             <el-table-column prop="model_code" label="机型" min-width="110" show-overflow-tooltip />
             <el-table-column label="来源" width="88">
               <template #default="{ row }">
-                {{ row.source === 'order_scan' ? '包装' : '过站' }}
+                {{
+                  row.source === 'order_scan'
+                    ? '包装'
+                    : row.source === 'ate'
+                      ? 'ATE'
+                      : row.source === 'aoi'
+                        ? 'AOI'
+                        : row.source === 'ict'
+                          ? 'ICT'
+                          : '过站'
+                }}
               </template>
             </el-table-column>
           </el-table>
@@ -241,7 +252,7 @@ import { usePageReload } from '@/composables/usePageReload'
 import { ApiError } from '@/api/http'
 
 const barcode = ref('')
-const scope = ref<'order' | 'line'>('order')
+const scope = ref<'board' | 'order' | 'line'>('board')
 const filterKw = ref('')
 const loading = ref(false)
 const exporting = ref(false)

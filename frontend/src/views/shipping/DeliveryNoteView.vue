@@ -1,11 +1,11 @@
 <template>
   <ShipFlowShell
     title="发货单"
-    subtitle="出库审核后生成 → 填承运/运单 → 确认发货挂应收"
+    subtitle="出库后生成草稿送货单 → 确认 → 按模板预览打印"
     step="delivery"
     :loading="loading"
     :so-id="routeSoId"
-    ready-title="可发货"
+    ready-title="可生成送货单"
     :ready-count="readyShown.length"
     list-title="发货单"
     :list-count="rowsShown.length"
@@ -29,15 +29,28 @@
     </template>
 
     <template v-if="readyShown.length" #ready>
-      <el-table :data="readyShown" border size="small" max-height="200">
-        <el-table-column prop="issue_no" label="出库单" width="150" />
-        <el-table-column prop="so_no" label="订单" width="140" />
-        <el-table-column prop="customer_name" label="客户" width="140" show-overflow-tooltip />
-        <el-table-column prop="material_code" label="料号" min-width="120" show-overflow-tooltip />
+      <el-table :data="readyShown" border size="small" max-height="220">
+        <el-table-column label="来源" width="90">
+          <template #default="{ row }">
+            {{ row.source === 'ship_plan' ? '发货计划' : '出库单' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="单号" min-width="140" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.source === 'ship_plan' ? row.ship_plan_no || '—' : row.issue_no || '—' }}
+          </template>
+        </el-table-column>
+        <el-table-column prop="so_no" label="订单" width="140" show-overflow-tooltip />
+        <el-table-column label="客户" width="140" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.customer_code || row.customer_name || '—' }}
+          </template>
+        </el-table-column>
+        <el-table-column prop="material_code" label="料号" min-width="110" show-overflow-tooltip />
         <el-table-column prop="qty" label="数量" width="80" align="right" />
         <el-table-column v-if="canOps" label="操作" width="110">
           <template #default="{ row }">
-            <el-button link type="primary" @click="onCreate(row)">生成发货单</el-button>
+            <el-button link type="primary" @click="onCreate(row)">生成草稿</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -116,34 +129,47 @@
             <el-input v-model="form.remark" :disabled="!isDraft" type="textarea" :rows="2" />
           </el-form-item>
         </el-form>
-        <div style="margin: 8px 0 6px; font-size: 13px; font-weight: 600">明细</div>
-        <el-table :data="current.lines || []" border size="small" max-height="240">
-          <el-table-column prop="material_code" label="料号" width="130" />
-          <el-table-column prop="material_name" label="品名" min-width="120" show-overflow-tooltip />
-          <el-table-column prop="qty" label="数量" width="80" />
-          <el-table-column prop="unit" label="单位" width="60" />
+        <div style="margin: 8px 0 6px; font-size: 13px; font-weight: 600">送货明细</div>
+        <el-table :data="current.lines || []" border size="small" max-height="280">
+          <el-table-column type="index" label="序号" width="52" />
+          <el-table-column prop="purchase_no" label="客户订单号" min-width="130" show-overflow-tooltip>
+            <template #default="{ row }">{{ row.purchase_no || current?.so_no || '—' }}</template>
+          </el-table-column>
+          <el-table-column prop="material_code" label="客户料号" min-width="120" show-overflow-tooltip />
+          <el-table-column prop="material_name" label="品名" min-width="140" show-overflow-tooltip />
+          <el-table-column prop="unit" label="单位" width="56" />
+          <el-table-column label="订单批量" width="80" align="right">
+            <template #default="{ row }">{{ row.order_qty ?? '—' }}</template>
+          </el-table-column>
+          <el-table-column label="本次送货" width="80" align="right">
+            <template #default="{ row }">{{ row.delivery_qty ?? row.qty }}</template>
+          </el-table-column>
+          <el-table-column label="累计送货" width="80" align="right">
+            <template #default="{ row }">{{ row.shipped_qty ?? '—' }}</template>
+          </el-table-column>
         </el-table>
+        <p v-if="isDraft" class="draft-tip">当前为草稿：核对数量后点「确认发货」，再预览打印送货单。</p>
         <div style="margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap">
-          <el-button v-if="isDraft" type="primary" :loading="saving" @click="onSave">保存单据</el-button>
-          <el-button v-if="(isDraft) && canAudit" type="success" :loading="acting === current.id" @click="onConfirm(current)">
-            审核
+          <el-button v-if="isDraft" type="primary" :loading="saving" @click="onSave">保存草稿</el-button>
+          <el-button v-if="isDraft && canAudit" type="success" :loading="acting === current.id" @click="onConfirm(current)">
+            确认发货
           </el-button>
-          <el-button v-if="(current.status === 'confirmed') && canUnaudit" type="warning" :loading="acting === `rev-${current.id}`" @click="onReverse(current)">
+          <el-button
+            v-if="current.status === 'confirmed' && canUnaudit"
+            type="warning"
+            :loading="acting === `rev-${current.id}`"
+            @click="onReverse(current)"
+          >
             反审
           </el-button>
           <el-button v-if="isDraft" type="danger" plain :loading="voiding" @click="onVoid">作废</el-button>
           <el-button v-if="canExport" @click="exportDoc">导出</el-button>
-          <el-button @click="onPrint(current)">打印预览</el-button>
+          <el-button type="primary" plain :disabled="isDraft" :title="isDraft ? '请先确认发货' : ''" @click="onPrint(current)">
+            预览打印
+          </el-button>
         </div>
       </template>
     </el-drawer>
-
-    <el-dialog v-model="printOpen" title="发货单打印预览" width="640px" destroy-on-close>
-      <pre v-if="printPayload" style="white-space: pre-wrap; font-size: 13px; margin: 0">{{ printText }}</pre>
-      <template #footer>
-        <el-button type="primary" @click="printOpen = false">关闭</el-button>
-      </template>
-    </el-dialog>
     </template>
   </ShipFlowShell>
 </template>
@@ -162,16 +188,17 @@ import {
   approveDelivery,
   reverseDelivery,
   createDeliveryFromIssue,
+  createDeliveryFromShipPlan,
   fetchDeliveries,
   fetchDelivery,
-  fetchDeliveryPrint,
   fetchDeliveryReady,
   updateDelivery,
   voidDelivery,
   type DeliveryNote,
+  type DeliveryReady,
 } from '@/api/shipping'
 import { downloadExcel } from '@/utils/exportExcel'
-import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
+import { offerNextStep } from '@/utils/nextStep'
 
 const { canAdd, canEdit, canDelete, canAudit, canUnaudit, canExport, canOps } = usePagePerms('ship-delivery')
 
@@ -188,8 +215,9 @@ type ColDef = {
 
 const COL_DEFS: ColDef[] = [
   { key: 'delivery_no', label: '发货单号', prop: 'delivery_no', width: 150 },
-  { key: 'issue_no', label: '出库单', prop: 'issue_no', width: 140 },
-  { key: 'so_no', label: '销售订单', prop: 'so_no', width: 140 },
+  { key: 'ship_plan_no', label: '发货计划', prop: 'ship_plan_no', width: 140, tooltip: true },
+  { key: 'issue_no', label: '出库单', prop: 'issue_no', width: 130 },
+  { key: 'so_no', label: '销售订单', prop: 'so_no', width: 130 },
   { key: 'customer_name', label: '客户', prop: 'customer_name', width: 120, tooltip: true },
   { key: 'ship_date', label: '发货日', prop: 'ship_date', width: 110 },
   { key: 'carrier', label: '承运', prop: 'carrier', width: 100, tooltip: true },
@@ -238,17 +266,7 @@ const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromIn
     seedFromSoId: true,
   })
 const rows = ref<DeliveryNote[]>([])
-const ready = ref<
-  Array<{
-    issue_id: number
-    issue_no: string
-    so_no: string
-    so_id?: number | null
-    customer_name: string
-    material_code: string
-    qty: number
-  }>
->([])
+const ready = ref<DeliveryReady[]>([])
 let offeredCreateFromReady = false
 const rowsShown = computed(() => {
   const sid = routeSoId.value
@@ -277,11 +295,11 @@ const readyShown = computed(() => {
   }
   if (!k) return list
   return list.filter((r) =>
-    [r.issue_no, r.so_no, r.customer_name, r.material_code].some((x) => String(x || '').toLowerCase().includes(k)),
+    [r.issue_no, r.ship_plan_no, r.so_no, r.customer_name, r.customer_code, r.material_code].some((x) =>
+      String(x || '').toLowerCase().includes(k),
+    ),
   )
 })
-const printOpen = ref(false)
-const printPayload = ref<DeliveryNote | null>(null)
 const drawerOpen = ref(false)
 const current = ref<DeliveryNote | null>(null)
 const form = reactive({
@@ -293,14 +311,14 @@ const form = reactive({
 
 const isDraft = computed(() => current.value?.status === 'draft')
 const drawerTitle = computed(() =>
-  current.value ? `发货单 ${current.value.delivery_no}` : '发货单',
+  current.value ? `送货单 ${current.value.delivery_no}` : '发货单',
 )
 const deliveryTableHeight = ref(360)
 const deliveryStats = computed(() => {
   const draft = rowsShown.value.filter((r) => r.status === 'draft').length
   const confirmed = rowsShown.value.filter((r) => r.status === 'confirmed').length
   return [
-    { label: '可发货', value: readyShown.value.length, hot: readyShown.value.length > 0 },
+    { label: '可生成', value: readyShown.value.length, hot: readyShown.value.length > 0 },
     { label: '草稿', value: draft },
     { label: '已确认', value: confirmed },
   ]
@@ -308,29 +326,6 @@ const deliveryStats = computed(() => {
 function syncDeliveryTableHeight() {
   deliveryTableHeight.value = Math.max(260, window.innerHeight - (readyShown.value.length ? 420 : 320))
 }
-
-const printText = computed(() => {
-  const p = printPayload.value
-  if (!p) return ''
-  const lines = (p.lines || []).map((l) => `  ${l.material_code} ${l.material_name} ×${l.qty}`).join('\n')
-  const packs = (p.pack_barcodes || []).map((b) => `  ${b.barcode} 箱=${b.box_no || '-'} ×${b.qty}`).join('\n')
-  return [
-    `发货单：${p.delivery_no}`,
-    `客户：${p.customer_name}`,
-    `销售订单：${p.so_no || '-'}`,
-    `出库单：${p.issue_no}`,
-    `发货日：${p.ship_date || '-'}`,
-    `承运/运单：${p.carrier || '-'} / ${p.tracking_no || '-'}`,
-    `备注：${p.remark || '-'}`,
-    `状态：${p.status}`,
-    '',
-    '明细：',
-    lines || '  （无）',
-    '',
-    '打包条码：',
-    packs || '  （无）',
-  ].join('\n')
-})
 
 function statusLabel(st: string) {
   if (st === 'draft') return '草稿'
@@ -426,16 +421,25 @@ async function openDoc(row: DeliveryNote) {
   }
 }
 
-async function onCreate(row: { issue_id: number }) {
+async function onCreate(row: DeliveryReady) {
   try {
-    const d = await createDeliveryFromIssue(row.issue_id)
-    ElMessage.success(`已建发货单 ${d.delivery_no}（草稿），请填写并保存`)
+    let d: DeliveryNote
+    if (row.source === 'ship_plan' || row.ship_plan_id) {
+      const pid = Number(row.ship_plan_id || 0)
+      if (pid <= 0) throw new Error('缺少发货计划')
+      d = await createDeliveryFromShipPlan(pid)
+    } else {
+      const iid = Number(row.issue_id || 0)
+      if (iid <= 0) throw new Error('缺少出库单')
+      d = await createDeliveryFromIssue(iid)
+    }
+    ElMessage.success(`已生成送货单草稿 ${d.delivery_no}`)
     await load()
     await openDoc(d)
     await offerNextStep(router, {
-      message: '发货单已生成。下一步：确认发货→应收。',
+      message: '草稿已生成。核对后确认，再预览打印。',
       primary: { label: '确认发货', run: () => onConfirm(d) },
-      laterText: '稍后填写',
+      laterText: '稍后核对',
       type: 'success',
     })
   } catch (e) {
@@ -488,16 +492,16 @@ async function onConfirm(row: DeliveryNote) {
   acting.value = row.id
   try {
     const doc = await approveDelivery(row.id)
-    ElMessage.success('发货已审核（应收 stub 已挂）')
+    ElMessage.success('发货已确认，可预览打印送货单')
     current.value = doc
     fillForm(doc)
     await load()
     await offerNextStep(router, {
-      ...NextStepPresets.afterDeliveryConfirmed({
-        q: doc.so_no || doc.delivery_no || undefined,
-        so_id: doc.so_id || routeSoId.value || null,
-      }),
-      primary: { label: '去财务对账', run: () => onRecon(doc) },
+      message: '已确认。可预览打印送货单，或去财务对账。',
+      primary: { label: '预览打印', run: () => onPrint(doc) },
+      secondary: { label: '去财务对账', run: () => onRecon(doc) },
+      laterText: '稍后',
+      type: 'success',
     })
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '失败')
@@ -565,13 +569,13 @@ async function onReverse(row: DeliveryNote) {
   }
 }
 
-async function onPrint(row: DeliveryNote) {
-  try {
-    printPayload.value = await fetchDeliveryPrint(row.id)
-    printOpen.value = true
-  } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '加载打印失败')
+function onPrint(row: DeliveryNote) {
+  if ((row.status || '') !== 'confirmed') {
+    ElMessage.warning('请先确认发货单，再预览打印')
+    return
   }
+  const url = `/static/ship_print.html?delivery_id=${encodeURIComponent(String(row.id))}`
+  window.open(url, '_blank', 'noopener,noreferrer')
 }
 
 watch(
@@ -610,3 +614,12 @@ onUnmounted(() => window.removeEventListener('resize', syncDeliveryTableHeight))
 watch(readyShown, () => syncDeliveryTableHeight())
 usePageReload(load)
 </script>
+
+<style scoped>
+.draft-tip {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #b45309;
+}
+</style>
+

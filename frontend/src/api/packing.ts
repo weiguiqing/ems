@@ -812,6 +812,25 @@ export interface ShipmentRecordRow {
   created_at?: string | null
 }
 
+export interface PackBoxLookupDetail {
+  box_no: string
+  qty?: number
+  qty_target?: number
+  barcode_count?: number
+  pack_status?: string
+  pack_status_label?: string
+  status_label?: string
+  purchase_no?: string
+  goods_no?: string
+  goods_name?: string
+  customer_name?: string
+  customer_code?: string
+  matched_barcode?: string
+  shipment_no?: string
+  order_category?: string
+  barcodes?: Array<{ barcode: string; scanned_at?: string; operator?: string; status?: string }>
+}
+
 export interface ShipmentRecordLookup {
   lookup_type: string
   found: boolean
@@ -828,7 +847,10 @@ export interface ShipmentRecordLookup {
     scanned_at?: string | null
     shipped_at?: string | null
     shipment_id?: number | null
+    box_id?: number | null
+    box_no?: string
   } | null
+  box?: PackBoxLookupDetail | null
   shipment: ShipmentRecordRow | null
   batch_barcodes: Array<{
     barcode: string
@@ -857,7 +879,74 @@ export async function fetchShipmentRecords(opts?: {
     matched_barcode?: string
     matched_shipment_no?: string
     barcode_hint?: string
-  }>(`/packing/shipment-records?${qs.toString()}`)
+  }>(`/packing/outbound-batches?${qs.toString()}`)
+}
+
+export type OutboundBatchBox = {
+  box_id: number
+  box_no: string
+  qty: number
+  status?: string
+  status_label?: string
+  barcodes: Array<{
+    barcode: string
+    operator?: string
+    scanned_at?: string | null
+    shipped_at?: string | null
+    status?: string
+    status_label?: string
+  }>
+}
+
+export async function fetchOutboundBatchDetail(shipmentId: number) {
+  return apiFetch<
+    ShipmentRecordRow & {
+      boxes: OutboundBatchBox[]
+      box_nos: string[]
+      barcode_total: number
+    }
+  >(`/packing/outbound-batches/${shipmentId}`)
+}
+
+export async function resolveOutboundBox(code: string) {
+  return apiFetch<{
+    box_id: number
+    box_no: string
+    qty: number
+    status: string
+    status_label: string
+    line_key: string
+    purchase_no: string
+    product_goods_no?: string
+    product_goods_name?: string
+    customer_name?: string
+    can_ship: boolean
+    shipment_id?: number | null
+    open_batch?: ShipmentRecordRow | null
+  }>('/packing/outbound-batches/resolve-box', {
+    method: 'POST',
+    body: JSON.stringify({ code }),
+  })
+}
+
+export async function scanOutboundBox(code: string, shipmentId?: number | null) {
+  return apiFetch<{
+    created: boolean
+    added_qty: number
+    box_no: string
+    message: string
+    batch: ShipmentRecordRow & {
+      boxes: OutboundBatchBox[]
+      box_nos: string[]
+      barcode_total: number
+    }
+  }>('/packing/outbound-batches/scan-box', {
+    method: 'POST',
+    body: JSON.stringify({
+      code,
+      shipment_id: shipmentId || undefined,
+    }),
+  })
 }
 
 export async function lookupShipmentRecord(q: string) {

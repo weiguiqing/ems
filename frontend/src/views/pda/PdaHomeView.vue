@@ -39,6 +39,10 @@
           <strong>物料入库</strong>
           <span>选客户 → 扫物料 → 绑包装码 → 提交待审</span>
         </button>
+        <button type="button" class="tile primary" @click="goOutboundBatch">
+          <strong>扫箱出库</strong>
+          <span>扫箱号 → 锁定订单 → 自动批次号 → 连扫箱入批</span>
+        </button>
         <button type="button" class="tile ghost" @click="goPcInbound">
           <strong>电脑端入库汇合</strong>
           <span>审核 / 打印标签请用电脑浏览器</span>
@@ -71,6 +75,10 @@ function goStation(code: PdaStation) {
 
 function goInbound() {
   void router.push('/pda/inbound')
+}
+
+function goOutboundBatch() {
+  void router.push({ name: 'pda-outbound-batch' })
 }
 
 function goPcInbound() {

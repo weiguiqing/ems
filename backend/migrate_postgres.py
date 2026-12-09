@@ -1518,3 +1518,34 @@ def migrate_postgres() -> None:
                 logger.info("smt_bind scanned_at UTC→北京时间 已执行过，跳过")
     except Exception:
         logger.exception("smt_bind scanned_at 时区回填失败")
+
+    # 发货单：可由发货计划直接生成草稿（issue_id 可空 + 挂 ship_plan）
+    try:
+        with engine.begin() as conn:
+            cols = {
+                r[0]
+                for r in conn.execute(
+                    text(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_name = 'delivery_notes'"
+                    )
+                ).fetchall()
+            }
+            if "ship_plan_id" not in cols:
+                conn.execute(text("ALTER TABLE delivery_notes ADD COLUMN ship_plan_id INTEGER"))
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_delivery_notes_ship_plan_id ON delivery_notes (ship_plan_id)")
+                )
+            if "ship_plan_no" not in cols:
+                conn.execute(
+                    text("ALTER TABLE delivery_notes ADD COLUMN ship_plan_no VARCHAR(32) DEFAULT ''")
+                )
+            if "customer_code" not in cols:
+                conn.execute(
+                    text("ALTER TABLE delivery_notes ADD COLUMN customer_code VARCHAR(64) DEFAULT ''")
+                )
+            # issue_id 改为可空（发货计划直出草稿）
+            conn.execute(text("ALTER TABLE delivery_notes ALTER COLUMN issue_id DROP NOT NULL"))
+            logger.info("delivery_notes 已支持发货计划直出草稿（issue_id 可空）")
+    except Exception:
+        logger.exception("delivery_notes 发货计划字段迁移失败")

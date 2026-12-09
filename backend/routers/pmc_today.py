@@ -70,6 +70,8 @@ _STATION_LABELS = {
     "assy": "组装",
     "assy_fct": "组装ATE测试",
     "assy_aging": "组装老化",
+    "repair": "维修",
+    "repair_qa": "维修QA",
 }
 
 def _require_planner(principal: AuthPrincipal) -> None:
@@ -152,7 +154,8 @@ def _append_item(
 @router.get("/summary")
 def today_production_summary(
     keyword: str = "",
-    completed: str = Query("incomplete", pattern="^(all|incomplete|completed)$"),
+    # 今日生产按现场过站汇总：默认不要求已下达/未完工，避免 DIP 等在扫却被筛掉
+    completed: str = Query("all", pattern="^(all|incomplete|completed)$"),
     srm_status: str = "",
     date_from: str = "",
     date_to: str = "",
@@ -162,11 +165,11 @@ def today_production_summary(
     controlled: str = Query("all", pattern="^(all|yes|no)$"),
     incomplete_only: bool = False,
     new_only: bool = False,
-    biz_kind: str = Query("processing", pattern="^(all|processing|expense)$"),
+    biz_kind: str = Query("all", pattern="^(all|processing|expense)$"),
     workorder_filter: str = Query(
-        "has",
+        "all",
         pattern="^(all|has|missing)$",
-        description="默认 has=已下达（有加工单）",
+        description="今日生产默认 all=含未下达；has=仅已下达加工单",
     ),
     device_data: str = Query(
         "all",
@@ -743,4 +746,321 @@ def today_production_detail(
         "fail_count": fail_count,
         "truncated": truncated,
         "items": items,
+    }
+
+
+# SMT 设备侧仍走订单汇总；线体页只聚合人工过站（工序扫码表）
+_BY_LINE_SKIP_PLANTS = frozenset(
+    {
+        "smt_load",
+        "spi",
+        "smt_bind",
+        "smt",
+        "aoi_t",
+        "aoi_b",
+        # 炉前/炉后 AOI 以设备表为准，不进线体人工账号
+        "pre_oven",
+        "post_oven",
+    }
+)
+
+
+def _is_machine_operator(operator: str) -> bool:
+    op = (operator or "").strip().lower()
+    if not op:
+        return False
+    return op.startswith("post-oven-aoi:") or op.startswith("post-oven:")
+
+_BY_LINE_STATION_ORDER = (
+    "prep",
+    "plugin",
+    "pre_oven",
+    "post_oven",
+    "post_solder",
+    "ict",
+    "burn",
+    "ate",
+    "coating_load",
+    "coating",
+    "qa",
+    "packing",
+    "assy",
+    "assy_fct",
+    "assy_aging",
+    "repair",
+    "repair_qa",
+)
+
+
+def _build_operator_work_line_maps(db: Session) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """扫码 operator（多为显示名，也可能是工号）→ 线体；并附账号信息。"""
+    from models import HrEmployee, User
+
+    op_to_line: dict[str, str] = {}
+    op_meta: dict[str, dict[str, str]] = {}
+
+    def _remember(key: str, line: str, *, username: str = "", display_name: str = "", employee_no: str = "") -> None:
+        k = (key or "").strip()
+        if not k:
+            return
+        ln = (line or "").strip()
+        if ln and k not in op_to_line:
+            op_to_line[k] = ln
+        meta = op_meta.setdefault(k, {"username": "", "display_name": "", "employee_no": "", "work_line": ""})
+        if username and not meta["username"]:
+            meta["username"] = username
+        if display_name and not meta["display_name"]:
+            meta["display_name"] = display_name
+        if employee_no and not meta["employee_no"]:
+            meta["employee_no"] = employee_no
+        if ln and not meta["work_line"]:
+            meta["work_line"] = ln
+
+    users = db.query(User).all()
+    emps = db.query(HrEmployee).all()
+    emp_by_no = {(e.employee_no or "").strip(): e for e in emps if (e.employee_no or "").strip()}
+    emp_by_name: dict[str, Any] = {}
+    for e in emps:
+        nm = (e.name or "").strip()
+        if nm and nm not in emp_by_name:
+            emp_by_name[nm] = e
+
+    for u in users:
+        uname = (u.username or "").strip()
+        dname = (u.display_name or "").strip()
+        emp = emp_by_no.get(uname)
+        if emp is None and dname:
+            emp = emp_by_name.get(dname)
+        line = ((emp.work_line if emp else None) or "").strip()
+        emp_no = ((emp.employee_no if emp else None) or uname or "").strip()
+        show = dname or uname
+        _remember(uname, line, username=uname, display_name=show, employee_no=emp_no)
+        if dname and dname != uname:
+            _remember(dname, line, username=uname, display_name=show, employee_no=emp_no)
+
+    for e in emps:
+        emp_no = (e.employee_no or "").strip()
+        nm = (e.name or "").strip()
+        line = (e.work_line or "").strip()
+        _remember(emp_no, line, username=emp_no, display_name=nm or emp_no, employee_no=emp_no)
+        if nm:
+            _remember(nm, line, username=emp_no, display_name=nm, employee_no=emp_no)
+
+    return op_to_line, op_meta
+
+
+def _normalize_manual_station(station: str) -> str:
+    from plant_station import is_smt_face_station, to_plant_station
+
+    raw = (station or "").strip()
+    if not raw:
+        return ""
+    if is_smt_face_station(raw):
+        return ""
+    plant = to_plant_station(raw)
+    if plant in _BY_LINE_SKIP_PLANTS:
+        return ""
+    # 旧别名
+    if plant == "insert":
+        plant = "plugin"
+    return plant
+
+
+@router.get("/by-line")
+def today_production_by_line(
+    keyword: str = "",
+    work_line: str = Query("", description="线体筛选，空=全部"),
+    day: str = Query("", description="锚定日 YYYY-MM-DD，默认今天"),
+    days: int = Query(1, ge=1, le=31),
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_system_auth),
+):
+    """非 SMT：按人事线体 → 账号，汇总当日工序扫码 / 成型确认。"""
+    _require_planner(principal)
+    from models import ProcessScanRecord, StationManualConfirm
+    from routers.orders import _china_day_window
+
+    day_start, day_end, day_from, day_to, days_n = _china_day_window(day, days)
+    op_to_line, op_meta = _build_operator_work_line_maps(db)
+
+    rows = (
+        db.query(
+            ProcessScanRecord.operator,
+            ProcessScanRecord.station,
+            ProcessScanRecord.final_result,
+            ProcessScanRecord.manual_result,
+            ProcessScanRecord.ori_result,
+            func.count(ProcessScanRecord.id),
+        )
+        .filter(
+            ProcessScanRecord.scanned_at >= day_start,
+            ProcessScanRecord.scanned_at < day_end,
+            ~ProcessScanRecord.operator.like("post-oven-aoi:%"),
+            ~ProcessScanRecord.operator.like("post-oven:%"),
+        )
+        .group_by(
+            ProcessScanRecord.operator,
+            ProcessScanRecord.station,
+            ProcessScanRecord.final_result,
+            ProcessScanRecord.manual_result,
+            ProcessScanRecord.ori_result,
+        )
+        .all()
+    )
+
+    # line -> operator_key -> {stations, pass, fail, total, meta}
+    bucket: dict[str, dict[str, dict[str, Any]]] = {}
+    station_totals: dict[str, int] = {}
+    pass_total = 0
+    fail_total = 0
+    scan_total = 0
+
+    want_line = (work_line or "").strip()
+    kw = (keyword or "").strip().lower()
+
+    def _ingest(op_raw: str, plant: str, n: int, pf: str) -> None:
+        nonlocal pass_total, fail_total, scan_total
+        if not plant or n <= 0:
+            return
+        if _is_machine_operator(op_raw):
+            return
+        key = (op_raw or "").strip() or "（未记账号）"
+        line = op_to_line.get(key, "") or "未分配线体"
+        if want_line and line != want_line:
+            return
+        meta = op_meta.get(key) or {
+            "username": "",
+            "display_name": key,
+            "employee_no": "",
+            "work_line": line if line != "未分配线体" else "",
+        }
+        label = (meta.get("display_name") or key).strip() or key
+        uname = (meta.get("username") or "").strip()
+        emp_no = (meta.get("employee_no") or "").strip()
+        if kw:
+            blob = " ".join([line, label, uname, emp_no, key, plant]).lower()
+            if kw not in blob:
+                return
+
+        line_map = bucket.setdefault(line, {})
+        acc = line_map.get(key)
+        if acc is None:
+            acc = {
+                "operator": key,
+                "username": uname,
+                "display_name": label,
+                "employee_no": emp_no,
+                "work_line": line if line != "未分配线体" else "",
+                "total": 0,
+                "pass_total": 0,
+                "fail_total": 0,
+                "stations": {},
+                "station_pass": {},
+                "station_fail": {},
+            }
+            line_map[key] = acc
+
+        acc["total"] += n
+        acc["stations"][plant] = int(acc["stations"].get(plant, 0) or 0) + n
+        if pf == "FAIL":
+            acc["fail_total"] += n
+            acc["station_fail"][plant] = int(acc["station_fail"].get(plant, 0) or 0) + n
+            fail_total += n
+        else:
+            acc["pass_total"] += n
+            acc["station_pass"][plant] = int(acc["station_pass"].get(plant, 0) or 0) + n
+            pass_total += n
+        station_totals[plant] = int(station_totals.get(plant, 0) or 0) + n
+        scan_total += n
+
+    for operator, station, final_r, manual_r, ori_r, cnt in rows:
+        plant = _normalize_manual_station(station or "")
+        if not plant:
+            continue
+        pf = _classify_pf(final_r or manual_r or ori_r or "PASS")
+        if pf == "UNKNOWN":
+            pf = "PASS"
+        _ingest((operator or "").strip(), plant, int(cnt or 0), pf)
+
+    # 成型等人工确认（无条码扫码）
+    prep_rows = (
+        db.query(
+            StationManualConfirm.confirmed_by,
+            StationManualConfirm.station,
+            func.count(StationManualConfirm.id),
+        )
+        .filter(
+            StationManualConfirm.status == "done",
+            StationManualConfirm.confirmed_at.isnot(None),
+            StationManualConfirm.confirmed_at >= day_start,
+            StationManualConfirm.confirmed_at < day_end,
+        )
+        .group_by(StationManualConfirm.confirmed_by, StationManualConfirm.station)
+        .all()
+    )
+    for confirmed_by, station, cnt in prep_rows:
+        plant = _normalize_manual_station(station or "prep") or "prep"
+        if plant in _BY_LINE_SKIP_PLANTS:
+            continue
+        _ingest((confirmed_by or "").strip(), plant, int(cnt or 0), "PASS")
+
+    # 稳定列顺序：预定义 + 其它出现过的站
+    seen_extra = sorted(k for k in station_totals.keys() if k not in _BY_LINE_STATION_ORDER)
+    station_cols = [s for s in _BY_LINE_STATION_ORDER if s in station_totals] + seen_extra
+    station_defs = [
+        {
+            "key": s,
+            "label": _STATION_LABELS.get(s) or s,
+        }
+        for s in station_cols
+    ]
+
+    lines_out: list[dict[str, Any]] = []
+    for line_name, acc_map in bucket.items():
+        accounts = list(acc_map.values())
+        accounts.sort(key=lambda x: (-int(x.get("total") or 0), str(x.get("display_name") or "")))
+        line_total = sum(int(a.get("total") or 0) for a in accounts)
+        line_pass = sum(int(a.get("pass_total") or 0) for a in accounts)
+        line_fail = sum(int(a.get("fail_total") or 0) for a in accounts)
+        line_stations: dict[str, int] = {}
+        for a in accounts:
+            for sk, sv in (a.get("stations") or {}).items():
+                line_stations[sk] = int(line_stations.get(sk, 0) or 0) + int(sv or 0)
+        lines_out.append(
+            {
+                "work_line": line_name,
+                "account_count": len(accounts),
+                "total": line_total,
+                "pass_total": line_pass,
+                "fail_total": line_fail,
+                "stations": line_stations,
+                "accounts": accounts,
+            }
+        )
+
+    def _line_sort_key(x: dict[str, Any]) -> tuple:
+        name = str(x.get("work_line") or "")
+        unk = 1 if name == "未分配线体" else 0
+        return (unk, -int(x.get("total") or 0), name)
+
+    lines_out.sort(key=_line_sort_key)
+
+    work_lines = [x["work_line"] for x in lines_out if x.get("work_line")]
+
+    return {
+        "source": "pmc-today-by-line",
+        "title": "今日生产·线体",
+        "day": day_to,
+        "day_from": day_from,
+        "day_to": day_to,
+        "days": days_n,
+        "scan_total": scan_total,
+        "pass_total": pass_total,
+        "fail_total": fail_total,
+        "line_count": len(lines_out),
+        "account_count": sum(int(x.get("account_count") or 0) for x in lines_out),
+        "station_totals": station_totals,
+        "station_defs": station_defs,
+        "work_lines": work_lines,
+        "lines": lines_out,
     }

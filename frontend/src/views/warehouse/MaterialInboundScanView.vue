@@ -191,6 +191,7 @@ import { useTableLayout } from '@/composables/useTableLayout'
 import FlowBacklink from '@/components/FlowBacklink.vue'
 import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import type { BatchInboundLine, WarehouseCustomer } from '@/types/warehouse'
+import { warehouseCustomerLabel, warehouseCustomerMatches } from '@/utils/warehouse'
 
 type ColDef = {
   key: string

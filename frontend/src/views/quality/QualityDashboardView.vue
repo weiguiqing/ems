@@ -393,6 +393,10 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+/* 全局 .erp-page-body 为 overflow:hidden（给表格内滚），看板图表+表格超出一屏时需整页可滚 */
+.erp-page-body {
+  overflow: auto;
+}
 .toolbar-left {
   display: flex;
   gap: 8px;

@@ -1,10 +1,10 @@
 {
-  "finished_at": "2026-10-12T15:18:41",
+  "finished_at": "2026-12-09T16:55:58",
   "ok": true,
-  "message": "扫45 解析0 跳过45 失败0",
-  "scanned": 45,
+  "message": "扫52 解析0 跳过52 失败0",
+  "scanned": 52,
   "parsed": 0,
-  "skipped": 45,
+  "skipped": 52,
   "errors": 0,
   "root": "\\\\192.168.0.10\\文控中心（品质报表）\\2026年月品质报表"
 }

@@ -370,18 +370,32 @@ def scheduled_barcode_print_sync():
     bp = cfg.get("barcode_print") or {}
     if not bp.get("auto_sync_enabled", False):
         return
-    logger.info("条码打印登记定时同步开始")
+    # 现场约定：每天定点增量，只补当天打印、不覆盖已有，急用走手工录入
+    skip_existing = bool(bp.get("skip_existing", True))
+    only_today = bool(bp.get("only_today", True))
+    logger.info(
+        "条码打印登记定时同步开始（skip_existing=%s only_today=%s）",
+        skip_existing,
+        only_today,
+    )
     db = SessionLocal()
     try:
         from barcode_print_service import sync_barcode_print_from_share
 
         root = (bp.get("root_path") or "").strip() or None
-        summary = sync_barcode_print_from_share(db, root=root)
+        summary = sync_barcode_print_from_share(
+            db,
+            root=root,
+            skip_existing=skip_existing,
+            only_today=only_today,
+        )
         db.commit()
         logger.info(
-            "条码打印登记定时同步完成：files=%s upserted=%s ranges=%s errors=%s",
+            "条码打印登记定时同步完成：day=%s files=%s upserted=%s skipped=%s ranges=%s errors=%s",
+            summary.get("only_printed_date"),
             summary.get("files"),
             summary.get("upserted"),
+            summary.get("skipped"),
             summary.get("ranges"),
             summary.get("errors"),
         )
@@ -609,22 +623,18 @@ def reload_scheduler() -> None:
 
     bp = cfg.get("barcode_print") or {}
     if bp.get("auto_sync_enabled", False):
-        from datetime import timedelta
-
-        bp_interval = max(5, int(bp.get("sync_interval_minutes") or 30))
-        bp_start = warmup_at + timedelta(seconds=BARCODE_PRINT_OFFSET_SEC)
+        bp_hour = int(bp.get("sync_daily_hour", 22))
+        bp_minute = int(bp.get("sync_daily_minute", 0))
         scheduler.add_job(
             _wrap_job("barcode_print", scheduled_barcode_print_sync),
-            "interval",
-            minutes=bp_interval,
+            CronTrigger(hour=bp_hour, minute=bp_minute, timezone="Asia/Shanghai"),
             id=BARCODE_PRINT_JOB_ID,
             replace_existing=True,
-            next_run_time=bp_start,
         )
         logger.info(
-            "条码打印登记定时同步已重载，间隔 %s 分钟，相对其它任务错开 %ss",
-            bp_interval,
-            BARCODE_PRINT_OFFSET_SEC,
+            "条码打印登记定时同步已重载，每天 %02d:%02d（Asia/Shanghai，增量仅当天+跳过已有）",
+            bp_hour,
+            bp_minute,
         )
     elif scheduler.get_job(BARCODE_PRINT_JOB_ID):
         scheduler.remove_job(BARCODE_PRINT_JOB_ID)

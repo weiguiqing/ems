@@ -13,6 +13,7 @@ from shipping_service import (
     approve_issue,
     confirm_delivery,
     create_delivery_from_issue,
+    create_delivery_from_ship_plan,
     create_issue,
     create_issue_from_fg,
     create_issue_from_so,
@@ -268,7 +269,36 @@ def api_del_from(issue_id: int, body: DeliveryIn = DeliveryIn(), db: Session = D
             db.flush()
         db.commit()
         row, lines = get_delivery(db, row.id)
-        return delivery_to_dict(row, lines)
+        return delivery_to_dict(row, lines, db=db)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/deliveries/from-ship-plan/{plan_id}")
+def api_del_from_plan(
+    plan_id: int,
+    body: DeliveryIn = DeliveryIn(),
+    db: Session = Depends(get_db),
+    principal: AuthPrincipal = Depends(require_ship),
+):
+    """已确认发货计划 → 送货单草稿。"""
+    deny_unless_action(principal, 'ship-delivery', 'add')
+    try:
+        row = create_delivery_from_ship_plan(
+            db,
+            plan_id,
+            user=principal.username,
+            carrier=body.carrier,
+            tracking_no=body.tracking_no,
+            ship_date=body.ship_date,
+        )
+        if (body.remark or "").strip():
+            row.remark = (body.remark or "").strip()
+            db.flush()
+        db.commit()
+        row, lines = get_delivery(db, row.id)
+        return delivery_to_dict(row, lines, db=db)
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -286,6 +316,7 @@ def api_list_del(db: Session = Depends(get_db), _: AuthPrincipal = Depends(requi
 
     rows = list_deliveries(db)
     by = batch_by_fk(db, DeliveryNoteLine, "delivery_id", [int(r.id) for r in rows])
+    # 列表不展开订单批量/累计，打开单据时再算
     return {"items": [delivery_to_dict(r, by.get(int(r.id), [])) for r in rows]}
 
 
@@ -293,7 +324,7 @@ def api_list_del(db: Session = Depends(get_db), _: AuthPrincipal = Depends(requi
 def api_get_del(did: int, db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_ship)):
     try:
         row, lines = get_delivery(db, did)
-        return delivery_to_dict(row, lines)
+        return delivery_to_dict(row, lines, db=db)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
 
@@ -318,7 +349,7 @@ def api_update_del(
         )
         db.commit()
         row, lines = get_delivery(db, did)
-        return delivery_to_dict(row, lines)
+        return delivery_to_dict(row, lines, db=db)
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -331,7 +362,7 @@ def api_confirm_del(did: int, db: Session = Depends(get_db), principal: AuthPrin
         confirm_delivery(db, did, user=principal.username)
         db.commit()
         row, lines = get_delivery(db, did)
-        return delivery_to_dict(row, lines)
+        return delivery_to_dict(row, lines, db=db)
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -345,7 +376,7 @@ def api_approve_del(did: int, db: Session = Depends(get_db), principal: AuthPrin
         approve_delivery(db, did, user=principal.username)
         db.commit()
         row, lines = get_delivery(db, did)
-        return delivery_to_dict(row, lines)
+        return delivery_to_dict(row, lines, db=db)
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -359,7 +390,7 @@ def api_reverse_del(did: int, db: Session = Depends(get_db), principal: AuthPrin
         reverse_delivery(db, did, user=principal.username)
         db.commit()
         row, lines = get_delivery(db, did)
-        return delivery_to_dict(row, lines)
+        return delivery_to_dict(row, lines, db=db)
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -372,7 +403,7 @@ def api_void_del(did: int, db: Session = Depends(get_db), principal: AuthPrincip
         void_delivery(db, did, user=principal.username)
         db.commit()
         row, lines = get_delivery(db, did)
-        return delivery_to_dict(row, lines)
+        return delivery_to_dict(row, lines, db=db)
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -380,6 +411,7 @@ def api_void_del(did: int, db: Session = Depends(get_db), principal: AuthPrincip
 
 @router.get("/deliveries/{did}/print")
 def api_print(did: int, db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_ship)):
+    """送货单打印 JSON（对齐 Excel 模板；正式打印请先确认发货单）。"""
     try:
         return delivery_print_payload(db, did)
     except ValueError as e:

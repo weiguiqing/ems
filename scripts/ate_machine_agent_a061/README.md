@@ -2,6 +2,12 @@
 
 监视 `E:\ATE测试报告`，推到 EMS。
 
+## 改配置注意
+
+- **不要用写字板**改 `config.json`（会改成 Unicode，中文路径变乱码）。
+- 用**记事本**打开；另存时编码选 **UTF-8**。
+- `watch_dir` 正确示例：`E:\\ATE测试报告`（JSON 里反斜杠要写两道）。
+
 ## Win7 说明
 
 本目录 `ate_agent.ps1` **兼容 Windows 7 / PowerShell 2.0**（不用 `ConvertFrom-Json`）。

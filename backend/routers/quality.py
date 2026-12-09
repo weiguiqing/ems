@@ -363,7 +363,7 @@ def api_barcode_trace(
 @router.get("/barcode-trace/production-day")
 def api_barcode_trace_production_day(
     barcode: str = Query(..., min_length=4, max_length=128),
-    scope: str = Query("order", max_length=16, description="order=同日同工单；line=同日同线"),
+    scope: str = Query("board", max_length=16, description="board=仅本板；order=同日同工单；line=同日同线"),
     db: Session = Depends(get_db),
 ):
     """板码追溯：序列号 → 生产日 → 同日同行序列号明细。"""

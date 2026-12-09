@@ -37,6 +37,12 @@ const router = createRouter({
           meta: { title: 'PDA扫码入库' },
         },
         {
+          path: 'outbound-batch',
+          name: 'pda-outbound-batch',
+          component: () => import('@/views/pda/PdaOutboundBatchView.vue'),
+          meta: { title: 'PDA出库批次' },
+        },
+        {
           path: 'plugin',
           name: 'pda-plugin',
           redirect: { name: 'pda-order-pick', query: { station: 'plugin' } },
@@ -762,7 +768,13 @@ const router = createRouter({
           component: () => import('@/views/shipping/DeliveryNoteView.vue'),
           meta: { title: '发货单' },
         },
-        { path: 'shipping/:pathMatch(.*)*', redirect: '/shipping/issues' },
+        {
+          path: 'shipping/outbound-batches',
+          name: 'shipping-outbound-batches',
+          component: () => import('@/views/shipping/OutboundBatchView.vue'),
+          meta: { title: '出库批次' },
+        },
+        { path: 'shipping/:pathMatch(.*)*', redirect: '/shipping/outbound-batches' },
         {
           path: 'aftersales/returns',
           name: 'aftersales-returns',

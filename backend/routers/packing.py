@@ -37,6 +37,7 @@ from packing_service import (
     get_line_reconcile,
     get_order_or_404,
     get_scan_stats,
+    get_outbound_batch_detail,
     get_shipment_record_barcodes,
     list_pack_boxes,
     list_pending_label_jobs,
@@ -44,6 +45,8 @@ from packing_service import (
     list_shipment_records,
     lookup_pack_box_query,
     lookup_shipment_record,
+    resolve_outbound_box_scan,
+    scan_box_into_outbound_batch,
     mark_box_label_printed,
     cancel_empty_open_box,
     open_pack_box,
@@ -589,8 +592,71 @@ def shipment_records_list(
     limit: int = Query(200, ge=1, le=500),
     db: Session = Depends(get_db),
 ):
-    """出库批次记录列表（只读）。可搜 SH-/订单/品号/板码。"""
+    """出库批次记录列表（只读）。可搜 SH-/JL-箱号/订单/品号/板码。"""
     return list_shipment_records(db, keyword=keyword, status=status, limit=limit)
+
+
+@router.get("/outbound-batches")
+def outbound_batches_list(
+    keyword: str = Query(""),
+    status: str = Query(""),
+    limit: int = Query(200, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    """出库批次列表（与 shipment-records 同数据，供出货菜单使用）。"""
+    return list_shipment_records(db, keyword=keyword, status=status, limit=limit)
+
+
+@router.get("/outbound-batches/{shipment_id}")
+def outbound_batch_detail(shipment_id: int, db: Session = Depends(get_db)):
+    """出库批次详情：批次→箱号→编码，含出库人/时间。"""
+    try:
+        return get_outbound_batch_detail(db, shipment_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/outbound-batches/resolve-box")
+def outbound_resolve_box(
+    body: dict,
+    db: Session = Depends(get_db),
+    principal=Depends(require_system_auth),
+):
+    """扫箱号二维码预览：锁定订单，不写库。"""
+    _require_ship_operate(principal)
+    raw = str((body or {}).get("code") or (body or {}).get("box_no") or "").strip()
+    try:
+        return resolve_outbound_box_scan(db, raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/outbound-batches/scan-box")
+def outbound_scan_box(
+    body: dict,
+    db: Session = Depends(get_db),
+    principal=Depends(require_system_auth),
+):
+    """PDA 扫箱入出库批次：首箱自动建批次号，同订单连扫入批。"""
+    _require_ship_operate(principal)
+    raw = str((body or {}).get("code") or (body or {}).get("box_no") or "").strip()
+    sid_raw = (body or {}).get("shipment_id")
+    try:
+        sid = int(sid_raw) if sid_raw not in (None, "", 0, "0") else None
+    except (TypeError, ValueError):
+        sid = None
+    try:
+        result = scan_box_into_outbound_batch(
+            db,
+            raw,
+            operator=(getattr(principal, "username", None) or "")[:64],
+            shipment_id=sid,
+        )
+        db.commit()
+        return result
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/shipment-records/lookup")
@@ -702,17 +768,7 @@ def packing_box_lookup(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@router.get("/box/{box_no}")
-def packing_box_trace(
-    box_no: str,
-    category: str = Query("", description="board=PCBA / finished=成品；空=不限"),
-    db: Session = Depends(get_db),
-):
-    """登录态箱号追溯（入库页箱号查询）。"""
-    try:
-        return get_box_trace(db, box_no, category=category)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+# 箱号追溯 GET /box/{JL|BX-…} 仅挂 public_router，避免与全路由鉴权冲突（扫码枪打开 HTML 无 Token）
 
 
 @router.get("/box-label/{box_no}")
@@ -1017,10 +1073,23 @@ def get_shipment(shipment_id: int, db: Session = Depends(get_db)):
 
 @router.get("/shipment/{shipment_id}/slip")
 def get_shipment_delivery_slip(shipment_id: int, db: Session = Depends(get_db)):
-    """送货单打印数据（只读）。合并单会返回多行。"""
+    """送货单打印数据。已审核无送货单号时会自动生成并绑定批次。"""
     try:
-        return build_delivery_slip(db, shipment_id)
+        from models import Shipment as _Shipment
+
+        before = (
+            db.query(_Shipment.slip_id).filter(_Shipment.id == int(shipment_id)).scalar()
+        )
+        data = build_delivery_slip(db, shipment_id)
+        after = (
+            db.query(_Shipment.slip_id).filter(_Shipment.id == int(shipment_id)).scalar()
+        )
+        if before != after or (data.get("slip_id") and not before):
+            db.commit()
+            data = build_delivery_slip(db, shipment_id)
+        return data
     except ValueError as exc:
+        db.rollback()
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 

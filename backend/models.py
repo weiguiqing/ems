@@ -1814,8 +1814,8 @@ class BoardRepairTicket(Base):
     opened_by: Mapped[str] = mapped_column(String(64), default="")
     started_by: Mapped[str] = mapped_column(String(64), default="")
     closed_by: Mapped[str] = mapped_column(String(64), default="")
-    opened_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
     opened_at: Mapped[datetime] = mapped_column(DateTime, default=now_shanghai, index=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
@@ -3274,11 +3274,15 @@ class DeliveryNote(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     delivery_no: Mapped[str] = mapped_column(String(32), unique=True, index=True)
-    issue_id: Mapped[int] = mapped_column(Integer, index=True)
+    # 可来自销售出库；也可由发货计划直接生成草稿（此时可空）
+    issue_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     issue_no: Mapped[str] = mapped_column(String(32), default="")
+    ship_plan_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    ship_plan_no: Mapped[str] = mapped_column(String(32), default="")
     so_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     so_no: Mapped[str] = mapped_column(String(32), default="")
     customer_name: Mapped[str] = mapped_column(String(128), default="")
+    customer_code: Mapped[str] = mapped_column(String(64), default="")
     # draft / confirmed / void
     status: Mapped[str] = mapped_column(String(24), default="draft", index=True)
     ship_date: Mapped[str] = mapped_column(String(16), default="")

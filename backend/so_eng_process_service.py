@@ -1644,19 +1644,19 @@ def confirm_so_eng_process(
     # 扫码真理：各料号按自己的细站 plants 写加工单；禁止整单并集刷全料号
     synced = sync_mo_routes_from_so_lines(db, so_id)
     if synced <= 0:
-    mos = (
-        db.query(ProductionOrder)
-        .filter(
-            ProductionOrder.source_so_id == so_id,
-            ~ProductionOrder.status.in_(("void", "closed", "fg_done")),
+        mos = (
+            db.query(ProductionOrder)
+            .filter(
+                ProductionOrder.source_so_id == so_id,
+                ~ProductionOrder.status.in_(("void", "closed", "fg_done")),
+            )
+            .all()
         )
-        .all()
-    )
         if len(lines) <= 1:
             # 单料号/历史：才允许用本次核对路线兜底写加工单
-    for mo in mos:
-        mo.route_steps = dumps_route_steps({**mrs, "source": "so_eng"})
-        mo.updated_at = datetime.utcnow()
+            for mo in mos:
+                mo.route_steps = dumps_route_steps({**mrs, "source": "so_eng"})
+                mo.updated_at = datetime.utcnow()
         else:
             # 多料号：只写能对齐到本料号行工序的加工单，绝不整单并集刷全料号
             for mo in mos:

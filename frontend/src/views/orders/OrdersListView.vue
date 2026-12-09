@@ -222,21 +222,16 @@
             <el-table-column
               v-else-if="lk === 'product_goods_no'"
               prop="product_goods_no"
-              v-bind="colSizeProps('product_goods_no', 128)"
+              v-bind="colSizeProps('product_goods_no', 148)"
               :fixed="layoutColFixed('product_goods_no')"
-              show-overflow-tooltip
               label="料号"
             >
               <template #default="{ row }">
-                <el-button
-                  link
-                  type="primary"
-                  size="small"
-                  :title="'打开订单流程并查看本料号机型工艺'"
-                  @click="openLineProcessFromRow(row)"
-                >
-                  {{ row.product_goods_no || '—' }}
-                </el-button>
+                <SelectableDocLink
+                  :text="row.product_goods_no"
+                  hint="单击打开机型工艺 · 双击或点「复制」"
+                  @activate="openLineProcessFromRow(row)"
+                />
               </template>
             </el-table-column>
 

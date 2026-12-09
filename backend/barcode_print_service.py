@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -871,6 +871,8 @@ def _sync_one_file(
     *,
     source_type: str,
     machine_code: str,
+    skip_existing: bool = False,
+    only_printed_date: Optional[date] = None,
 ) -> dict[str, int]:
     stats = {"rows": 0, "upserted": 0, "ranges": 0, "skipped": 0, "errors": 0}
     try:
@@ -925,6 +927,11 @@ def _sync_one_file(
                 except (TypeError, ValueError):
                     qty = 0
                 printed_at = _parse_dt(_pick(row_t, mapped["printed_at"]))
+                # 定时增量：只收指定日（通常=当天）打印；无打印时间或更早/更晚一律跳过
+                if only_printed_date is not None:
+                    if printed_at is None or printed_at.date() != only_printed_date:
+                        stats["skipped"] += 1
+                        continue
                 picker = _cell_str(_pick(row_t, mapped["picker"]))
                 picked_at = _parse_dt(_pick(row_t, mapped["picked_at"]))
                 reprint = _cell_str(_pick(row_t, mapped["reprint_note"]))[:512]
@@ -942,7 +949,6 @@ def _sync_one_file(
                     parse_status = "bad_range"
                     parse_message = "起止序列号无法解析"
 
-                purchase_no = resolve_purchase_no(db, order_no, pcba_code=pcba)
                 rec = (
                     db.query(BarcodePrintRecord)
                     .filter(
@@ -954,6 +960,12 @@ def _sync_one_file(
                     )
                     .first()
                 )
+                # 增量补缺：系统已有行不覆盖、不重建挂单
+                if skip_existing and rec:
+                    stats["skipped"] += 1
+                    continue
+
+                purchase_no = resolve_purchase_no(db, order_no, pcba_code=pcba)
                 now = now_shanghai()
                 if not rec:
                     rec = BarcodePrintRecord(
@@ -1040,10 +1052,17 @@ def sync_barcode_print_from_share(
     *,
     root: str | Path | None = None,
     only_machines: Optional[list[str]] = None,
+    skip_existing: bool = False,
+    only_today: bool = False,
+    only_printed_date: Optional[date] = None,
 ) -> dict[str, Any]:
     base = Path(root) if root else get_barcode_print_root()
     if not base.is_dir():
         return {"ok": False, "message": f"目录不可访问：{base}", "files": 0}
+
+    day_filter = only_printed_date
+    if day_filter is None and only_today:
+        day_filter = now_shanghai().date()
 
     only = {m.upper() for m in (only_machines or []) if m}
     folders = (
@@ -1053,6 +1072,8 @@ def sync_barcode_print_from_share(
     summary = {
         "ok": True,
         "root": str(base),
+        "skip_existing": bool(skip_existing),
+        "only_printed_date": day_filter.isoformat() if day_filter else None,
         "files": 0,
         "rows": 0,
         "upserted": 0,
@@ -1074,7 +1095,14 @@ def sync_barcode_print_from_share(
             if only and machine not in only:
                 continue
             try:
-                st = _sync_one_file(db, path, source_type=source_type, machine_code=machine or "UNKNOWN")
+                st = _sync_one_file(
+                    db,
+                    path,
+                    source_type=source_type,
+                    machine_code=machine or "UNKNOWN",
+                    skip_existing=skip_existing,
+                    only_printed_date=day_filter,
+                )
                 db.commit()
             except Exception as e:
                 db.rollback()
@@ -1097,9 +1125,21 @@ def sync_barcode_print_from_share(
             summary["file_results"].append(
                 {"file": path.name, "machine": machine, "source_type": source_type, **st}
             )
+    mode_bits = []
+    if skip_existing:
+        mode_bits.append("补缺")
+    if day_filter:
+        mode_bits.append(f"仅{day_filter.isoformat()}")
+    mode = "+".join(mode_bits) if mode_bits else "覆盖"
     summary["message"] = (
-        f"同步完成：{summary['files']} 文件，{summary['upserted']} 行，{summary['ranges']} 个挂单区间"
+        f"同步完成（{mode}）：{summary['files']} 文件，"
+        f"{summary['upserted']} 行新增/更新，{summary['skipped']} 行跳过，"
+        f"{summary['ranges']} 个挂单区间"
     )
+    # 无新增时不做 AOI 重挂，避免夜间空跑占库
+    if int(summary["upserted"] or 0) <= 0 and int(summary["ranges"] or 0) <= 0:
+        summary["aoi_rematch"] = {"skipped": True, "reason": "no_new_rows"}
+        return summary
     # 打印登记入库后立刻纠正 SMT-AOI 错挂（空单 / 无批次 / 与批次冲突）
     try:
         from laser_service import rematch_aoi_to_laser

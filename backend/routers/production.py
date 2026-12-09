@@ -88,6 +88,7 @@ PROD_PAGES = frozenset(
         "prd-battlefield",
         "prd-in",
         "prd-plan",
+        "prd-smt-board",
         "so-flow",
         "production-daily",
         "pda",
@@ -960,6 +961,28 @@ def api_reverse_fg(rid: int, db: Session = Depends(get_db), principal: AuthPrinc
 @router.get("/pmc-board")
 def api_pmc(db: Session = Depends(get_db), _: AuthPrincipal = Depends(require_prod)):
     return {"items": pmc_mo_board(db)}
+
+
+@router.get("/smt-board")
+def api_smt_board(
+    date: str = Query("", description="YYYY-MM-DD，默认今天"),
+    shift: str = Query("all", description="all|day|night"),
+    db: Session = Depends(get_db),
+    _: AuthPrincipal = Depends(require_prod),
+):
+    """SMT 车间看板：六线产量 / 良率 / 在制工单。"""
+    from datetime import date as date_cls
+
+    from smt_board_service import build_smt_board
+
+    day = None
+    raw = (date or "").strip()
+    if raw:
+        try:
+            day = date_cls.fromisoformat(raw[:10])
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="日期格式应为 YYYY-MM-DD") from e
+    return build_smt_board(db, day=day, shift=shift)
 
 
 class StationIn(BaseModel):

@@ -59,7 +59,7 @@
                 {{ beatText(row) }}
               </el-tag>
               <span>销售单 {{ row.source_so_no || '—' }}</span>
-              <span>客户 {{ row.customer_name || row.customer_code || '—' }}</span>
+              <span>客户 {{ row.customer_code || row.customer_name || '—' }}</span>
               <span v-if="row.external_po_no">客户PO {{ row.external_po_no }}</span>
               <span>成品 {{ row.pcba_code || '—' }} {{ row.pcba_name || '' }}</span>
               <span>工单数 {{ row.mo_qty ?? '—' }} {{ row.mo_unit || '' }}</span>
@@ -176,7 +176,7 @@
             <span v-else class="muted">—</span>
           </template>
           <span v-else-if="col.key === 'source_so_no'">{{ row.source_so_no || '—' }}</span>
-          <span v-else-if="col.key === 'customer_name'">{{ row.customer_name || row.customer_code || '—' }}</span>
+          <span v-else-if="col.key === 'customer_name'">{{ row.customer_code || row.customer_name || '—' }}</span>
           <span v-else-if="col.key === 'external_po_no'">{{ row.external_po_no || '—' }}</span>
           <span v-else-if="col.key === 'pcba_name'">{{ row.pcba_name || '—' }}</span>
           <span v-else-if="col.key === 'mo_qty'">{{ row.mo_qty != null ? row.mo_qty : '—' }}</span>
@@ -219,7 +219,7 @@
             <el-tag :type="statusTag(current)" size="small">{{ statusText(current) }}</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="销售单号">{{ current.source_so_no || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="客户">{{ current.customer_name || current.customer_code || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="客户">{{ current.customer_code || current.customer_name || '—' }}</el-descriptions-item>
           <el-descriptions-item label="客户PO">{{ current.external_po_no || '—' }}</el-descriptions-item>
           <el-descriptions-item label="交期">{{ current.delivery_date || current.mo_due_date || '—' }}</el-descriptions-item>
           <el-descriptions-item label="工单">{{ current.mo_no || '—' }}</el-descriptions-item>
@@ -238,7 +238,7 @@
           </el-descriptions-item>
           <el-descriptions-item label="维修票">{{ current.ticket_id ? `#${current.ticket_id}` : '—' }}</el-descriptions-item>
           <el-descriptions-item label="SMT线">{{ current.work_line_smt || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="DIP线">{{ current.work_line_dip || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="申补人">{{ current.created_by || '—' }}</el-descriptions-item>
           <el-descriptions-item label="物料行数">{{ (current.lines || []).length }}</el-descriptions-item>
         </el-descriptions>
         <div style="margin: 12px 0 6px; font-size: 13px; font-weight: 600">物料明细</div>

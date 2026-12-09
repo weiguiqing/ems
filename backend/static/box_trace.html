@@ -68,6 +68,15 @@
       document.getElementById('main').style.display = msg ? 'none' : 'block';
     }
 
+    function authHeaders() {
+      try {
+        const token = localStorage.getItem('ems_auth_token') || '';
+        return token ? { 'X-Auth-Token': token } : {};
+      } catch (_) {
+        return {};
+      }
+    }
+
     async function load() {
       const raw = (qEl.value || '').trim();
       if (!raw) { showErr('请输入箱号或板码'); return; }
@@ -80,9 +89,15 @@
         } else {
           url = `/api/packing/box-by-barcode?barcode=${encodeURIComponent(raw)}`;
         }
-        const res = await fetch(url);
+        const res = await fetch(url, { headers: authHeaders() });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.detail || data.message || '查询失败');
+        if (!res.ok) {
+          const detail = data.detail || data.message || '查询失败';
+          if (res.status === 401) {
+            throw new Error('请先打开本系统首页登录，再刷新本页查询（或直接扫 JL- 箱号）');
+          }
+          throw new Error(detail);
+        }
         document.getElementById('main').style.display = 'block';
         set('box_no', data.box_no);
         set('status', data.status_label || data.pack_status_label || data.pack_status);

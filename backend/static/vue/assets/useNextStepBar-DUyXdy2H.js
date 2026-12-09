@@ -1,0 +1,1 @@
+import{p as a,n as u}from"./index-BcbUt_9J.js";const e=u(null);function n(t){if(!t){e.value=null;return}e.value={...t,at:Date.now()}}function r(){e.value=null}function s(){return{bar:a(()=>e.value),set:n,clear:r}}export{n as s,s as u};

@@ -223,7 +223,6 @@ const PACKS: Record<HomePackId, HomePack> = {
       { pageKey: 'stock-lineside', title: '线边仓', path: '/warehouse/line-side' },
       { pageKey: 'stock-material-progress', title: '物料进度', path: '/warehouse/material-progress' },
       { pageKey: 'info-goods', title: '货品库存', path: '/master/goods' },
-      { pageKey: 'ship-issue', title: '销售出库', path: '/shipping/issues' },
     ],
   },
   quality: {
@@ -342,7 +341,6 @@ const PACKS: Record<HomePackId, HomePack> = {
       { pageKey: 'sales-order-finished', title: '成品订单', path: '/sales/orders/finished' },
       { pageKey: 'info-customer', title: '客户档案', path: '/master/customers' },
       { pageKey: 'prd-order-track', title: '订单进度', path: '/orders' },
-      { pageKey: 'ship-delivery', title: '发货单', path: '/shipping/deliveries' },
     ],
   },
   hr: {
@@ -458,8 +456,8 @@ const TODO_CODE_PAGE_KEYS: Record<string, string[]> = {
   so_urge_fg: ['prd-in-board', 'prd-in-finished', 'stock-fg-self'],
   mo_urge_fg: ['prd-in-board', 'prd-in-finished', 'stock-fg-self'],
   so_pack: ['ship-packing-scan', 'ship-finished-packing'],
-  so_ship: ['ship-issue'],
-  so_delivery: ['ship-delivery'],
+  so_ship: ['ship-packing-scan', 'prd-in-board'],
+  so_delivery: ['ship-packing-scan', 'prd-in-finished'],
   so_finance: ['ship-so-recon'],
   mo_stock_short: ['plan-mc-workbench', 'prd-process'],
   mo_rework_risk: ['qc-repair'],

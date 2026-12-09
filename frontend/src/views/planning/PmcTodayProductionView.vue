@@ -1,143 +1,337 @@
 <template>
   <div class="erp-content erp-content--flush td-page">
-    <div class="td-card">
-      <div class="td-toolbar">
-        <div class="td-title">
-          <h2>今日生产</h2>
-          <span class="td-sub">
-            {{ dayLabel }} · 有推送 {{ data?.scanned_lines ?? 0 }} 单
-            <template v-if="data?.latest_at">
-              · 最近 {{ data.latest_at }}
-              <template v-if="data.latest_source">（{{ data.latest_source }}）</template>
-              <template v-if="data.latest_purchase_no"> · {{ data.latest_purchase_no }}</template>
-            </template>
-          </span>
+    <div class="td-shell">
+      <header class="td-head">
+        <div class="td-head-main">
+          <div>
+            <h2>今日生产</h2>
+            <p class="td-sub">
+              {{ dayLabel }} · 线体对比看板
+              <template v-if="smtData?.latest_at">
+                · SMT 最近 {{ shortTime(smtData.latest_at) }}
+                <template v-if="smtData.latest_purchase_no">
+                  · {{ smtData.latest_purchase_no }}
+                </template>
+              </template>
+            </p>
+          </div>
+          <div class="td-actions">
+            <el-date-picker
+              v-model="day"
+              type="date"
+              size="small"
+              value-format="YYYY-MM-DD"
+              placeholder="日期"
+              style="width: 140px"
+              :clearable="false"
+              @change="reload"
+            />
+            <el-select
+              v-model="workLineFilter"
+              size="small"
+              clearable
+              filterable
+              placeholder="全部线体"
+              style="width: 168px"
+              @change="onLineFilterChange"
+            >
+              <el-option v-for="ln in lineOptions" :key="ln" :label="ln" :value="ln" />
+            </el-select>
+            <el-input
+              v-model="keyword"
+              size="small"
+              clearable
+              placeholder="单号 / 料号 / 账号 / 线体"
+              style="width: 210px"
+              @keyup.enter="reload"
+            />
+            <el-button size="small" type="primary" :loading="loading" @click="reload">
+              刷新
+            </el-button>
+          </div>
         </div>
-        <div class="td-actions">
-          <el-date-picker
-            v-model="day"
-            type="date"
-            size="small"
-            value-format="YYYY-MM-DD"
-            placeholder="日期"
-            style="width: 140px"
-            :clearable="false"
-            @change="reload"
-          />
-          <el-input
-            v-model="keyword"
-            size="small"
-            clearable
-            placeholder="单号 / 料号"
-            style="width: 180px"
-            @keyup.enter="reload"
-          />
-          <el-button size="small" :loading="loading" @click="reload">刷新</el-button>
-        </div>
-      </div>
 
-      <div class="td-kpis">
-        <div class="kpi">
-          <span class="kpi-label">合计过站</span>
-          <strong class="kpi-val">{{ totalQty }}</strong>
+        <div class="td-kpis">
+          <div class="kpi">
+            <span class="kpi-l">线体过站</span>
+            <strong class="kpi-v">{{ lineData?.scan_total ?? 0 }}</strong>
+          </div>
+          <div class="kpi kpi-ok">
+            <span class="kpi-l">良品</span>
+            <strong class="kpi-v">{{ lineData?.pass_total ?? 0 }}</strong>
+          </div>
+          <div class="kpi kpi-ng">
+            <span class="kpi-l">不良</span>
+            <strong class="kpi-v">{{ lineData?.fail_total ?? 0 }}</strong>
+          </div>
+          <div class="kpi">
+            <span class="kpi-l">线体 / 账号</span>
+            <strong class="kpi-v">
+              {{ lineData?.line_count ?? 0 }}
+              <span class="kpi-sep">/</span>
+              {{ lineData?.account_count ?? 0 }}
+            </strong>
+          </div>
+          <div class="kpi">
+            <span class="kpi-l">SMT AOI</span>
+            <strong class="kpi-v">{{ smtTotalQty }}</strong>
+          </div>
+          <div class="kpi kpi-ng">
+            <span class="kpi-l">SMT 不良</span>
+            <strong class="kpi-v">{{ smtFailTotal }}</strong>
+          </div>
         </div>
-        <div class="kpi kpi-ok">
-          <span class="kpi-label">良品</span>
-          <strong class="kpi-val">{{ data?.pass_total ?? 0 }}</strong>
-        </div>
-        <div class="kpi kpi-ng">
-          <span class="kpi-label">不良</span>
-          <strong class="kpi-val">{{ data?.fail_total ?? 0 }}</strong>
-        </div>
-        <div class="kpi">
-          <span class="kpi-label">订单行</span>
-          <strong class="kpi-val">{{ data?.scanned_lines ?? 0 }}</strong>
-        </div>
-      </div>
-
-      <div class="td-chips">
-        <button
-          v-for="st in stationChips"
-          :key="st.key"
-          type="button"
-          class="chip"
-          :class="{ 'is-zero': st.qty <= 0, 'has-fail': st.fail > 0 }"
-          :title="st.full"
-        >
-          <span class="chip-label">{{ st.short }}</span>
-          <span class="chip-qty">{{ st.qty }}</span>
-          <span v-if="st.fail > 0" class="chip-fail">不良{{ st.fail }}</span>
-        </button>
-      </div>
+      </header>
 
       <div class="td-body" v-loading="loading">
-        <el-table
-          v-if="items.length"
-          :data="items"
-          size="small"
-          border
-          stripe
-          height="100%"
-          row-key="line_key"
-          empty-text="当日暂无推送/过站"
-        >
-          <el-table-column label="订单号" min-width="140" fixed>
-            <template #default="{ row }">
-              <span class="pn">{{ row.purchase_no || '—' }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="客户" width="100" show-overflow-tooltip>
-            <template #default="{ row }">
-              {{ row.customer_code || row.customer_name || '—' }}
-            </template>
-          </el-table-column>
-          <el-table-column label="料号" min-width="120" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.product_goods_no || '—' }}</template>
-          </el-table-column>
-          <el-table-column label="计划" width="70" align="right">
-            <template #default="{ row }">{{ row.batch_pur_qty || 0 }}</template>
-          </el-table-column>
-          <el-table-column label="最近" width="158" show-overflow-tooltip>
-            <template #default="{ row }">
-              <div>{{ row.last_at || '—' }}</div>
-              <div v-if="row.last_source" class="muted">{{ row.last_source }}</div>
-            </template>
-          </el-table-column>
-          <el-table-column label="良/不良" width="96" align="right">
-            <template #default="{ row }">
-              <span class="ok">{{ Number(row.pass_total || 0) }}</span>
-              <span class="muted"> / </span>
-              <span :class="Number(row.fail_total || 0) > 0 ? 'ng' : 'muted'">
-                {{ Number(row.fail_total || 0) }}
+        <!-- 上：全厂线体对比表 -->
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>线体对比</h3>
+              <span class="muted">一行一线 · 点击查看该线账号明细</span>
+            </div>
+            <div class="proc-bar" v-if="lineChips.length">
+              <span
+                v-for="st in lineChips"
+                :key="st.key"
+                class="proc-pill"
+                :class="{ dim: st.qty <= 0 }"
+              >
+                {{ st.label }} <b>{{ st.qty }}</b>
               </span>
-            </template>
-          </el-table-column>
-          <el-table-column
-            v-for="st in stationDefs"
-            :key="st.key"
-            :label="st.short"
-            width="92"
-            align="right"
+            </div>
+          </div>
+
+          <el-table
+            v-if="lineGroups.length"
+            :data="lineGroups"
+            size="small"
+            border
+            stripe
+            highlight-current-row
+            row-key="work_line"
+            :current-row-key="selectedLine"
+            max-height="320"
+            class="line-cmp-table"
+            empty-text="当日暂无线体过站"
+            @current-change="onLineRowChange"
+            @row-click="onLineRowClick"
           >
-            <template #default="{ row }">
-              <template v-if="Number(row[st.field] || 0) > 0">
-                <el-button link type="primary" @click="openDetail(row, st)">
-                  {{ Number(row[st.field] || 0) }}
-                </el-button>
-                <div v-if="stationFail(row, st) > 0" class="cell-fail">
-                  <el-button link type="danger" @click="openDetail(row, st, 'FAIL')">
-                    不良{{ stationFail(row, st) }}
-                  </el-button>
-                </div>
+            <el-table-column label="线体" min-width="150" fixed show-overflow-tooltip>
+              <template #default="{ row }">
+                <span class="line-name" :class="{ orphan: row.work_line === '未分配线体' }">
+                  {{ row.work_line }}
+                </span>
               </template>
-              <span v-else class="muted">0</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="卡点" min-width="110" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.stuck_label || '—' }}</template>
-          </el-table-column>
-        </el-table>
-        <el-empty v-else-if="!loading" description="当日暂无推送/过站数据" :image-size="64" />
+            </el-table-column>
+            <el-table-column label="人数" width="64" align="right">
+              <template #default="{ row }">{{ row.account_count }}</template>
+            </el-table-column>
+            <el-table-column label="合计" width="78" align="right" sortable :sort-method="sortLineByTotal">
+              <template #default="{ row }">
+                <strong class="num">{{ row.total }}</strong>
+              </template>
+            </el-table-column>
+            <el-table-column label="良品" width="72" align="right">
+              <template #default="{ row }">
+                <span class="ok">{{ row.pass_total }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="不良" width="72" align="right">
+              <template #default="{ row }">
+                <span :class="row.fail_total > 0 ? 'ng' : 'muted'">{{ row.fail_total }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="良率" width="72" align="right">
+              <template #default="{ row }">
+                <span class="num">{{ passRate(row) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column
+              v-for="st in lineStationDefs"
+              :key="st.key"
+              :label="st.label"
+              width="86"
+              align="right"
+            >
+              <template #default="{ row }">
+                <span
+                  class="num"
+                  :class="{ muted: !Number(row.stations?.[st.key] || 0) }"
+                >
+                  {{ Number(row.stations?.[st.key] || 0) }}
+                </span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-else description="当日暂无线体过站数据" :image-size="56" />
+        </section>
+
+        <!-- 下：选中线体的账号明细 -->
+        <section class="panel panel-acct">
+          <div class="panel-head">
+            <div>
+              <h3>账号明细</h3>
+              <span class="muted" v-if="activeGroup">
+                {{ activeGroup.work_line }} · {{ activeGroup.account_count }} 人 · 合计
+                {{ activeGroup.total }}
+              </span>
+              <span class="muted" v-else>请先在上方点选线体</span>
+            </div>
+          </div>
+
+          <el-table
+            v-if="activeGroup"
+            :data="activeGroup.accounts"
+            size="small"
+            border
+            stripe
+            row-key="operator"
+            max-height="340"
+            empty-text="该线体无账号数据"
+          >
+            <el-table-column label="账号" width="100" show-overflow-tooltip>
+              <template #default="{ row }">
+                {{ row.username || row.employee_no || '—' }}
+              </template>
+            </el-table-column>
+            <el-table-column label="姓名" width="100" show-overflow-tooltip>
+              <template #default="{ row }">
+                {{ row.display_name || row.operator || '—' }}
+              </template>
+            </el-table-column>
+            <el-table-column
+              label="合计"
+              width="78"
+              align="right"
+              sortable
+              :sort-method="sortByTotal"
+            >
+              <template #default="{ row }">
+                <strong class="num">{{ row.total || 0 }}</strong>
+              </template>
+            </el-table-column>
+            <el-table-column label="良 / 不良" width="110" align="right">
+              <template #default="{ row }">
+                <span class="ok">{{ row.pass_total || 0 }}</span>
+                <span class="muted"> / </span>
+                <span :class="Number(row.fail_total || 0) > 0 ? 'ng' : 'muted'">
+                  {{ row.fail_total || 0 }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column
+              v-for="st in lineStationDefs"
+              :key="st.key"
+              :label="st.label"
+              width="86"
+              align="right"
+            >
+              <template #default="{ row }">
+                <template v-if="Number(row.stations?.[st.key] || 0) > 0">
+                  <span class="num">{{ Number(row.stations?.[st.key] || 0) }}</span>
+                  <div
+                    v-if="Number(row.station_fail?.[st.key] || 0) > 0"
+                    class="cell-fail ng"
+                  >
+                    不良{{ Number(row.station_fail?.[st.key] || 0) }}
+                  </div>
+                </template>
+                <span v-else class="muted">0</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-empty v-else description="请在上方线体对比表中点选一行" :image-size="48" />
+        </section>
+
+        <!-- SMT 次要 -->
+        <section class="panel panel-smt">
+          <button type="button" class="smt-toggle" @click="smtOpen = !smtOpen">
+            <div class="smt-left">
+              <strong>SMT</strong>
+              <span class="muted">设备推送 · 按订单</span>
+              <span class="smt-sum">
+                AOI {{ smtTotalQty }}
+                <template v-if="smtFailTotal > 0">
+                  · <span class="ng">不良 {{ smtFailTotal }}</span>
+                </template>
+                · {{ smtItems.length }} 单
+              </span>
+            </div>
+            <span class="smt-act">{{ smtOpen ? '收起' : '展开' }}</span>
+          </button>
+
+          <div v-show="smtOpen" class="smt-body">
+            <div class="proc-bar smt-pills">
+              <span
+                v-for="st in smtChips"
+                :key="st.key"
+                class="proc-pill"
+                :class="{ dim: st.qty <= 0, bad: st.fail > 0 }"
+                :title="st.full"
+              >
+                {{ st.short }} <b>{{ st.qty }}</b>
+                <em v-if="st.fail > 0">不良{{ st.fail }}</em>
+              </span>
+            </div>
+            <el-table
+              v-if="smtItems.length"
+              :data="smtItems"
+              size="small"
+              border
+              stripe
+              max-height="260"
+              row-key="line_key"
+              empty-text="当日暂无 SMT 推送"
+            >
+              <el-table-column label="订单号" min-width="150" fixed show-overflow-tooltip>
+                <template #default="{ row }">
+                  <span class="pn">{{ row.purchase_no || '—' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="客户" width="96" show-overflow-tooltip>
+                <template #default="{ row }">
+                  {{ row.customer_code || row.customer_name || '—' }}
+                </template>
+              </el-table-column>
+              <el-table-column label="料号" min-width="120" show-overflow-tooltip>
+                <template #default="{ row }">{{ row.product_goods_no || '—' }}</template>
+              </el-table-column>
+              <el-table-column label="计划" width="68" align="right">
+                <template #default="{ row }">{{ row.batch_pur_qty || 0 }}</template>
+              </el-table-column>
+              <el-table-column label="最近" width="120" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <div>{{ shortTime(row.last_at) || '—' }}</div>
+                  <div v-if="row.last_source" class="muted tiny">{{ row.last_source }}</div>
+                </template>
+              </el-table-column>
+              <el-table-column
+                v-for="st in smtStationDefs"
+                :key="st.key"
+                :label="st.short"
+                width="88"
+                align="right"
+              >
+                <template #default="{ row }">
+                  <template v-if="Number(row[st.field] || 0) > 0">
+                    <el-button link type="primary" @click="openDetail(row, st)">
+                      {{ Number(row[st.field] || 0) }}
+                    </el-button>
+                    <div v-if="stationFail(row, st) > 0" class="cell-fail">
+                      <el-button link type="danger" @click="openDetail(row, st, 'FAIL')">
+                        不良{{ stationFail(row, st) }}
+                      </el-button>
+                    </div>
+                  </template>
+                  <span v-else class="muted">0</span>
+                </template>
+              </el-table-column>
+            </el-table>
+            <el-empty v-else description="当日暂无 SMT 推送" :image-size="48" />
+          </div>
+        </section>
       </div>
     </div>
 
@@ -146,7 +340,6 @@
       size="720px"
       :title="detailTitle"
       destroy-on-close
-      class="td-detail-drawer"
     >
       <div class="detail-toolbar">
         <el-radio-group v-model="detailResult" size="small">
@@ -202,7 +395,9 @@
         </el-table>
         <el-empty v-else-if="!detailLoading" description="该工序当日无明细" :image-size="56" />
       </div>
-      <div v-if="detail?.truncated" class="detail-foot muted">已截断，仅显示前 {{ detailItems.length }} 条</div>
+      <div v-if="detail?.truncated" class="detail-foot muted">
+        已截断，仅显示前 {{ detailItems.length }} 条
+      </div>
     </el-drawer>
 
     <el-dialog v-model="ateReportOpen" title="ATE测试报告" width="860px" append-to-body destroy-on-close>
@@ -291,7 +486,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   exportAteReportExcel,
@@ -299,8 +494,13 @@ import {
   type AteReportDetail,
 } from '@/api/laser'
 import {
+  fetchPmcTodayByLine,
   fetchPmcTodayDetail,
   fetchPmcTodaySummary,
+  type PmcTodayByLineAccount,
+  type PmcTodayByLineGroup,
+  type PmcTodayByLineStationDef,
+  type PmcTodayByLineSummary,
   type PmcTodayDetail,
   type PmcTodayDetailItem,
   type PmcTodayItem,
@@ -314,25 +514,9 @@ type StationDef = {
   field: string
 }
 
-/** 与订单进度工序产出列对齐（不含发货汇总列） */
-const stationDefs: StationDef[] = [
+const smtStationDefs: StationDef[] = [
   { key: 'aoi_t', short: 'AOI-T', full: 'SMT AOI T面', field: 'aoi_t_qty' },
   { key: 'aoi_b', short: 'AOI-B', full: 'SMT AOI B面', field: 'aoi_b_qty' },
-  { key: 'prep', short: '成型', full: '成型', field: 'prep_qty' },
-  { key: 'plugin', short: '插件', full: 'DIP插件', field: 'plugin_qty' },
-  { key: 'pre_oven', short: '插件AOI', full: '插件AOI', field: 'pre_oven_aoi_qty' },
-  { key: 'post_oven', short: '炉后AOI', full: '炉后AOI', field: 'post_oven_aoi_qty' },
-  { key: 'post_solder', short: '后焊', full: '后焊', field: 'post_solder_qty' },
-  { key: 'ict', short: 'ICT', full: 'ICT', field: 'ict_test_qty' },
-  { key: 'burn', short: '烧录', full: '烧录', field: 'burn_qty' },
-  { key: 'ate', short: 'ATE', full: 'ATE测试', field: 'ate_test_qty' },
-  { key: 'coating_load', short: '涂覆上板', full: '涂覆上板', field: 'coating_load_qty' },
-  { key: 'coating', short: '涂覆', full: '涂覆QC', field: 'coating_qty' },
-  { key: 'qa', short: 'QA', full: 'QA', field: 'qa_qty' },
-  { key: 'packing', short: '包装', full: '包装', field: 'packing_qty' },
-  { key: 'assy', short: '组装', full: '组装', field: 'assy_qty' },
-  { key: 'assy_fct', short: '组装ATE', full: '组装ATE测试', field: 'assy_fct_qty' },
-  { key: 'assy_aging', short: '组装老化', full: '组装老化', field: 'assy_aging_qty' },
 ]
 
 function todayStr() {
@@ -343,34 +527,139 @@ function todayStr() {
 
 const day = ref(todayStr())
 const keyword = ref('')
+const workLineFilter = ref('')
 const loading = ref(false)
-const data = ref<PmcTodaySummary | null>(null)
-const items = computed(() => data.value?.items || [])
+const smtData = ref<PmcTodaySummary | null>(null)
+const lineData = ref<PmcTodayByLineSummary | null>(null)
+const selectedLine = ref('')
+const smtOpen = ref(false)
 
 const dayLabel = computed(() => {
-  const from = data.value?.day_from
-  const to = data.value?.day_to || data.value?.day || day.value
+  const from = lineData.value?.day_from || smtData.value?.day_from
+  const to = lineData.value?.day_to || smtData.value?.day_to || smtData.value?.day || day.value
   if (from && to && from !== to) return `${from} ~ ${to}`
   return to || day.value
 })
 
-const totalQty = computed(() => {
-  const t = data.value?.station_totals || {}
-  return Object.values(t).reduce((s, n) => s + (Number(n) || 0), 0)
+const smtItems = computed(() => {
+  const rows = smtData.value?.items || []
+  const kw = keyword.value.trim().toLowerCase()
+  return rows.filter((row) => {
+    const t = Number(row.aoi_t_qty || 0)
+    const b = Number(row.aoi_b_qty || 0)
+    if (t <= 0 && b <= 0) return false
+    if (!kw) return true
+    const blob = [
+      row.purchase_no,
+      row.customer_code,
+      row.customer_name,
+      row.product_goods_no,
+      row.product_goods_name,
+    ]
+      .map((x) => String(x || '').toLowerCase())
+      .join(' ')
+    return blob.includes(kw)
+  })
 })
 
-const stationChips = computed(() =>
-  stationDefs.map((st) => ({
+const smtTotalQty = computed(() =>
+  smtItems.value.reduce(
+    (s, row) => s + Number(row.aoi_t_qty || 0) + Number(row.aoi_b_qty || 0),
+    0,
+  ),
+)
+
+const smtFailTotal = computed(() => {
+  const f = smtData.value?.station_fail_totals || {}
+  return Number(f.aoi_t_qty || 0) + Number(f.aoi_b_qty || 0)
+})
+
+const smtChips = computed(() =>
+  smtStationDefs.map((st) => ({
     key: st.key,
     short: st.short,
     full: st.full,
-    qty: Number(data.value?.station_totals?.[st.field] || 0) || 0,
-    fail: Number(data.value?.station_fail_totals?.[st.field] || 0) || 0,
+    qty: Number(smtData.value?.station_totals?.[st.field] || 0) || 0,
+    fail: Number(smtData.value?.station_fail_totals?.[st.field] || 0) || 0,
   })),
 )
 
+const lineGroups = computed(() => lineData.value?.lines || [])
+const lineStationDefs = computed<PmcTodayByLineStationDef[]>(
+  () => lineData.value?.station_defs || [],
+)
+const lineChips = computed(() =>
+  lineStationDefs.value.map((st) => ({
+    key: st.key,
+    label: st.label,
+    qty: Number(lineData.value?.station_totals?.[st.key] || 0) || 0,
+  })),
+)
+const lineOptions = computed(() => lineData.value?.work_lines || [])
+
+const activeGroup = computed(() => {
+  const name = selectedLine.value
+  if (!name) return null
+  return lineGroups.value.find((g) => g.work_line === name) || null
+})
+
 function stationFail(row: PmcTodayItem, st: StationDef) {
   return Number(row[`${st.field}_fail`] || 0) || 0
+}
+
+function shortTime(v?: string | null) {
+  const s = String(v || '').trim()
+  if (!s) return ''
+  if (s.startsWith(day.value)) return s.slice(11, 19) || s
+  return s.length > 19 ? s.slice(0, 19) : s
+}
+
+function passRate(row: PmcTodayByLineGroup) {
+  const total = Number(row.total || 0)
+  if (total <= 0) return '—'
+  const pass = Number(row.pass_total || 0)
+  return `${Math.round((pass / total) * 1000) / 10}%`
+}
+
+function sortLineByTotal(a: PmcTodayByLineGroup, b: PmcTodayByLineGroup) {
+  return Number(a.total || 0) - Number(b.total || 0)
+}
+
+function sortByTotal(a: PmcTodayByLineAccount, b: PmcTodayByLineAccount) {
+  return Number(a.total || 0) - Number(b.total || 0)
+}
+
+function onLineRowClick(row: PmcTodayByLineGroup) {
+  if (row?.work_line) selectedLine.value = row.work_line
+}
+
+function onLineRowChange(row: PmcTodayByLineGroup | undefined) {
+  if (row?.work_line) selectedLine.value = row.work_line
+}
+
+function syncSelectedLine(groups: PmcTodayByLineGroup[]) {
+  if (!groups.length) {
+    selectedLine.value = ''
+    return
+  }
+  if (workLineFilter.value && groups.some((g) => g.work_line === workLineFilter.value)) {
+    selectedLine.value = workLineFilter.value
+    return
+  }
+  if (selectedLine.value && groups.some((g) => g.work_line === selectedLine.value)) return
+  const ranked = [...groups].sort((a, b) => {
+    const au = a.work_line === '未分配线体' ? 1 : 0
+    const bu = b.work_line === '未分配线体' ? 1 : 0
+    if (au !== bu) return au - bu
+    return Number(b.total || 0) - Number(a.total || 0)
+  })
+  selectedLine.value = ranked[0]?.work_line || ''
+}
+
+watch(lineGroups, (groups) => syncSelectedLine(groups), { immediate: true })
+
+async function onLineFilterChange() {
+  await reloadLines()
 }
 
 const detailOpen = ref(false)
@@ -425,7 +714,14 @@ function canOpenAteReport(row: PmcTodayDetailItem) {
   const st = String(detailCtx.value?.station || '').trim().toLowerCase()
   if (st === 'ate' || st === 'assy_fct' || st === 'assy_aging') return true
   const src = String(row.source || '').trim()
-  return src === 'ATE' || src === '整测' || src === '组装ATE测试' || src === '组装老化' || src === '老化前' || src === '老化后'
+  return (
+    src === 'ATE' ||
+    src === '整测' ||
+    src === '组装ATE测试' ||
+    src === '组装老化' ||
+    src === '老化前' ||
+    src === '老化后'
+  )
 }
 
 async function openAteReport(row: PmcTodayDetailItem) {
@@ -505,48 +801,44 @@ async function reloadDetail() {
   }
 }
 
-const CACHE_KEY = 'ems.pmcToday.summary.v1'
-
-function cacheKeyOf() {
-  return `${CACHE_KEY}:${day.value}:${keyword.value.trim() || ''}`
-}
-
-function readSoftCache(): PmcTodaySummary | null {
+async function reloadLines() {
   try {
-    const raw = sessionStorage.getItem(cacheKeyOf())
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as { at?: number; data?: PmcTodaySummary }
-    if (!parsed?.data || !parsed.at) return null
-    // 5 分钟内本地可秒开；后台仍拉新
-    if (Date.now() - parsed.at > 5 * 60 * 1000) return null
-    return parsed.data
-  } catch {
-    return null
-  }
-}
-
-function writeSoftCache(payload: PmcTodaySummary) {
-  try {
-    sessionStorage.setItem(cacheKeyOf(), JSON.stringify({ at: Date.now(), data: payload }))
-  } catch {
-    /* quota */
-  }
-}
-
-async function reload(opts?: { quiet?: boolean }) {
-  const quiet = !!opts?.quiet
-  if (!quiet) loading.value = true
-  try {
-    const next = await fetchPmcTodaySummary({
+    lineData.value = await fetchPmcTodayByLine({
       day: day.value,
       days: 1,
       keyword: keyword.value.trim() || undefined,
-      limit: 200,
+      work_line: workLineFilter.value.trim() || undefined,
     })
-    data.value = next
-    writeSoftCache(next)
+    syncSelectedLine(lineData.value.lines || [])
   } catch (e) {
-    if (!data.value) data.value = null
+    lineData.value = null
+    ElMessage.error(e instanceof Error ? e.message : '线体数据加载失败')
+  }
+}
+
+async function reload() {
+  loading.value = true
+  try {
+    const [summary, byLine] = await Promise.all([
+      fetchPmcTodaySummary({
+        day: day.value,
+        days: 1,
+        keyword: keyword.value.trim() || undefined,
+        limit: 200,
+      }),
+      fetchPmcTodayByLine({
+        day: day.value,
+        days: 1,
+        keyword: keyword.value.trim() || undefined,
+        work_line: workLineFilter.value.trim() || undefined,
+      }),
+    ])
+    smtData.value = summary
+    lineData.value = byLine
+    syncSelectedLine(byLine.lines || [])
+  } catch (e) {
+    if (!smtData.value) smtData.value = null
+    if (!lineData.value) lineData.value = null
     ElMessage.error(e instanceof Error ? e.message : '加载失败')
   } finally {
     loading.value = false
@@ -554,60 +846,56 @@ async function reload(opts?: { quiet?: boolean }) {
 }
 
 onMounted(() => {
-  const hit = readSoftCache()
-  if (hit) {
-    data.value = hit
-    void reload({ quiet: true })
-    return
-  }
   void reload()
 })
 </script>
 
 <style scoped>
 .td-page {
-  --td-ink: #122033;
-  --td-muted: #5b6b7c;
-  --td-line: rgba(40, 90, 140, 0.14);
-  --td-ok: #1b8f4e;
-  --td-ng: #c62828;
-  --td-accent: #1f6feb;
+  --ink: #152536;
+  --muted: #6a7a8c;
+  --line: rgba(21, 55, 90, 0.12);
+  --ok: #1a8f55;
+  --ng: #c62828;
+  --accent: #1e5fbf;
+  --soft: #f3f7fb;
   height: 100%;
   box-sizing: border-box;
-  padding: 10px 16px 12px;
-  background: radial-gradient(520px 160px at 50% 0%, rgba(90, 170, 230, 0.14), transparent 70%),
-    linear-gradient(180deg, #eaf3fb, #f7fbff);
+  padding: 10px 14px 12px;
+  background: #eef3f7;
 }
-.td-card {
+.td-shell {
   height: 100%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  min-height: 0;
   background: #fff;
-  border: 1px solid var(--td-line);
+  border: 1px solid var(--line);
   border-radius: 10px;
   overflow: hidden;
 }
-.td-toolbar {
+.td-head {
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--line);
+  background: #f8fafc;
+}
+.td-head-main {
   display: flex;
-  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 14px 8px;
-  border-bottom: 1px solid var(--td-line);
   flex-wrap: wrap;
+  align-items: flex-start;
 }
-.td-title h2 {
+.td-head h2 {
   margin: 0;
   font-size: 18px;
-  color: var(--td-ink);
+  color: var(--ink);
   font-weight: 700;
 }
 .td-sub {
-  display: block;
-  margin-top: 4px;
+  margin: 4px 0 0;
   font-size: 12px;
-  color: var(--td-muted);
+  color: var(--muted);
 }
 .td-actions {
   display: flex;
@@ -616,84 +904,166 @@ onMounted(() => {
   align-items: center;
 }
 .td-kpis {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding: 10px 14px 0;
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
 }
 .kpi {
-  min-width: 88px;
-  padding: 8px 12px;
-  border: 1px solid var(--td-line);
+  padding: 8px 10px;
   border-radius: 8px;
-  background: #f8fbff;
+  background: #fff;
+  border: 1px solid var(--line);
 }
-.kpi-label {
+.kpi-l {
   display: block;
   font-size: 12px;
-  color: var(--td-muted);
+  color: var(--muted);
 }
-.kpi-val {
+.kpi-v {
+  display: block;
+  margin-top: 2px;
   font-size: 20px;
-  color: var(--td-ink);
+  font-weight: 750;
+  color: var(--ink);
   font-variant-numeric: tabular-nums;
 }
-.kpi-ok .kpi-val {
-  color: var(--td-ok);
+.kpi-sep {
+  margin: 0 2px;
+  color: var(--muted);
+  font-weight: 500;
 }
-.kpi-ng .kpi-val {
-  color: var(--td-ng);
+.kpi-ok .kpi-v {
+  color: var(--ok);
 }
-.td-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 10px 14px;
-}
-.chip {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
-  border: 1px solid var(--td-line);
-  background: #fff;
-  border-radius: 999px;
-  padding: 4px 10px;
-  font-size: 12px;
-  color: var(--td-ink);
-  cursor: default;
-}
-.chip.is-zero {
-  opacity: 0.45;
-}
-.chip.has-fail {
-  border-color: rgba(198, 40, 40, 0.35);
-}
-.chip-qty {
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-.chip-fail {
-  color: var(--td-ng);
-  font-size: 11px;
+.kpi-ng .kpi-v {
+  color: var(--ng);
 }
 .td-body {
   flex: 1;
   min-height: 0;
-  padding: 0 14px 14px;
+  overflow: auto;
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.panel {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px 12px;
+  background: #fff;
+}
+.panel-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.panel-head h3 {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink);
+}
+.proc-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.proc-pill {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--soft);
+  font-size: 12px;
+  color: var(--ink);
+}
+.proc-pill b {
+  font-variant-numeric: tabular-nums;
+}
+.proc-pill.dim {
+  opacity: 0.4;
+}
+.proc-pill.bad {
+  background: #fdeeee;
+}
+.proc-pill em {
+  font-style: normal;
+  color: var(--ng);
+  font-size: 11px;
+}
+.line-cmp-table :deep(.el-table__row) {
+  cursor: pointer;
+}
+.line-name {
+  font-weight: 650;
+  color: var(--ink);
+}
+.line-name.orphan {
+  color: var(--muted);
+  font-weight: 500;
+}
+.panel-smt {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.smt-toggle {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  background: transparent;
+  padding: 4px 0;
+  cursor: pointer;
+  text-align: left;
+}
+.smt-left {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: baseline;
+}
+.smt-sum {
+  font-size: 12px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.smt-act {
+  font-size: 12px;
+  color: var(--accent);
+}
+.smt-body {
+  margin-top: 8px;
+}
+.smt-pills {
+  justify-content: flex-start;
+  margin-bottom: 8px;
 }
 .pn {
   font-weight: 600;
-  letter-spacing: 0.02em;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+}
+.tiny {
+  font-size: 11px;
 }
 .muted {
-  color: var(--td-muted);
+  color: var(--muted);
 }
 .ok {
-  color: var(--td-ok);
+  color: var(--ok);
   font-weight: 600;
 }
 .ng {
-  color: var(--td-ng);
+  color: var(--ng);
   font-weight: 600;
 }
 .cell-fail {
@@ -714,5 +1084,15 @@ onMounted(() => {
 .detail-foot {
   margin-top: 8px;
   font-size: 12px;
+}
+@media (max-width: 1100px) {
+  .td-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .td-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 </style>

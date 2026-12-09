@@ -1,4 +1,4 @@
-﻿# ATE -> EMS push agent (PowerShell)
+# ATE -> EMS push agent (PowerShell)
 # Win7 / PowerShell 2.0 compatible
 # A061: watch E:\ATE测试报告
 $ErrorActionPreference = "Continue"
@@ -10,7 +10,27 @@ $script:Json = New-Object System.Web.Script.Serialization.JavaScriptSerializer
 $script:Json.MaxJsonLength = [int]::MaxValue
 
 function Read-TextFile([string]$Path) {
-  return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+  # 写字板/记事本可能存成 UTF-16 或系统 ANSI；先按 BOM/内容自动识别，避免中文路径乱码
+  $bytes = [System.IO.File]::ReadAllBytes($Path)
+  if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+    return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+  }
+  if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+    return [System.Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2)
+  }
+  if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+    return [System.Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3)
+  }
+  $utf8 = New-Object System.Text.UTF8Encoding $false, $true
+  try {
+    return $utf8.GetString($bytes)
+  } catch {
+    try {
+      return [System.Text.Encoding]::GetEncoding(936).GetString($bytes)
+    } catch {
+      return [System.Text.Encoding]::Default.GetString($bytes)
+    }
+  }
 }
 
 function Write-TextFile([string]$Path, [string]$Text) {

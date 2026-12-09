@@ -46,7 +46,31 @@
       border: none;
     }
     .meta .left { flex: 1 1 auto; min-width: 0; }
-    .meta .right { flex: 0 0 auto; white-space: nowrap; text-align: center; }
+    .meta .right {
+      flex: 0 0 auto;
+      white-space: nowrap;
+      text-align: right;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 4px;
+      position: relative;
+      min-width: 140px;
+    }
+    .meta .qr-wrap {
+      position: absolute;
+      top: -78px;
+      right: 0;
+      width: 72px;
+      height: 72px;
+      text-align: center;
+    }
+    .meta .qr-wrap img {
+      width: 72px;
+      height: 72px;
+      display: block;
+      border: 0;
+    }
     .meta .sep { display: inline-block; min-width: 2.5em; }
 
     /* 仅明细表有线 */
@@ -117,15 +141,25 @@
       padding: 4px 12px;
       cursor: pointer;
     }
+    .draft-banner {
+      margin: 0 0 8px;
+      padding: 6px 10px;
+      border: 1px dashed #b45309;
+      color: #b45309;
+      background: #fff7ed;
+      text-align: center;
+      font-size: 12px;
+    }
     @media print {
       .no-print { display: none; }
+      .draft-banner { display: none !important; }
       body { margin: 8mm 10mm; }
     }
   </style>
 </head>
 <body>
   <div class="no-print">
-    <button type="button" onclick="window.print()">打印</button>
+    <button id="btn-print" type="button" onclick="window.print()">打印</button>
     <button type="button" onclick="window.close()">关闭</button>
   </div>
   <div class="sheet">
@@ -139,7 +173,13 @@
         <span class="sep"></span>
         送货日期：<span id="f-ship-date">—</span>
       </div>
-      <div class="right">送货单号：<span id="f-shipment-no">—</span></div>
+      <div class="right">
+        <div class="qr-wrap" id="f-qr-wrap" style="display:none">
+          <img id="f-qr" alt="送货单二维码" />
+        </div>
+        送货单号：<span id="f-shipment-no">—</span>
+        <div id="f-batch-no" style="font-size:10px;color:#333;display:none"></div>
+      </div>
     </div>
 
     <table class="lines">
@@ -161,8 +201,9 @@
       </tbody>
     </table>
 
+    <div id="f-draft-banner" class="draft-banner" style="display:none">草稿未确认 — 仅预览，确认后正式打印</div>
     <div class="sign">
-      <div class="c">审&nbsp; 核：</div>
+      <div class="c">审&nbsp; 核：<span id="f-approver"></span></div>
       <div class="c">发货人：<span id="f-shipper"></span></div>
       <div class="c">以上货品数量无误</div>
       <div class="c">制&nbsp; 单：<span id="f-operator"></span></div>
@@ -215,11 +256,45 @@
           ? (String(addr).startsWith('地址') ? addr : `地址：${addr}`)
           : '地址：惠州市惠阳区镇隆镇甘陂村地段(惠州市创祥投资运营有限公司厂区内)厂房A栋8楼';
       }
-      text('f-customer', d.customer_name);
+      text('f-customer', d.customer_code || d.customer_name);
       text('f-ship-date', d.ship_date);
-      text('f-shipment-no', d.shipment_no);
-      text('f-operator', d.operator || '');
-      text('f-shipper', d.operator || '');
+      const deliveryNo = d.delivery_no || d.shipment_no || '';
+      text('f-shipment-no', deliveryNo);
+      const batchNo = d.batch_no || '';
+      const batchEl = document.getElementById('f-batch-no');
+      if (batchEl) {
+        if (batchNo) {
+          batchEl.style.display = 'block';
+          batchEl.textContent = `批次号：${batchNo}`;
+        } else {
+          batchEl.style.display = 'none';
+          batchEl.textContent = '';
+        }
+      }
+      const qrWrap = document.getElementById('f-qr-wrap');
+      const qrImg = document.getElementById('f-qr');
+      const qrUrl = d.qr_data_url || '';
+      if (qrWrap && qrImg) {
+        if (qrUrl) {
+          qrImg.src = qrUrl;
+          qrImg.title = d.qr_text || `${deliveryNo}#${batchNo}`;
+          qrWrap.style.display = 'block';
+        } else {
+          qrImg.removeAttribute('src');
+          qrWrap.style.display = 'none';
+        }
+      }
+      text('f-operator', d.operator || d.created_by || '');
+      text('f-shipper', d.operator || d.created_by || '');
+      text('f-approver', d.approver || d.confirmed_by || '');
+      const draftEl = document.getElementById('f-draft-banner');
+      const isDraft = String(d.status || '') === 'draft' || String(d.status || '') === 'pending' || d.can_print === false;
+      if (draftEl) draftEl.style.display = isDraft ? 'block' : 'none';
+      const printBtn = document.getElementById('btn-print');
+      if (printBtn) {
+        printBtn.disabled = !!isDraft;
+        printBtn.title = isDraft ? '请先审核出库批次' : '打印';
+      }
 
       const lines = Array.isArray(d.lines) ? d.lines : [];
       const tb = document.getElementById('f-lines');
@@ -235,7 +310,7 @@
             <td>${esc(row.goods_name || row.spec)}</td>
             <td>${esc(row.unit || 'PCS')}</td>
             <td>${num(row.order_qty)}</td>
-            <td>${num(row.delivery_qty)}</td>
+            <td>${num(row.delivery_qty != null ? row.delivery_qty : row.qty)}</td>
             <td>${num(row.shipped_qty)}</td>
             <td>${esc(row.remark)}</td>
           </tr>`;
@@ -246,17 +321,20 @@
         }
       }
       tb.innerHTML = html;
-      document.title = `送货单 ${d.shipment_no || ''}`.trim();
+      document.title = `送货单 ${deliveryNo || d.shipment_no || ''}`.trim();
     }
 
     async function load() {
-      if (!id && !slipId) {
-        alert('缺少出货单 id');
+      const deliveryId = params.get('delivery_id');
+      if (!id && !slipId && !deliveryId) {
+        alert('缺少发货单 / 出货单 id');
         return;
       }
-      const url = slipId
-        ? `${API}/packing/slip/${encodeURIComponent(slipId)}`
-        : `${API}/packing/shipment/${encodeURIComponent(id)}/slip`;
+      const url = deliveryId
+        ? `${API}/shipping/deliveries/${encodeURIComponent(deliveryId)}/print`
+        : slipId
+          ? `${API}/packing/slip/${encodeURIComponent(slipId)}`
+          : `${API}/packing/shipment/${encodeURIComponent(id)}/slip`;
       try {
         const r = await fetch(url, { headers: token ? { 'X-Auth-Token': token } : {} });
         const d = await r.json();

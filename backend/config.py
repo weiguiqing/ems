@@ -164,9 +164,13 @@ DEFAULT_CONFIG = {
         "parse_types": [4, 5, 7, 8, 9],
     },
     # 资材条码打印记录（景立创条码 / 客供条码 Excel）
+    # 每天 22:00 增量：只收当天打印、跳过系统已有；急用走手工录入
     "barcode_print": {
         "auto_sync_enabled": True,
-        "sync_interval_minutes": 30,
+        "sync_daily_hour": 22,
+        "sync_daily_minute": 0,
+        "skip_existing": True,
+        "only_today": True,
         "root_path": r"\\192.168.0.10\惠州景立创资材部文件\条码打印记录",
     },
     # 库管王销售订单 → 业务订单（ErpSalesOrder）

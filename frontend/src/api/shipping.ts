@@ -23,6 +23,21 @@ export type SalesIssue = {
   lines?: IssueLine[]
 }
 
+export type DeliveryNoteLine = {
+  id?: number
+  material_code: string
+  material_name: string
+  qty: number
+  unit?: string
+  unit_price?: number
+  so_line_id?: number | null
+  purchase_no?: string
+  order_qty?: number
+  delivery_qty?: number
+  shipped_qty?: number
+  customer_wo_no?: string
+}
+
 export type DeliveryNote = {
   id: number
   delivery_no: string
@@ -31,13 +46,18 @@ export type DeliveryNote = {
   so_id?: number
   so_no?: string
   customer_name: string
+  customer_code?: string
   status: string
   ship_date?: string
   carrier?: string
   tracking_no?: string
   remark?: string
-  lines?: Array<{ material_code: string; material_name: string; qty: number; unit?: string; unit_price?: number }>
+  created_by?: string
+  confirmed_by?: string
+  lines?: DeliveryNoteLine[]
   pack_barcodes?: Array<{ barcode: string; qty: number; box_no?: string }>
+  can_print?: boolean
+  shipment_no?: string
 }
 
 export type IssueReady = {
@@ -51,10 +71,15 @@ export type IssueReady = {
 }
 
 export type DeliveryReady = {
-  issue_id: number
-  issue_no: string
+  source?: 'issue' | 'ship_plan'
+  issue_id?: number | null
+  issue_no?: string
+  ship_plan_id?: number | null
+  ship_plan_no?: string
   so_no: string
+  so_id?: number | null
   customer_name: string
+  customer_code?: string
   material_code: string
   qty: number
 }
@@ -131,6 +156,16 @@ export function createDeliveryFromIssue(
   body: { carrier?: string; tracking_no?: string; ship_date?: string } = {},
 ) {
   return apiFetch<DeliveryNote>(`/shipping/deliveries/from-issue/${issueId}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function createDeliveryFromShipPlan(
+  planId: number,
+  body: { carrier?: string; tracking_no?: string; ship_date?: string } = {},
+) {
+  return apiFetch<DeliveryNote>(`/shipping/deliveries/from-ship-plan/${planId}`, {
     method: 'POST',
     body: JSON.stringify(body),
   })

@@ -137,6 +137,7 @@ import { useTableLayout } from '@/composables/useTableLayout'
 import TableLayoutDialog from '@/components/table/TableLayoutDialog.vue'
 import { fetchFinishedGoods, fetchWarehouseCustomers } from '@/api/warehouse'
 import type { FinishedGoodsRow, WarehouseCustomer } from '@/types/warehouse'
+import { warehouseCustomerLabel } from '@/utils/warehouse'
 
 type ColDef = {
   key: string

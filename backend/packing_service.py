@@ -2375,6 +2375,62 @@ def compute_internal_ship_qtys(
     }
 
 
+def _next_delivery_slip_no(db: Session) -> str:
+    """送货单号：FH + 日期 + 流水（与 ERP 发货单号规则一致，区别于批次 SH-）。"""
+    try:
+        from doc_number import next_doc_number
+
+        return next_doc_number(db, "delivery_note")
+    except Exception:
+        today = datetime.now().strftime("%Y%m%d")
+        prefix = f"FH{today}"
+        last = (
+            db.query(ShipmentSlip)
+            .filter(ShipmentSlip.slip_no.like(f"{prefix}%"))
+            .order_by(ShipmentSlip.id.desc())
+            .first()
+        )
+        seq = 1
+        if last and last.slip_no and last.slip_no.startswith(prefix):
+            try:
+                seq = int(last.slip_no[len(prefix) :]) + 1
+            except ValueError:
+                seq = 1
+        return f"{prefix}{seq:04d}"
+
+
+def ensure_outbound_delivery_slip(
+    db: Session,
+    shipment: Shipment,
+    *,
+    operator: str = "",
+) -> ShipmentSlip:
+    """出库批次审核后绑定送货单号（ShipmentSlip.slip_no）；已有则复用。"""
+    if getattr(shipment, "slip_id", None):
+        slip = db.query(ShipmentSlip).filter(ShipmentSlip.id == int(shipment.slip_id)).first()
+        if slip:
+            return slip
+    who = (operator or shipment.operator or shipment.approved_by or "").strip()
+    ship_date = (shipment.ship_date or "").strip() or datetime.now().strftime("%Y-%m-%d")
+    slip = ShipmentSlip(
+        slip_no=_next_delivery_slip_no(db),
+        customer_id=(shipment.customer_name or shipment.purchase_no or "outbound")[:64],
+        customer_name=shipment.customer_name or "",
+        ship_date=ship_date,
+        logistics=shipment.logistics,
+        remark=(shipment.remark or "")[:256] or None,
+        operator=who[:64] or None,
+        line_count=1,
+        total_qty=int(shipment.qty or 0),
+        created_at=datetime.utcnow(),
+    )
+    db.add(slip)
+    db.flush()
+    shipment.slip_id = int(slip.id)
+    db.flush()
+    return slip
+
+
 def approve_shipments(
     db: Session,
     *,
@@ -2449,17 +2505,31 @@ def approve_shipments(
                 )
             except Exception:
                 pass
+        # 审核后自动生成/绑定送货单号（与批次号绑定，供打印二维码）
+        if not getattr(ship, "slip_id", None):
+            ensure_outbound_delivery_slip(db, ship, operator=who)
         approved_ids.append(ship.id)
         total_qty += int(ship.qty or 0)
 
     if not approved_ids:
         raise ValueError("没有待确认的出库单（可能已确认）")
 
+    bound_slip_id = (
+        int(slip_id)
+        if slip_id
+        else (int(shipments[0].slip_id) if shipments and shipments[0].slip_id else None)
+    )
+    slip_no = ""
+    if bound_slip_id:
+        slip = db.query(ShipmentSlip).filter(ShipmentSlip.id == int(bound_slip_id)).first()
+        slip_no = (slip.slip_no if slip else "") or ""
+
     append_scan_log(
         {
             "event": "ship_approve",
             "shipment_ids": approved_ids,
-            "slip_id": slip_id,
+            "slip_id": bound_slip_id,
+            "slip_no": slip_no,
             "qty": total_qty,
             "approver": who,
             "at": now.isoformat(),
@@ -2470,9 +2540,12 @@ def approve_shipments(
         "shipment_ids": approved_ids,
         "total_qty": total_qty,
         "approver": who,
-        "message": f"已确认发货 {len(approved_ids)} 单，共 {total_qty} 片",
-        "slip_id": int(slip_id) if slip_id else (int(shipments[0].slip_id) if shipments and shipments[0].slip_id else None),
-        "slip_no": "",
+        "message": (
+            f"已确认发货 {len(approved_ids)} 单，共 {total_qty} 片"
+            + (f"；送货单号 {slip_no}" if slip_no else "")
+        ),
+        "slip_id": bound_slip_id,
+        "slip_no": slip_no,
     }
 
 
@@ -2555,7 +2628,7 @@ def merge_and_approve_shipments(
             reuse_slip = db.query(ShipmentSlip).filter(ShipmentSlip.id == sid).first()
 
     if reuse_slip is None:
-        slip_no = _next_shipment_no(db)
+        slip_no = _next_delivery_slip_no(db)
         ship_date = (rows[0].ship_date or "").strip() or datetime.now().strftime(
             "%Y-%m-%d"
         )
@@ -2878,15 +2951,48 @@ def _pack_note_for_shipment(db: Session, shipment: Shipment) -> str:
     return note or raw
 
 
+def _delivery_slip_qr_fields(*, delivery_no: str, batch_nos: list[str]) -> dict:
+    """二维码暗码固定为「送货单号#批次号」（单个批次，不用 + 拼接多批）。"""
+    delivery = (delivery_no or "").strip()
+    seen: set[str] = set()
+    batches: list[str] = []
+    for x in batch_nos:
+        b = (x or "").strip()
+        if b and b not in seen:
+            seen.add(b)
+            batches.append(b)
+    # 约定只绑一个批次号；合并历史单取首个出库批次
+    batch = batches[0] if batches else ""
+    qr_text = f"{delivery}#{batch}" if delivery and batch else (delivery or batch or "")
+    return {
+        "delivery_no": delivery,
+        "batch_no": batch,
+        "batch_nos": batches,
+        "qr_text": qr_text,
+        "qr_data_url": _qr_png_data_url(qr_text) if qr_text else "",
+    }
+
+
 def build_delivery_slip(db: Session, shipment_id: int) -> dict:
     """送货单打印数据（对齐《送货单.xlsx》模板）。
 
     若该出库单挂在合并送货单上，返回整张合并单；否则单行。
     本次送货数量=本单发货；累计送货数=确认已发合计；备注保留装箱核算。
+    送货单号与批次号绑定；二维码暗码 = 送货单号#批次号。
     """
     shipment = db.query(Shipment).filter(Shipment.id == int(shipment_id)).first()
     if not shipment:
         raise ValueError("发货单不存在")
+    # 已审核但未绑定送货单号时，打印前补建
+    if (shipment.approval_status or "").strip() == SHIP_APPROVAL_APPROVED and not getattr(
+        shipment, "slip_id", None
+    ):
+        ensure_outbound_delivery_slip(
+            db,
+            shipment,
+            operator=(shipment.approved_by or shipment.operator or ""),
+        )
+        db.flush()
     if getattr(shipment, "slip_id", None):
         return build_delivery_slip_for_slip(db, int(shipment.slip_id))
     order = db.query(SrmOrder).filter(SrmOrder.line_key == shipment.line_key).first()
@@ -2900,10 +3006,16 @@ def build_delivery_slip(db: Session, shipment_id: int) -> dict:
     if not spec:
         spec = goods_name
     remark = _pack_note_for_shipment(db, shipment)
+    batch_no = (shipment.shipment_no or "").strip()
+    # 未审核且无送货单：仍可用批次号预览，但不能正式打印
+    delivery_no = ""
+    qr = _delivery_slip_qr_fields(delivery_no=delivery_no, batch_nos=[batch_no])
     return {
         "id": shipment.id,
         "slip_id": None,
-        "shipment_no": shipment.shipment_no,
+        "shipment_no": delivery_no or batch_no,
+        "delivery_no": delivery_no,
+        "batch_no": batch_no,
         "ship_date": shipment.ship_date,
         "customer_name": shipment.customer_name
         or (order.customer_name if order else "")
@@ -2912,11 +3024,16 @@ def build_delivery_slip(db: Session, shipment_id: int) -> dict:
         "logistics": shipment.logistics or "",
         "address": COMPANY_ADDRESS,
         "operator": shipment.operator or "",
+        "approver": shipment.approved_by or "",
         "remark": remark,
         "box_count": int(shipment.box_count or 0),
         "print_title": "送货单",
         "company_name": COMPANY_NAME,
         "company_address": COMPANY_ADDRESS,
+        "can_print": (shipment.approval_status or "").strip() == SHIP_APPROVAL_APPROVED
+        and bool(delivery_no),
+        "status": shipment.approval_status or "",
+        **qr,
         "lines": [
             {
                 "seq": 1,
@@ -2934,6 +3051,7 @@ def build_delivery_slip(db: Session, shipment_id: int) -> dict:
                 "undelivered_qty": undelivered,
                 "remark": remark,
                 "shipment_id": shipment.id,
+                "batch_no": batch_no,
             }
         ],
         "summary": qtys,
@@ -2954,7 +3072,14 @@ def build_delivery_slip_for_slip(db: Session, slip_id: int) -> dict:
     if not shipments:
         raise ValueError("送货单无明细")
     lines = []
+    batch_nos: list[str] = []
+    all_approved = True
     for idx, shipment in enumerate(shipments, start=1):
+        if (shipment.approval_status or "").strip() != SHIP_APPROVAL_APPROVED:
+            all_approved = False
+        batch_no = (shipment.shipment_no or "").strip()
+        if batch_no:
+            batch_nos.append(batch_no)
         order = db.query(SrmOrder).filter(SrmOrder.line_key == shipment.line_key).first()
         qtys = compute_internal_ship_qtys(db, shipment.line_key, order=order)
         spec = ""
@@ -2984,23 +3109,33 @@ def build_delivery_slip_for_slip(db: Session, slip_id: int) -> dict:
                 "undelivered_qty": int(qtys["unshipped_qty"]),
                 "remark": remark,
                 "shipment_id": shipment.id,
+                "batch_no": batch_no,
             }
         )
+    delivery_no = (slip.slip_no or "").strip()
+    # 历史 SH- 前缀的合并单号：打印仍可用，但新单用 FH
+    qr = _delivery_slip_qr_fields(delivery_no=delivery_no, batch_nos=batch_nos)
     return {
         "id": shipments[0].id,
         "slip_id": slip.id,
-        "shipment_no": slip.slip_no,
+        "shipment_no": delivery_no,
+        "delivery_no": delivery_no,
+        "batch_no": qr["batch_no"],
         "ship_date": slip.ship_date,
         "customer_name": slip.customer_name or "",
         "warehouse": "成品仓",
         "logistics": slip.logistics or "",
         "address": COMPANY_ADDRESS,
         "operator": slip.operator or "",
+        "approver": (shipments[0].approved_by or "") if shipments else "",
         "remark": slip.remark or "",
         "box_count": sum(int(s.box_count or 0) for s in shipments),
         "print_title": "送货单",
         "company_name": COMPANY_NAME,
         "company_address": COMPANY_ADDRESS,
+        "can_print": all_approved and bool(delivery_no),
+        "status": "approved" if all_approved else "pending",
+        **qr,
         "lines": lines,
         "summary": {
             "line_count": len(lines),
@@ -3833,6 +3968,33 @@ def list_shipment_records(
         if up.startswith("SH-"):
             q = q.filter(Shipment.shipment_no.like(f"%{kw}%"))
             matched_shipment_no = kw
+        elif up.startswith("JL-") or up.startswith("BX-"):
+            box = _find_shipment_box(db, kw)
+            if box and box.shipment_id:
+                highlight_id = int(box.shipment_id)
+                shipment = (
+                    db.query(Shipment)
+                    .filter(Shipment.id == int(box.shipment_id))
+                    .first()
+                )
+                if shipment:
+                    matched_shipment_no = shipment.shipment_no or ""
+                    barcode_hint = (
+                        f"箱号 {box.box_no} 在批次 {matched_shipment_no}"
+                        f"（共 {int(shipment.qty or 0)} 片）"
+                    )
+                q = q.filter(Shipment.id == int(box.shipment_id))
+            elif box:
+                barcode_hint = f"箱号 {box.box_no} 已封待发，尚未入出库批次"
+                return {
+                    "items": [],
+                    "highlight_id": None,
+                    "barcode_hint": barcode_hint,
+                    "matched_barcode": "",
+                    "matched_shipment_no": "",
+                }
+            else:
+                q = q.filter(Shipment.shipment_no.like(f"%{kw}%"))
         else:
             scan = _find_scan_by_barcode(db, kw)
             if scan and scan.shipment_id:
@@ -3882,13 +4044,14 @@ def list_shipment_records(
 
 
 def lookup_shipment_record(db: Session, raw: str) -> dict:
-    """扫/输入板码或 SH 批次号，返回所属批次及同批板码（只读）。"""
+    """扫/输入板码、JL-箱号或 SH 批次号；返回批次，并尽量带包装箱/订单/料号/箱内条码。"""
     text = (raw or "").strip()
     if not text:
-        raise ValueError("请提供板码或批次号")
+        raise ValueError("请提供板码、箱号或批次号")
 
     shipment: Optional[Shipment] = None
     scan: Optional[OrderScan] = None
+    box_payload: Optional[dict] = None
     lookup_type = "barcode"
 
     up = text.upper()
@@ -3908,16 +4071,47 @@ def lookup_shipment_record(db: Session, raw: str) -> dict:
             )
         if not shipment:
             raise ValueError(f"未找到批次 {text}")
-    else:
-        scan = _find_scan_by_barcode(db, text)
-        if not scan:
-            raise ValueError("未找到该入库编码")
-        if scan.shipment_id:
+    elif up.startswith("JL-") or up.startswith("BX-"):
+        lookup_type = "box_no"
+        try:
+            box_payload = get_box_trace(db, text)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+        ship_no = (box_payload.get("shipment_no") or "").strip()
+        if ship_no:
             shipment = (
                 db.query(Shipment)
-                .filter(Shipment.id == int(scan.shipment_id))
+                .filter(Shipment.shipment_no == ship_no)
                 .first()
             )
+    else:
+        # 先按箱号模糊；再按板码
+        box = _find_shipment_box(db, text)
+        if box:
+            lookup_type = "box_no"
+            box_payload = get_box_trace(db, box.box_no or text)
+            ship_no = (box_payload.get("shipment_no") or "").strip()
+            if ship_no:
+                shipment = (
+                    db.query(Shipment)
+                    .filter(Shipment.shipment_no == ship_no)
+                    .first()
+                )
+        else:
+            scan = _find_scan_by_barcode(db, text)
+            if not scan:
+                raise ValueError("未找到该板码/箱号/批次")
+            if scan.shipment_id:
+                shipment = (
+                    db.query(Shipment)
+                    .filter(Shipment.id == int(scan.shipment_id))
+                    .first()
+                )
+            if scan.box_id:
+                box_row = db.query(ShipmentBox).filter(ShipmentBox.id == int(scan.box_id)).first()
+                if box_row:
+                    box_payload = get_box_trace(db, box_row.box_no or "")
+                    box_payload["matched_barcode"] = scan.barcode or text
 
     scan_payload = None
     if scan:
@@ -3935,17 +4129,33 @@ def lookup_shipment_record(db: Session, raw: str) -> dict:
             "scanned_at": _fmt_dt(scan.scanned_at),
             "shipped_at": _fmt_dt(scan.shipped_at),
             "shipment_id": scan.shipment_id,
+            "box_id": scan.box_id,
+            "box_no": (box_payload or {}).get("box_no") or "",
         }
 
     if not shipment:
+        msg = ""
+        if box_payload:
+            msg = (
+                f"箱号 {box_payload.get('box_no')} · 订单 {box_payload.get('purchase_no') or '—'} · "
+                f"料号 {box_payload.get('goods_no') or '—'} · "
+                f"{box_payload.get('pack_status_label') or box_payload.get('status_label') or '已包装'}"
+            )
+            if scan_payload and scan_payload.get("barcode"):
+                msg = f"板码 {scan_payload['barcode']} 在{msg}"
+        elif scan:
+            msg = f"板码 {scan.barcode if scan else text} 已入库，尚未出库"
+        else:
+            msg = f"未找到出库批次：{text}"
         return {
             "lookup_type": lookup_type,
             "found": True,
             "scan": scan_payload,
+            "box": box_payload,
             "shipment": None,
-            "batch_barcodes": [],
-            "batch_total": 0,
-            "message": f"板码 {scan.barcode if scan else text} 已入库，尚未出库",
+            "batch_barcodes": (box_payload or {}).get("barcodes") or [],
+            "batch_total": int((box_payload or {}).get("barcode_count") or 0),
+            "message": msg,
         }
 
     batch_scans = (
@@ -3972,12 +4182,27 @@ def lookup_shipment_record(db: Session, raw: str) -> dict:
             "shipment_id": shipment.id,
         }
 
-    return {
-        "lookup_type": lookup_type,
-        "found": True,
-        "scan": scan_payload,
-        "shipment": _shipment_record_row(db, shipment),
-        "batch_barcodes": [
+    box_barcodes = (box_payload or {}).get("barcodes") or []
+    # 按箱查时优先展示本箱条码；按批次查仍展示整批
+    if lookup_type == "box_no" and box_barcodes:
+        barcodes_out = [
+            {
+                "barcode": b.get("barcode") or "",
+                "operator": b.get("operator") or "",
+                "scanned_at": b.get("scanned_at"),
+                "shipped_at": None,
+                "status": b.get("status") or "",
+                "status_label": "",
+            }
+            for b in box_barcodes
+        ]
+        total_out = len(barcodes_out)
+        msg = (
+            f"箱号 {box_payload.get('box_no')} · 订单 {box_payload.get('purchase_no') or '—'} · "
+            f"料号 {box_payload.get('goods_no') or '—'} · 批次 {shipment.shipment_no}"
+        )
+    else:
+        barcodes_out = [
             {
                 "barcode": s.barcode,
                 "operator": s.operator or "",
@@ -3987,9 +4212,24 @@ def lookup_shipment_record(db: Session, raw: str) -> dict:
                 "status_label": _scan_status_label(s.status or ""),
             }
             for s in batch_scans
-        ],
-        "batch_total": len(batch_scans),
-        "message": "",
+        ]
+        total_out = len(batch_scans)
+        msg = ""
+        if box_payload and scan_payload:
+            msg = (
+                f"板码 {scan_payload.get('barcode')} 在箱 {box_payload.get('box_no')} · "
+                f"订单 {box_payload.get('purchase_no') or '—'} · 料号 {box_payload.get('goods_no') or '—'}"
+            )
+
+    return {
+        "lookup_type": lookup_type,
+        "found": True,
+        "scan": scan_payload,
+        "box": box_payload,
+        "shipment": _shipment_record_row(db, shipment),
+        "batch_barcodes": barcodes_out,
+        "batch_total": total_out,
+        "message": msg,
     }
 
 
@@ -4234,3 +4474,219 @@ def get_box_trace_by_barcode(db: Session, barcode: str, *, category: str = "") -
     data = get_box_trace(db, box.box_no, category=category)
     data["matched_barcode"] = scan.barcode or code
     return data
+
+
+def _outbound_batch_boxes(db: Session, shipment_id: int) -> list[dict]:
+    boxes = (
+        db.query(ShipmentBox)
+        .filter(ShipmentBox.shipment_id == int(shipment_id))
+        .order_by(ShipmentBox.id.asc())
+        .all()
+    )
+    out: list[dict] = []
+    for box in boxes:
+        scans = (
+            db.query(OrderScan)
+            .filter(OrderScan.box_id == int(box.id))
+            .order_by(OrderScan.id.asc())
+            .all()
+        )
+        out.append(
+            {
+                "box_id": int(box.id),
+                "box_no": box.box_no or "",
+                "qty": int(box.qty or 0),
+                "status": box.status or "",
+                "status_label": _BOX_STATUS_LABELS.get((box.status or "").strip(), box.status or "—"),
+                "barcodes": [
+                    {
+                        "barcode": s.barcode or "",
+                        "operator": s.operator or "",
+                        "scanned_at": _fmt_dt(s.scanned_at),
+                        "shipped_at": _fmt_dt(s.shipped_at),
+                        "status": s.status or "",
+                        "status_label": _scan_status_label(s.status or ""),
+                    }
+                    for s in scans
+                ],
+            }
+        )
+    return out
+
+
+def get_outbound_batch_detail(db: Session, shipment_id: int) -> dict:
+    """出库批次详情：批次号 + 箱号 + 箱内编码 + 出库人/时间。"""
+    shipment = db.query(Shipment).filter(Shipment.id == int(shipment_id)).first()
+    if not shipment:
+        raise ValueError("出库批次不存在")
+    boxes = _outbound_batch_boxes(db, int(shipment.id))
+    row = _shipment_record_row(db, shipment)
+    row["boxes"] = boxes
+    row["box_nos"] = [b["box_no"] for b in boxes if b.get("box_no")]
+    row["barcode_total"] = sum(len(b.get("barcodes") or []) for b in boxes)
+    return row
+
+
+def resolve_outbound_box_scan(db: Session, raw: str) -> dict:
+    """扫箱号二维码：锁定订单信息（不写库）。"""
+    text = _normalize_box_query(raw)
+    if not text:
+        raise ValueError("请扫描箱号二维码")
+    box = _find_shipment_box(db, text)
+    if not box:
+        scan = _find_scan_by_barcode(db, text)
+        if scan and scan.box_id:
+            box = db.query(ShipmentBox).filter(ShipmentBox.id == int(scan.box_id)).first()
+        if not box:
+            raise ValueError("未找到该箱号，请确认已封箱并贴有 JL- 标签")
+    st = (box.status or "").strip()
+    order = db.query(SrmOrder).filter(SrmOrder.line_key == (box.line_key or "")).first()
+    open_batch = None
+    if box.shipment_id:
+        ship = db.query(Shipment).filter(Shipment.id == int(box.shipment_id)).first()
+        if ship:
+            open_batch = _shipment_record_row(db, ship)
+    else:
+        pending = (
+            db.query(Shipment)
+            .filter(
+                Shipment.line_key == (box.line_key or ""),
+                Shipment.approval_status == SHIP_APPROVAL_PENDING,
+            )
+            .order_by(Shipment.id.desc())
+            .first()
+        )
+        if pending:
+            open_batch = _shipment_record_row(db, pending)
+    return {
+        "box_id": int(box.id),
+        "box_no": box.box_no or "",
+        "qty": int(box.qty or 0),
+        "status": st,
+        "status_label": _BOX_STATUS_LABELS.get(st, st or "—"),
+        "line_key": box.line_key or "",
+        "purchase_no": box.purchase_no or (order.purchase_no if order else "") or "",
+        "product_goods_no": box.product_goods_no
+        or (order.product_goods_no if order else "")
+        or "",
+        "product_goods_name": box.product_goods_name
+        or (order.product_goods_name if order else "")
+        or "",
+        "customer_name": box.customer_name or (order.customer_name if order else "") or "",
+        "can_ship": st == BOX_STATUS_SEALED and not box.shipment_id,
+        "shipment_id": int(box.shipment_id) if box.shipment_id else None,
+        "open_batch": open_batch,
+    }
+
+
+def _append_sealed_box_to_shipment(
+    db: Session,
+    shipment: Shipment,
+    box: ShipmentBox,
+    *,
+    operator: str = "",
+) -> int:
+    """把已封待发箱并入待审出库批次，返回本箱板码数。"""
+    if (shipment.approval_status or "").strip() != SHIP_APPROVAL_PENDING:
+        raise ValueError(f"批次 {shipment.shipment_no} 已审核，不能再扫箱")
+    if (box.line_key or "") != (shipment.line_key or ""):
+        raise ValueError(
+            f"箱 {box.box_no} 属订单 {box.purchase_no or box.line_key}，"
+            f"当前批次是 {shipment.purchase_no or shipment.line_key}"
+        )
+    if box.shipment_id:
+        if int(box.shipment_id) == int(shipment.id):
+            raise ValueError(f"箱 {box.box_no} 已在本批次中")
+        raise ValueError(f"箱 {box.box_no} 已在其它出库批次中")
+    if (box.status or "").strip() != BOX_STATUS_SEALED:
+        raise ValueError(f"箱 {box.box_no} 不是已封待发（当前 {box.status}）")
+    scans = (
+        db.query(OrderScan)
+        .filter(
+            OrderScan.box_id == int(box.id),
+            OrderScan.status == SCAN_STATUS_PENDING,
+        )
+        .order_by(OrderScan.id.asc())
+        .all()
+    )
+    if not scans:
+        raise ValueError(f"箱 {box.box_no} 没有待发板码")
+    now = datetime.utcnow()
+    who = (operator or shipment.operator or "").strip()
+    for s in scans:
+        s.status = SCAN_STATUS_AWAITING
+        s.shipment_id = int(shipment.id)
+        s.shipped_at = None
+        if who and not (s.operator or "").strip():
+            s.operator = who
+    box.shipment_id = int(shipment.id)
+    box.status = BOX_STATUS_AWAITING
+    box.ship_date = shipment.ship_date or box.ship_date or now.strftime("%Y-%m-%d")
+    shipment.qty = int(shipment.qty or 0) + len(scans)
+    shipment.box_count = int(shipment.box_count or 0) + 1
+    if who and not (shipment.operator or "").strip():
+        shipment.operator = who
+    db.flush()
+    return len(scans)
+
+
+def scan_box_into_outbound_batch(
+    db: Session,
+    raw: str,
+    *,
+    operator: str = "",
+    shipment_id: Optional[int] = None,
+) -> dict:
+    """PDA 扫箱出库：首箱锁定订单并自动生成批次号，后续同订单连扫箱号入同一批次。"""
+    info = resolve_outbound_box_scan(db, raw)
+    if not info.get("can_ship"):
+        if info.get("shipment_id"):
+            raise ValueError(f"箱 {info.get('box_no')} 已出库到批次中")
+        raise ValueError(f"箱 {info.get('box_no')} 不可出库（{info.get('status_label') or info.get('status')}）")
+    box = db.query(ShipmentBox).filter(ShipmentBox.id == int(info["box_id"])).first()
+    if not box:
+        raise ValueError("箱子不存在")
+    who = (operator or "").strip()
+    ship: Optional[Shipment] = None
+    created = False
+    sid = int(shipment_id or 0)
+    if sid > 0:
+        ship = db.query(Shipment).filter(Shipment.id == sid).first()
+        if not ship:
+            raise ValueError("出库批次不存在")
+        added = _append_sealed_box_to_shipment(db, ship, box, operator=who)
+    else:
+        # 同订单未审批次可续扫；没有则新建批次号
+        ship = (
+            db.query(Shipment)
+            .filter(
+                Shipment.line_key == (box.line_key or ""),
+                Shipment.approval_status == SHIP_APPROVAL_PENDING,
+            )
+            .order_by(Shipment.id.desc())
+            .first()
+        )
+        if ship:
+            added = _append_sealed_box_to_shipment(db, ship, box, operator=who)
+        else:
+            ship = create_shipment(
+                db,
+                line_key=box.line_key or "",
+                ship_date=datetime.now().strftime("%Y-%m-%d"),
+                operator=who,
+                box_ids=[int(box.id)],
+                auto_approve=False,
+            )
+            created = True
+            added = int(box.qty or 0)
+    detail = get_outbound_batch_detail(db, int(ship.id))
+    return {
+        "created": created,
+        "added_qty": int(added),
+        "box_no": box.box_no or "",
+        "message": (
+            f"{'已建批次' if created else '已入批次'} {ship.shipment_no} · "
+            f"本箱 {box.box_no} / {added} 片 · 出库人 {who or '—'}"
+        ),
+        "batch": detail,
+    }

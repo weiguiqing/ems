@@ -682,15 +682,90 @@ def sync_kgw_boxes_to_issue_pack(db: Session, issue_id: int, *, user: str) -> in
 # —— 发货单 ——
 
 
-def delivery_to_dict(row: DeliveryNote, lines: list[DeliveryNoteLine] | None = None) -> dict:
+def _delivery_line_print_fields(
+    db: Session,
+    ln: DeliveryNoteLine,
+    *,
+    so: ErpSalesOrder | None,
+    so_line_cache: dict[int, ErpSalesOrderLine],
+) -> dict[str, Any]:
+    """送货单明细：客户订单号 / 料号 / 订单批量 / 本次 / 累计。"""
+    sln: ErpSalesOrderLine | None = None
+    sid = int(ln.so_line_id or 0)
+    if sid > 0:
+        sln = so_line_cache.get(sid)
+        if sln is None:
+            sln = db.query(ErpSalesOrderLine).filter(ErpSalesOrderLine.id == sid).first()
+            if sln:
+                so_line_cache[sid] = sln
+    if sln is None and so is not None and (ln.material_code or "").strip():
+        code = (ln.material_code or "").strip()
+        cand = [
+            x
+            for x in so_line_cache.values()
+            if int(x.so_id or 0) == int(so.id) and (x.material_code or "").strip() == code
+        ]
+        if not cand:
+            cand = (
+                db.query(ErpSalesOrderLine)
+                .filter(ErpSalesOrderLine.so_id == so.id, ErpSalesOrderLine.material_code == code)
+                .order_by(ErpSalesOrderLine.id.asc())
+                .all()
+            )
+            for x in cand:
+                so_line_cache[int(x.id)] = x
+        if len(cand) == 1:
+            sln = cand[0]
+
+    purchase_no = ""
+    if sln and (sln.customer_wo_no or "").strip():
+        purchase_no = (sln.customer_wo_no or "").strip()
+    elif so and (so.external_po_no or "").strip():
+        purchase_no = (so.external_po_no or "").strip()
+    elif so and (so.so_no or "").strip():
+        purchase_no = (so.so_no or "").strip()
+
+    order_qty = float(sln.qty or 0) if sln else 0.0
+    shipped_base = 0.0
+    if sln:
+        shipped_base = float(sln.shipped_qty or 0) or float(getattr(sln, "shipped_total", 0) or 0)
+    delivery_qty = float(ln.qty or 0)
+    # 累计：销售行已发；若尚未含本行（草稿未回写），补上本次数量
+    shipped_qty = shipped_base
+    if shipped_qty + 1e-6 < delivery_qty:
+        shipped_qty = round(shipped_base + delivery_qty, 4)
+    elif shipped_qty <= 0 and delivery_qty > 0:
+        shipped_qty = delivery_qty
+
+    return {
+        "purchase_no": purchase_no,
+        "goods_no": (ln.material_code or "").strip(),
+        "goods_name": (ln.material_name or "").strip(),
+        "order_qty": order_qty,
+        "delivery_qty": delivery_qty,
+        "shipped_qty": shipped_qty,
+        "customer_wo_no": (sln.customer_wo_no or "").strip() if sln else "",
+        "so_line_id": int(ln.so_line_id) if ln.so_line_id else None,
+    }
+
+
+def delivery_to_dict(
+    row: DeliveryNote,
+    lines: list[DeliveryNoteLine] | None = None,
+    *,
+    db: Session | None = None,
+) -> dict:
     d = {
         "id": row.id,
         "delivery_no": row.delivery_no,
         "issue_id": row.issue_id,
         "issue_no": row.issue_no,
+        "ship_plan_id": getattr(row, "ship_plan_id", None),
+        "ship_plan_no": getattr(row, "ship_plan_no", "") or "",
         "so_id": row.so_id,
         "so_no": row.so_no,
         "customer_name": row.customer_name,
+        "customer_code": getattr(row, "customer_code", "") or "",
         "status": row.status,
         "ship_date": row.ship_date,
         "carrier": row.carrier,
@@ -702,17 +777,36 @@ def delivery_to_dict(row: DeliveryNote, lines: list[DeliveryNoteLine] | None = N
         "created_at": row.created_at,
     }
     if lines is not None:
-        d["lines"] = [
-            {
+        so = None
+        cache: dict[int, ErpSalesOrderLine] = {}
+        if db is not None and row.so_id:
+            so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(row.so_id)).first()
+            if so and (so.customer_code or "").strip() and not d.get("customer_code"):
+                d["customer_code"] = (so.customer_code or "").strip()
+        line_dicts = []
+        for ln in lines:
+            base = {
                 "id": ln.id,
                 "material_code": ln.material_code,
                 "material_name": ln.material_name,
                 "qty": ln.qty,
                 "unit": ln.unit,
                 "unit_price": ln.unit_price,
+                "so_line_id": ln.so_line_id,
             }
-            for ln in lines
-        ]
+            if db is not None:
+                extra = _delivery_line_print_fields(db, ln, so=so, so_line_cache=cache)
+                base.update(
+                    {
+                        "purchase_no": extra["purchase_no"],
+                        "order_qty": extra["order_qty"],
+                        "delivery_qty": extra["delivery_qty"],
+                        "shipped_qty": extra["shipped_qty"],
+                        "customer_wo_no": extra["customer_wo_no"],
+                    }
+                )
+            line_dicts.append(base)
+        d["lines"] = line_dicts
     return d
 
 
@@ -771,7 +865,10 @@ def list_issue_ready(db: Session) -> list[dict]:
 
 
 def list_delivery_ready(db: Session) -> list[dict]:
-    """已过账出库、还没发货单。"""
+    """可生成送货单草稿：①已过账出库未建单；②已确认发货计划未建单。"""
+    from models import ShipPlan, ShipPlanLine
+
+    out: list[dict] = []
     issues = (
         db.query(SalesIssue)
         .filter(SalesIssue.status == "posted")
@@ -779,7 +876,6 @@ def list_delivery_ready(db: Session) -> list[dict]:
         .limit(200)
         .all()
     )
-    out = []
     for iss in issues:
         exists = (
             db.query(DeliveryNote.id)
@@ -791,13 +887,66 @@ def list_delivery_ready(db: Session) -> list[dict]:
         lines = db.query(SalesIssueLine).filter(SalesIssueLine.issue_id == iss.id).all()
         out.append(
             {
+                "source": "issue",
                 "issue_id": iss.id,
                 "issue_no": iss.issue_no,
+                "ship_plan_id": None,
+                "ship_plan_no": "",
                 "so_no": iss.so_no or "",
                 "so_id": int(iss.so_id) if iss.so_id else None,
                 "customer_name": iss.customer_name or "",
+                "customer_code": "",
                 "material_code": lines[0].material_code if lines else "",
                 "qty": round(sum(float(ln.qty or 0) for ln in lines), 4),
+            }
+        )
+
+    plans = (
+        db.query(ShipPlan)
+        .filter(ShipPlan.status.in_(("confirmed", "done")))
+        .order_by(ShipPlan.id.desc())
+        .limit(100)
+        .all()
+    )
+    for plan in plans:
+        exists = (
+            db.query(DeliveryNote.id)
+            .filter(DeliveryNote.ship_plan_id == plan.id, DeliveryNote.status != "void")
+            .first()
+        )
+        if exists:
+            continue
+        lines = (
+            db.query(ShipPlanLine)
+            .filter(ShipPlanLine.plan_id == plan.id)
+            .order_by(ShipPlanLine.sort_order.asc(), ShipPlanLine.id.asc())
+            .all()
+        )
+        remain_lines = [ln for ln in lines if float(ln.plan_qty or 0) - float(ln.shipped_qty or 0) > 1e-6]
+        use_lines = remain_lines or lines
+        qty = round(
+            sum(max(0.0, float(ln.plan_qty or 0) - float(ln.shipped_qty or 0)) for ln in use_lines)
+            or sum(float(ln.plan_qty or 0) for ln in use_lines),
+            4,
+        )
+        if qty <= 1e-6 and not use_lines:
+            continue
+        cust_code = (plan.customer_id or "").strip()
+        if cust_code.lower().startswith("ems:"):
+            cust_code = cust_code.split(":", 1)[-1]
+        out.append(
+            {
+                "source": "ship_plan",
+                "issue_id": None,
+                "issue_no": "",
+                "ship_plan_id": plan.id,
+                "ship_plan_no": plan.plan_no or "",
+                "so_no": use_lines[0].purchase_no if use_lines else "",
+                "so_id": None,
+                "customer_name": plan.customer_name or "",
+                "customer_code": cust_code,
+                "material_code": use_lines[0].model_code if use_lines else "",
+                "qty": qty,
             }
         )
     return out
@@ -890,9 +1039,12 @@ def create_delivery_from_issue(
         delivery_no=next_doc_number(db, "delivery_note"),
         issue_id=issue.id,
         issue_no=issue.issue_no,
+        ship_plan_id=None,
+        ship_plan_no="",
         so_id=issue.so_id,
         so_no=issue.so_no,
         customer_name=issue.customer_name,
+        customer_code="",
         status="draft",
         ship_date=(ship_date or _now().strftime("%Y-%m-%d")),
         carrier=(carrier or "").strip(),
@@ -923,6 +1075,114 @@ def create_delivery_from_issue(
     return doc
 
 
+def create_delivery_from_ship_plan(
+    db: Session,
+    plan_id: int,
+    *,
+    user: str,
+    carrier: str = "",
+    tracking_no: str = "",
+    ship_date: str = "",
+) -> DeliveryNote:
+    """已确认发货计划 → 送货单草稿（不强制先做出库单）。"""
+    from models import SrmOrder
+    from ship_plan_service import _line_remaining, get_plan
+
+    plan, plan_lines = get_plan(db, int(plan_id))
+    if (plan.status or "") not in ("confirmed", "done"):
+        raise ValueError("仅已确认/已完成的发货计划可生成送货单")
+    existing = (
+        db.query(DeliveryNote)
+        .filter(DeliveryNote.ship_plan_id == plan.id, DeliveryNote.status != "void")
+        .first()
+    )
+    if existing:
+        raise ValueError(f"该发货计划已有送货单 {existing.delivery_no}")
+    rows = []
+    for ln in plan_lines:
+        qty = _line_remaining(ln)
+        if qty <= 1e-6:
+            qty = float(ln.plan_qty or 0)
+        if qty <= 1e-6:
+            continue
+        rows.append((ln, qty))
+    if not rows:
+        raise ValueError("发货计划无剩余可送数量")
+
+    cust_code = (plan.customer_id or "").strip()
+    if cust_code.lower().startswith("ems:"):
+        cust_code = cust_code.split(":", 1)[-1]
+
+    doc = DeliveryNote(
+        delivery_no=next_doc_number(db, "delivery_note"),
+        issue_id=None,
+        issue_no="",
+        ship_plan_id=plan.id,
+        ship_plan_no=plan.plan_no or "",
+        so_id=None,
+        so_no=rows[0][0].purchase_no or "",
+        customer_name=plan.customer_name or "",
+        customer_code=cust_code,
+        status="draft",
+        ship_date=(ship_date or _now().strftime("%Y-%m-%d")),
+        carrier=(carrier or "").strip(),
+        tracking_no=(tracking_no or "").strip(),
+        created_by=user,
+        remark=f"来源发货计划 {plan.plan_no}",
+    )
+    db.add(doc)
+    db.flush()
+    for ln, qty in rows:
+        so_line_id = None
+        unit_price = 0.0
+        # 尽量挂销售订单行（按客户订单号+料号），便于打印订单批量/累计
+        po = (ln.purchase_no or "").strip()
+        code = (ln.model_code or "").strip()
+        if po and code:
+            so = (
+                db.query(ErpSalesOrder)
+                .filter(
+                    (ErpSalesOrder.external_po_no == po) | (ErpSalesOrder.so_no == po)
+                )
+                .order_by(ErpSalesOrder.id.desc())
+                .first()
+            )
+            if so:
+                if not doc.so_id:
+                    doc.so_id = so.id
+                    doc.so_no = so.so_no or po
+                sln = (
+                    db.query(ErpSalesOrderLine)
+                    .filter(
+                        ErpSalesOrderLine.so_id == so.id,
+                        ErpSalesOrderLine.material_code == code,
+                    )
+                    .order_by(ErpSalesOrderLine.id.asc())
+                    .first()
+                )
+                if sln:
+                    so_line_id = int(sln.id)
+                    unit_price = float(sln.unit_price or 0)
+        elif (ln.line_key or "").strip():
+            srm = db.query(SrmOrder).filter(SrmOrder.line_key == ln.line_key).first()
+            if srm and not doc.so_no:
+                doc.so_no = (srm.purchase_no or po or "").strip()
+        db.add(
+            DeliveryNoteLine(
+                delivery_id=doc.id,
+                issue_line_id=None,
+                so_line_id=so_line_id,
+                material_code=code,
+                material_name=(ln.model_name or "").strip(),
+                qty=float(qty),
+                unit=(ln.unit or "PCS").strip() or "PCS",
+                unit_price=unit_price,
+            )
+        )
+    db.flush()
+    return doc
+
+
 def confirm_delivery(db: Session, delivery_id: int, *, user: str) -> DeliveryNote:
     doc, lines = get_delivery(db, delivery_id)
     if doc.status != "draft":
@@ -932,10 +1192,36 @@ def confirm_delivery(db: Session, delivery_id: int, *, user: str) -> DeliveryNot
     doc.confirmed_by = user
     doc.confirmed_at = _now()
     _touch(doc)
-    issue, _ = get_issue(db, doc.issue_id)
-    if issue.status == "posted":
-        issue.status = "delivered"
-        _touch(issue)
+    # 计划直出草稿可能无出库单；出库单已删也不挡确认
+    iid = int(doc.issue_id or 0)
+    if iid > 0:
+        issue = db.query(SalesIssue).filter(SalesIssue.id == iid).first()
+        if issue and issue.status == "posted":
+            issue.status = "delivered"
+            _touch(issue)
+        elif not issue:
+            doc.issue_id = None
+            doc.issue_no = ""
+    # 发货计划回写完成率
+    if doc.ship_plan_id:
+        try:
+            from ship_plan_service import apply_shipment_to_plan, get_plan
+
+            plan, plan_lines = get_plan(db, int(doc.ship_plan_id))
+            by_model = {(x.model_code or "").strip(): x for x in plan_lines}
+            for ln in lines:
+                code = (ln.material_code or "").strip()
+                hit = by_model.get(code)
+                if not hit:
+                    continue
+                apply_shipment_to_plan(
+                    db,
+                    ship_plan_id=plan.id,
+                    line_key=hit.line_key or "",
+                    qty=int(round(float(ln.qty or 0))),
+                )
+        except Exception:
+            pass
     # 同一发货单只保留一张应收：反审后再确认时复用 void 行，避免翻倍
     stub = (
         db.query(ArReceivableStub)
@@ -1005,10 +1291,15 @@ def reverse_delivery(db: Session, delivery_id: int, *, user: str) -> DeliveryNot
             raise ValueError(f"应收已处理（{st}），不能反审发货单")
         stub.status = "void"
         stub.remark = ((stub.remark or "") + f" · 发货反审 {user}").strip(" ·")
-    issue, _ = get_issue(db, doc.issue_id)
-    if issue.status == "delivered":
-        issue.status = "posted"
-        _touch(issue)
+    iid = int(doc.issue_id or 0)
+    if iid > 0:
+        issue = db.query(SalesIssue).filter(SalesIssue.id == iid).first()
+        if issue and issue.status == "delivered":
+            issue.status = "posted"
+            _touch(issue)
+        elif not issue:
+            doc.issue_id = None
+            doc.issue_no = ""
     doc.status = "draft"
     doc.confirmed_by = ""
     doc.confirmed_at = None
@@ -1019,10 +1310,88 @@ def reverse_delivery(db: Session, delivery_id: int, *, user: str) -> DeliveryNot
 
 
 def delivery_print_payload(db: Session, delivery_id: int) -> dict:
+    """送货单打印数据（对齐《送货单.xlsx》模板 / ship_print.html）。"""
+    from packing_service import COMPANY_ADDRESS, COMPANY_NAME
+
     doc, lines = get_delivery(db, delivery_id)
-    packs = pack_barcodes_for_issue(db, doc.issue_id)
+    so = None
+    if doc.so_id:
+        so = db.query(ErpSalesOrder).filter(ErpSalesOrder.id == int(doc.so_id)).first()
+    customer = ""
+    if so and (so.customer_code or "").strip():
+        customer = (so.customer_code or "").strip()
+    if not customer:
+        customer = (doc.customer_name or "").strip()
+    cache: dict[int, ErpSalesOrderLine] = {}
+    print_lines = []
+    for idx, ln in enumerate(lines, start=1):
+        extra = _delivery_line_print_fields(db, ln, so=so, so_line_cache=cache)
+        print_lines.append(
+            {
+                "seq": idx,
+                "purchase_no": extra["purchase_no"],
+                "goods_no": extra["goods_no"],
+                "goods_name": extra["goods_name"],
+                "spec": extra["goods_name"],
+                "unit": (ln.unit or "PCS").strip() or "PCS",
+                "order_qty": extra["order_qty"],
+                "delivery_qty": extra["delivery_qty"],
+                "shipped_qty": extra["shipped_qty"],
+                "remark": "",
+            }
+        )
+    packs = pack_barcodes_for_issue(db, int(doc.issue_id)) if doc.issue_id else []
+    # 计划直出：打印行优先用计划订单号
+    if doc.ship_plan_id and print_lines:
+        try:
+            from ship_plan_service import get_plan
+
+            _plan, plan_lines = get_plan(db, int(doc.ship_plan_id))
+            by_model = {(x.model_code or "").strip(): x for x in plan_lines}
+            for row in print_lines:
+                hit = by_model.get((row.get("goods_no") or "").strip())
+                if hit and (hit.purchase_no or "").strip():
+                    row["purchase_no"] = (hit.purchase_no or "").strip()
+                if hit and float(hit.plan_qty or 0) > 0 and not row.get("order_qty"):
+                    row["order_qty"] = float(hit.plan_qty or 0)
+        except Exception:
+            pass
+    if not customer:
+        customer = (getattr(doc, "customer_code", "") or "").strip() or (doc.customer_name or "").strip()
+    base = delivery_to_dict(doc, lines, db=db)
+    delivery_no = (doc.delivery_no or "").strip()
+    # 计划直出：二维码暗码 = 送货单号#发货计划号；否则仅送货单号
+    batch_ref = (getattr(doc, "ship_plan_no", None) or "").strip() or (
+        (doc.issue_no or "").strip()
+    )
+    qr_text = f"{delivery_no}#{batch_ref}" if delivery_no and batch_ref else delivery_no
+    qr_data_url = ""
+    if qr_text:
+        try:
+            from packing_service import _qr_png_data_url
+
+            qr_data_url = _qr_png_data_url(qr_text)
+        except Exception:
+            qr_data_url = ""
     return {
-        **delivery_to_dict(doc, lines),
+        **base,
+        "company_name": COMPANY_NAME,
+        "company_address": COMPANY_ADDRESS,
+        "address": COMPANY_ADDRESS,
+        "customer_name": customer,
+        "customer_code": (getattr(doc, "customer_code", "") or "").strip()
+        or ((so.customer_code or "").strip() if so else ""),
+        "ship_date": (doc.ship_date or "").strip() or _now().strftime("%Y-%m-%d"),
+        "shipment_no": delivery_no,
+        "delivery_no": delivery_no,
+        "batch_no": batch_ref,
+        "qr_text": qr_text,
+        "qr_data_url": qr_data_url,
+        "operator": (doc.created_by or "").strip(),
+        "approver": (doc.confirmed_by or "").strip(),
+        "print_title": "送货单",
+        "can_print": (doc.status or "") == "confirmed",
+        "lines": print_lines,
         "pack_barcodes": [
             {
                 "barcode": p.get("barcode"),
@@ -1032,5 +1401,4 @@ def delivery_print_payload(db: Session, delivery_id: int) -> dict:
             }
             for p in packs
         ],
-        "print_title": "发货单",
     }

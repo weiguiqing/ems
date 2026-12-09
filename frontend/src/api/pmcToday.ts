@@ -77,12 +77,12 @@ function toParams(filters: Record<string, unknown>) {
   return n
 }
 
-/** PMC 今日生产：默认今天，含良/不良 */
+/** PMC 今日生产：默认今天，按现场过站汇总（不要求已下达加工单） */
 export async function fetchPmcTodaySummary(filters: PmcTodayFilters = {}) {
   const params = toParams({
-    completed: 'incomplete',
-    workorder_filter: 'has',
-    biz_kind: 'processing',
+    completed: 'all',
+    workorder_filter: 'all',
+    biz_kind: 'all',
     days: 1,
     limit: 200,
     ...filters,
@@ -136,4 +136,67 @@ export async function fetchPmcTodayDetail(filters: PmcTodayDetailFilters) {
     ...filters,
   })
   return apiFetch<PmcTodayDetail>(`/pmc-today/detail?${params}`, { timeoutMs: 60000 })
+}
+
+export type PmcTodayByLineStationDef = {
+  key: string
+  label: string
+}
+
+export type PmcTodayByLineAccount = {
+  operator: string
+  username?: string
+  display_name?: string
+  employee_no?: string
+  work_line?: string
+  total: number
+  pass_total: number
+  fail_total: number
+  stations: Record<string, number>
+  station_pass?: Record<string, number>
+  station_fail?: Record<string, number>
+}
+
+export type PmcTodayByLineGroup = {
+  work_line: string
+  account_count: number
+  total: number
+  pass_total: number
+  fail_total: number
+  stations: Record<string, number>
+  accounts: PmcTodayByLineAccount[]
+}
+
+export type PmcTodayByLineSummary = {
+  day?: string
+  day_from?: string
+  day_to?: string
+  days?: number
+  scan_total: number
+  pass_total: number
+  fail_total: number
+  line_count: number
+  account_count: number
+  station_totals: Record<string, number>
+  station_defs: PmcTodayByLineStationDef[]
+  work_lines: string[]
+  lines: PmcTodayByLineGroup[]
+  source?: string
+  title?: string
+}
+
+export type PmcTodayByLineFilters = {
+  keyword?: string
+  work_line?: string
+  day?: string
+  days?: number
+}
+
+/** 今日生产·非 SMT：按人事线体 × 账号汇总工序扫码 */
+export async function fetchPmcTodayByLine(filters: PmcTodayByLineFilters = {}) {
+  const params = toParams({
+    days: 1,
+    ...filters,
+  })
+  return apiFetch<PmcTodayByLineSummary>(`/pmc-today/by-line?${params}`, { timeoutMs: 60000 })
 }

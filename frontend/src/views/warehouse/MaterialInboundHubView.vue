@@ -293,6 +293,7 @@ import { fetchSalesOrder } from '@/api/sales'
 import { downloadExcel } from '@/utils/exportExcel'
 import { NextStepPresets, offerNextStep } from '@/utils/nextStep'
 import { useTabsStore } from '@/stores/tabs'
+import { warehouseCustomerLabel, warehouseCustomerMatches } from '@/utils/warehouse'
 import type { WarehouseCustomer } from '@/types/warehouse'
 const { canOps } = usePagePerms('stock-inbound')
 
@@ -401,7 +402,19 @@ const { q, syncRouteFromInput, seedFromRoute, ensureInitialSeed, isSyncingFromIn
 const soNoFromRoute = ref('')
 const filterOwner = ref(String(route.params.ownerCode || '').trim().toUpperCase())
 const customers = ref<WarehouseCustomer[]>([])
+const customerOptions = ref<WarehouseCustomer[]>([])
 const hub = ref<MaterialInboundHub | null>(null)
+
+function filterCustomer(query: string) {
+  const q = (query || '').trim()
+  customerOptions.value = q
+    ? customers.value.filter((c) => warehouseCustomerMatches(c, q))
+    : customers.value.slice()
+}
+
+function onCustomerDropdown(open: boolean) {
+  if (open) customerOptions.value = customers.value.slice()
+}
 const routeOwner = computed(() => String(route.params.ownerCode || '').trim().toUpperCase())
 const drafts = ref<Record<string, Draft>>({})
 
@@ -618,7 +631,9 @@ async function load(opts?: { quiet?: boolean }) {
   if (!quiet) loading.value = true
   try {
     if (!customers.value.length) {
-      setCustomers(await fetchWarehouseCustomers())
+      const list = await fetchWarehouseCustomers()
+      customers.value = list
+      customerOptions.value = list.slice()
     }
     await resolveSoNo()
     const owner = (filterOwner.value || routeOwner.value || '').trim()

@@ -104,6 +104,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { applyMaterialProfile, batchInbound, downloadInboundTemplate, fetchWarehouseCustomers, parseInboundExcel } from '@/api/warehouse'
 import { useAuthStore } from '@/stores/auth'
 import type { BatchInboundLine, WarehouseCustomer } from '@/types/warehouse'
+import { warehouseCustomerLabel, warehouseCustomerMatches } from '@/utils/warehouse'
 
 const props = defineProps<{
   modelValue: boolean
@@ -125,10 +126,22 @@ const batchRemark = ref('')
 const receiver = ref('')
 const importInfo = ref('')
 const customers = ref<WarehouseCustomer[]>([])
+const customerOptions = ref<WarehouseCustomer[]>([])
 const rows = ref<BatchInboundLine[]>([])
 
 watch(() => props.modelValue, (v) => { visible.value = v })
 watch(visible, (v) => emit('update:modelValue', v))
+
+function filterCustomer(query: string) {
+  const q = (query || '').trim()
+  customerOptions.value = q
+    ? customers.value.filter((c) => warehouseCustomerMatches(c, q))
+    : customers.value.slice()
+}
+
+function onCustomerDropdown(open: boolean) {
+  if (open) customerOptions.value = customers.value.slice()
+}
 
 function emptyRow(): BatchInboundLine {
   return { material_code: '', qty: 0, remark: '', material_name: '', spec: '', inbound_no: '', min_pack_no: '' }
@@ -170,6 +183,7 @@ async function onDownloadTemplate() {
 
 async function onOpen() {
   if (!customers.value.length) customers.value = await fetchWarehouseCustomers()
+  customerOptions.value = customers.value.slice()
   customerId.value = props.defaultCustomerId || customers.value[0]?.id || ''
   docNo.value = ''
   batchRemark.value = ''

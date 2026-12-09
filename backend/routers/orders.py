@@ -2563,12 +2563,14 @@ def build_progress_summary(
     )
     pass_total = sum(station_pass_totals.values())
     fail_total = sum(station_fail_totals.values())
+    # 按 limit 截断返回行；KPI 仍按全量累计。此前写死 items[:80] 会在多线同时生产时漏单。
+    capped = items[: max(1, int(limit or 200))]
     return {
         "matched_total": matched_total,
         "summarized": len(items),
         "scanned_lines": len(items),
         "limit": limit,
-        "truncated": len(day_pns) > len(orders),
+        "truncated": len(items) > len(capped) or len(day_pns) > len({(r.purchase_no or "").strip() for r in orders}),
         "day": day_to,
         "day_from": day_from,
         "day_to": day_to,
@@ -2582,7 +2584,7 @@ def build_progress_summary(
         "station_fail_totals": station_fail_totals,
         "pass_total": pass_total,
         "fail_total": fail_total,
-        "items": items[:80],
+        "items": capped,
     }
 
 

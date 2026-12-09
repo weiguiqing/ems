@@ -546,8 +546,27 @@ def is_global_admin_username(username: str = "") -> bool:
 
 
 def is_ship_approver_username(username: str = "") -> bool:
-    name = (username or "").strip().lower()
-    return name in {"admin", "wgq", "dx001", "dx002"} or name.endswith("approve")
+    """发货确认/审核：白名单账号、*approve 后缀，或系统角色为 admin。
+
+    说明：历史上只认用户名白名单，导致「角色=管理员」但账号不在名单里时无法审核。
+    """
+    raw = (username or "").strip()
+    name = raw.lower()
+    if not name:
+        return False
+    if name in {"admin", "wgq", "dx001", "dx002", "10033"} or name.endswith("approve"):
+        return True
+    if is_global_admin_username(name):
+        return True
+    db = SessionLocal()
+    try:
+        row = get_user_by_username(db, raw) or get_user_by_username(db, name)
+        role = (getattr(row, "role", None) or "").strip().lower() if row else ""
+        return role == "admin"
+    except Exception:
+        return False
+    finally:
+        db.close()
 
 
 def is_ship_operator_username(username: str = "") -> bool:
