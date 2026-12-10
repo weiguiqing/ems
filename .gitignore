@@ -92,3 +92,8 @@ Desktop.ini
 pda-bt-bridge/.gradle/
 pda-bt-bridge/local.properties
 pda-bt-bridge/**/build/
+
+backend/data/kgw_login.json
+backend/data/*_sync_last.json
+backend/data/sync_worker.out.log*
+

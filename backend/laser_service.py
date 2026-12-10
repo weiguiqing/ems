@@ -1224,10 +1224,11 @@ def boards_for_purchase(
 
 
 def resolve_packing_line_by_laser(db, barcode: str = "", selected_line_key: str = "", **_kwargs):
-    """按镭雕/贴码登记匹配包装订单行。
+    """按镭雕/贴码登记匹配包装订单行（权威：订单号 + 料号，可选数量）。
 
     返回 (SrmOrder|None, LaserBatch|None, err|None)。
     无登记时不拦截（None, None, None），沿用操作员选中的行。
+    有料号时绝不能回退到同 PO 下其它料号行（否则会串料）。
     """
     from models import SrmOrder
 
@@ -1238,26 +1239,57 @@ def resolve_packing_line_by_laser(db, barcode: str = "", selected_line_key: str 
     model = (getattr(batch, "model_code", None) or "").strip()
     if not pn:
         return None, batch, None
+    # 打印桥接：按料号纠正到真实子单（父单无此料号时）
+    try:
+        from aoi_match_service import refine_purchase_with_model
+
+        pn = refine_purchase_with_model(db, pn, model) or pn
+    except Exception:
+        pass
     q = db.query(SrmOrder).filter(SrmOrder.purchase_no == pn)
     if model:
         rows = q.filter(SrmOrder.product_goods_no == model).all()
         if not rows:
-            rows = q.all()
+            return (
+                None,
+                batch,
+                f"打印/镭雕登记为订单 {pn} 料号 {model}，系统无对应订单行，不能挂到其他料号",
+            )
     else:
         rows = q.all()
     if not rows:
         return None, batch, f"镭雕登记订单 {pn} 在系统中不存在"
+    # 多行同料号时，优先数量与打印批次一致的行
+    print_qty = _kwargs.get("print_qty")
+    if print_qty is None:
+        try:
+            sf = int(getattr(batch, "seq_from", 0) or 0)
+            st = int(getattr(batch, "seq_to", 0) or 0)
+            if st >= sf > 0:
+                print_qty = st - sf + 1
+        except Exception:
+            print_qty = None
+    if print_qty and len(rows) > 1:
+        pq = int(round(float(print_qty)))
+        qty_hits = [
+            r
+            for r in rows
+            if int(round(float(r.batch_pur_qty or r.output_qty or 0))) == pq
+        ]
+        if qty_hits:
+            rows = qty_hits
     selected = (selected_line_key or "").strip()
     if selected:
         for r in rows:
             if (r.line_key or "") == selected:
                 return r, batch, None
-        # 选中行与登记订单不一致：硬拦，防止串单
         hit = rows[0]
+        qty_s = int(round(float(hit.batch_pur_qty or hit.output_qty or 0))) or "—"
         return (
             None,
             batch,
-            f"该板码属于订单 {pn}/{model or '—'}，与当前选中行不一致",
+            f"该板码打印/镭雕登记为订单 {pn} 料号 {model or '—'}（数量 {qty_s}），"
+            f"与当前选中行不一致，请换单后再扫",
         )
     return rows[0], batch, None
 

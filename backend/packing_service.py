@@ -1292,15 +1292,130 @@ def format_print_laser_conflict(print_pn: str, laser_pn: str) -> str:
 
 def _lookup_print_purchase(db: Session, barcode: str) -> str:
     """条码打印登记上的订单号。查不到或查询失败时返回空，不拿它改单。"""
+    hit = _lookup_print_hit(db, barcode)
+    if not hit:
+        return ""
+    return (hit.get("purchase_no") or hit.get("order_no") or "").strip()
+
+
+def _lookup_print_hit(db: Session, barcode: str) -> dict:
+    """条码打印登记完整命中：订单号 + 料号 + 号段数量。"""
     try:
         from barcode_print_service import lookup_barcode
 
         hit = lookup_barcode(db, barcode) or {}
     except Exception:
-        return ""
+        return {}
     if not hit.get("ok"):
-        return ""
-    return (hit.get("purchase_no") or hit.get("order_no") or "").strip()
+        return {}
+    return hit
+
+
+def _print_hit_qty(hit: dict) -> int:
+    """打印登记数量：优先号段长度，其次记录 qty。"""
+    if not hit:
+        return 0
+    try:
+        sf = int(hit.get("seq_from") or 0)
+        st = int(hit.get("seq_to") or 0)
+        if st >= sf > 0:
+            return st - sf + 1
+    except Exception:
+        pass
+    try:
+        q = hit.get("qty")
+        if q is not None and str(q).strip() != "":
+            return int(round(float(q)))
+    except Exception:
+        pass
+    return 0
+
+
+def _assert_selected_matches_print_register(db: Session, order, barcode: str) -> None:
+    """挂单权威：条码打印登记的 订单号 + 料号（+数量）必须与当前认单行一致。"""
+    hit = _lookup_print_hit(db, barcode)
+    if not hit:
+        return
+    print_pn = (hit.get("purchase_no") or hit.get("order_no") or "").strip()
+    print_model = (hit.get("pcba_code") or hit.get("model_code") or "").strip()
+    print_qty = _print_hit_qty(hit)
+    if print_pn and print_model:
+        try:
+            from aoi_match_service import refine_purchase_with_model
+
+            print_pn = refine_purchase_with_model(db, print_pn, print_model) or print_pn
+        except Exception:
+            pass
+
+    sel_pn = (getattr(order, "purchase_no", None) or "").strip()
+    sel_model = (getattr(order, "product_goods_no", None) or "").strip()
+    sel_qty = int(
+        round(
+            float(
+                getattr(order, "batch_pur_qty", None)
+                or getattr(order, "output_qty", None)
+                or 0
+            )
+        )
+    )
+
+    try:
+        from engineering_service import normalize_code
+    except Exception:
+
+        def normalize_code(v: str) -> str:
+            return (v or "").strip().upper().replace(" ", "")
+
+    # 料号必须一致（同 PO 不同料号也要拦）
+    if print_model and sel_model and normalize_code(print_model) != normalize_code(sel_model):
+        qty_s = print_qty or "—"
+        raise ValueError(
+            f"该板打印登记为订单 {print_pn or '—'} 料号 {print_model}（数量 {qty_s}），"
+            f"当前认单为 {sel_pn or '—'} / {sel_model}，请换到对应订单行再扫"
+        )
+
+    # 订单号：允许同族父子（拆单），但不允许跨到无关单
+    if print_pn and sel_pn and print_pn != sel_pn:
+        try:
+            from aoi_match_service import same_po_family
+
+            po_ok = same_po_family(print_pn, sel_pn)
+        except Exception:
+            po_ok = False
+        if not po_ok:
+            raise ValueError(
+                f"该板打印登记为订单 {print_pn} 料号 {print_model or '—'}（数量 {print_qty or '—'}），"
+                f"当前认单为 {sel_pn}，请换单后再扫"
+            )
+
+    # 系统必须存在「打印订单号+料号」对应行；没有则硬拦，禁止挂到其它料号
+    if print_pn and print_model:
+        target = _srm_by_purchase_model(
+            db, print_pn, print_model, require_model=True, print_qty=print_qty or None
+        )
+        if target is None:
+            raise ValueError(
+                f"打印登记为订单 {print_pn} 料号 {print_model}（数量 {print_qty or '—'}），"
+                f"系统无对应订单行，请核对打印登记或先建单"
+            )
+        # 有数量时：优先要求认单数量一致（多行同料时防挂错行）
+        if print_qty and sel_qty and print_qty != sel_qty:
+            t_qty = int(
+                round(
+                    float(
+                        getattr(target, "batch_pur_qty", None)
+                        or getattr(target, "output_qty", None)
+                        or 0
+                    )
+                )
+            )
+            if t_qty == print_qty and (getattr(target, "line_key", None) or "") != (
+                getattr(order, "line_key", None) or ""
+            ):
+                raise ValueError(
+                    f"该板打印登记为订单 {print_pn} 料号 {print_model} 数量 {print_qty}，"
+                    f"当前认单数量为 {sel_qty}，请换到数量 {print_qty} 的订单行再扫"
+                )
 
 
 def _so_id_from_pack_line(row) -> int:
@@ -1361,7 +1476,15 @@ def _format_pack_po_mismatch(selected, other_pn: str, other_wo: str = "", other_
     return f"该板打印登记为 {right_s}，当前包装单为 {left}，请换单后再扫"
 
 
-def _srm_by_purchase_model(db: Session, purchase_no: str, model_code: str = ""):
+def _srm_by_purchase_model(
+    db: Session,
+    purchase_no: str,
+    model_code: str = "",
+    *,
+    require_model: bool = False,
+    print_qty: int | None = None,
+):
+    """按采购单号+料号找进度行。require_model=True 时料号对不上不回退其它料号。"""
     from models import SrmOrder
 
     pn = (purchase_no or "").strip()
@@ -1372,7 +1495,20 @@ def _srm_by_purchase_model(db: Session, purchase_no: str, model_code: str = ""):
     if model:
         rows = q.filter(SrmOrder.product_goods_no == model).all()
         if rows:
+            if print_qty and len(rows) > 1:
+                pq = int(print_qty)
+                qty_hits = [
+                    r
+                    for r in rows
+                    if int(round(float(r.batch_pur_qty or r.output_qty or 0))) == pq
+                ]
+                if qty_hits:
+                    return qty_hits[0]
             return rows[0]
+        if require_model:
+            return None
+    if require_model and model:
+        return None
     return q.order_by(SrmOrder.id.desc()).first()
 
 
@@ -1402,11 +1538,16 @@ def register_scan(
         line_key=line_key,
     )
 
+    # 权威：条码打印登记（订单号 + 料号 + 数量/号段）必须与当前认单一致
+    _assert_selected_matches_print_register(db, order, barcode)
+
     # 权威：条码按镭雕/打印登记对应订单行。真镭雕与打印单号冲突时硬拦；打印桥接批次不跟「镭雕」互比。
     selected_model = (order.product_goods_no or "").strip()
     selected_pn = (order.purchase_no or "").strip()
+    print_hit = _lookup_print_hit(db, barcode)
+    print_qty = _print_hit_qty(print_hit) or None
     laser_order, laser_batch, laser_err = resolve_packing_line_by_laser(
-        db, barcode=barcode, selected_line_key=line_key
+        db, barcode=barcode, selected_line_key=line_key, print_qty=print_qty
     )
     is_print_bridge = bool(
         laser_batch is not None
@@ -1426,14 +1567,28 @@ def register_scan(
         except Exception:
             print_ok = False
         if not print_ok:
-            other = _srm_by_purchase_model(db, print_pn, selected_model)
+            print_model = (
+                (print_hit.get("pcba_code") or print_hit.get("model_code") or "").strip()
+                if print_hit
+                else ""
+            )
+            other = _srm_by_purchase_model(
+                db,
+                print_pn,
+                print_model or selected_model,
+                require_model=bool(print_model),
+                print_qty=print_qty,
+            )
             if not _pack_line_same_mo_pcba(order, other):
                 raise ValueError(
                     _format_pack_po_mismatch(
                         order,
                         print_pn,
                         other_wo=(getattr(other, "workorder_no", None) or "") if other else "",
-                        other_model=(getattr(other, "product_goods_no", None) or "") if other else "",
+                        other_model=(
+                            print_model
+                            or ((getattr(other, "product_goods_no", None) or "") if other else "")
+                        ),
                     )
                 )
     conflict = format_print_laser_conflict(print_pn or selected_pn, laser_pn)
@@ -1447,6 +1602,8 @@ def register_scan(
                 db,
                 other_pn,
                 (getattr(laser_batch, "model_code", None) or selected_model),
+                require_model=True,
+                print_qty=print_qty,
             )
             if _pack_line_same_mo_pcba(order, other):
                 laser_err = None
